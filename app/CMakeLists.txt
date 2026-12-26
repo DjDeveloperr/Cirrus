@@ -327,12 +327,14 @@ find_program(WAYLAND_SCANNER NAMES wayland-scanner)
 find_library(PAM_LIBRARY NAMES pam REQUIRED)
 
 
-set(LIBBACKTRACE_SOURCE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/core_module/third_party/libbacktrace)
-set(UNIFDEF_SOURCE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/core_module/third_party/unifdef)
 set(WEBKIT_SOURCE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/core_module/third_party/WebKit)
 
-include(src/core_module/cmake/gtk/LibBacktrace.cmake)
-include(src/core_module/cmake/gtk/Unifdef.cmake)
+if(ENABLE_WEBKIT)
+    set(LIBBACKTRACE_SOURCE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/core_module/third_party/libbacktrace)
+    set(UNIFDEF_SOURCE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/core_module/third_party/unifdef)
+    include(src/core_module/cmake/gtk/LibBacktrace.cmake)
+    include(src/core_module/cmake/gtk/Unifdef.cmake)
+endif()
 include(src/core_module/cmake/gtk/WebKit.cmake)
 
 if(WebKit_FOUND)
