@@ -12,6 +12,7 @@
 #include <glib/gi18n.h>
 #if defined(ENABLE_WEBKIT) && ENABLE_WEBKIT
 #include <webkit/webkit.h>
+#endif
 #ifndef WEBKIT_EDITING_COMMAND_CUT
 #define WEBKIT_EDITING_COMMAND_CUT "Cut"
 #endif
@@ -26,7 +27,6 @@
 #endif
 #ifndef WEBKIT_EDITING_COMMAND_SELECT_ALL
 #define WEBKIT_EDITING_COMMAND_SELECT_ALL "SelectAll"
-#endif
 #endif
 #include <regex>
 #include <rfl.hpp>

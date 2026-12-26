@@ -12,6 +12,7 @@ namespace {
 std::mutex g_compat_mutex;
 EglChooseConfigFn* g_slot = nullptr;
 EglChooseConfigFn g_real_fn = nullptr;
+bool g_resolved = false;
 
 EglBoolean
 compat_egl_choose_config(
@@ -22,25 +23,29 @@ compat_egl_choose_config(
     EglInt* num_config)
 {
     EglChooseConfigFn fn = nullptr;
+    EglBoolean ok = 0;
     {
-        std::lock_guard<std::mutex> lock(g_compat_mutex);
+        std::unique_lock<std::mutex> lock(g_compat_mutex);
         fn = g_real_fn;
-    }
-    if (!fn) {
-        return 0;
-    }
-
-    EglBoolean ok = fn(display, attrib_list, configs, config_size, num_config);
-
-    // libepoxy's initial pointer is a lazy resolver thunk that overwrites *g_slot
-    // with the resolved libEGL function on first invocation. Capture that resolved
-    // pointer and keep our wrapper installed for subsequent calls.
-    {
-        std::lock_guard<std::mutex> lock(g_compat_mutex);
-        if (g_slot && *g_slot != &compat_egl_choose_config && *g_slot != nullptr) {
-            g_real_fn = *g_slot;
+        if (!fn) {
+            return 0;
+        }
+        if (!g_resolved && g_slot) {
+            // libepoxy's initial pointer is a lazy global_rewrite_ptr thunk that
+            // expects *g_slot to hold itself while resolving and tail-calls *g_slot.
+            // Temporarily restore *g_slot = fn under the mutex so libepoxy resolves
+            // cleanly to libEGL without recursing back into compat_egl_choose_config.
+            *g_slot = fn;
+            ok = fn(display, attrib_list, configs, config_size, num_config);
+            if (*g_slot != nullptr && *g_slot != &compat_egl_choose_config) {
+                g_real_fn = *g_slot;
+            }
             *g_slot = &compat_egl_choose_config;
+            g_resolved = true;
             fn = g_real_fn;
+        } else {
+            lock.unlock();
+            ok = fn(display, attrib_list, configs, config_size, num_config);
         }
     }
 
@@ -134,6 +139,7 @@ install_on_slot(EglChooseConfigFn* slot) noexcept
     }
     g_slot = slot;
     g_real_fn = *slot;
+    g_resolved = false;
     *slot = &compat_egl_choose_config;
     return true;
 }
@@ -147,6 +153,7 @@ uninstall_for_tests() noexcept
     }
     g_slot = nullptr;
     g_real_fn = nullptr;
+    g_resolved = false;
 }
 
 bool

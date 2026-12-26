@@ -26,6 +26,9 @@ struct FakeEglState {
     bool has_es2 = true;
     bool has_gl = true;
     int calls = 0;
+    int thunk_calls = 0;
+    int thunk_depth = 0;
+    int max_thunk_depth = 0;
     std::vector<EglInt> seen_renderable_types;
     EglChooseConfigFn* slot_to_rewrite = nullptr;
     EglChooseConfigFn resolved_fn = nullptr;
@@ -87,6 +90,36 @@ fake_epoxy_lazy_resolver(
         *g_fake.slot_to_rewrite = g_fake.resolved_fn;
     }
     return fake_real_choose_config(display, attrib_list, configs, config_size, num_config);
+}
+
+// Mirrors real libepoxy's epoxy_eglChooseConfig_global_rewrite_ptr:
+// only rewrites the slot when it still points to this thunk, then tail-calls *slot.
+// If the compat wrapper leaves *slot pointing to itself, this recurses infinitely.
+EglBoolean
+fake_epoxy_global_rewrite_ptr(
+    void* display,
+    const EglInt* attrib_list,
+    void** configs,
+    EglInt config_size,
+    EglInt* num_config)
+{
+    ++g_fake.thunk_calls;
+    ++g_fake.thunk_depth;
+    if (g_fake.thunk_depth > g_fake.max_thunk_depth) {
+        g_fake.max_thunk_depth = g_fake.thunk_depth;
+    }
+    CHECK(g_fake.thunk_depth <= 2); // catch self-recursion immediately without stack overflow
+
+    if (g_fake.slot_to_rewrite && g_fake.resolved_fn &&
+        *g_fake.slot_to_rewrite == &fake_epoxy_global_rewrite_ptr) {
+        *g_fake.slot_to_rewrite = g_fake.resolved_fn;
+    }
+
+    EglChooseConfigFn target =
+        g_fake.slot_to_rewrite ? *g_fake.slot_to_rewrite : g_fake.resolved_fn;
+    EglBoolean ok = target(display, attrib_list, configs, config_size, num_config);
+    --g_fake.thunk_depth;
+    return ok;
 }
 
 void
@@ -191,6 +224,81 @@ test_lazy_epoxy_slot_and_es2_fallback()
     CHECK(slot == &fake_real_choose_config);
 }
 
+void
+test_epoxy_global_rewrite_ptr_tail_call_no_recursion()
+{
+    // Case 1: first call triggers ES2 fallback on real libepoxy-style tail-calling thunk.
+    g_fake = FakeEglState{};
+    g_fake.has_es1 = false;
+    g_fake.has_es2 = true;
+    g_fake.has_gl = true;
+
+    EglChooseConfigFn slot = &fake_epoxy_global_rewrite_ptr;
+    g_fake.slot_to_rewrite = &slot;
+    g_fake.resolved_fn = &fake_real_choose_config;
+
+    CHECK(install_on_slot(&slot));
+    const EglChooseConfigFn wrapper = slot;
+    CHECK(wrapper != &fake_epoxy_global_rewrite_ptr);
+
+    const EglInt gtk422_attrs[] = {
+        kEglSurfaceType, kEglWindowBit,
+        kEglRedSize, 8,
+        kEglAlphaSize, 8,
+        kEglNone,
+    };
+
+    EglInt count = -1;
+    CHECK(slot(nullptr, gtk422_attrs, nullptr, -1, &count) == 1);
+    CHECK(count == 2);
+    CHECK(slot == wrapper);
+    CHECK(g_fake.thunk_calls == 1);
+    CHECK(g_fake.max_thunk_depth == 1);
+    CHECK(g_fake.seen_renderable_types.size() == 2);
+    CHECK(g_fake.seen_renderable_types[0] == 0x0001);
+    CHECK(g_fake.seen_renderable_types[1] == kEglOpenglEs2Bit);
+
+    // Subsequent calls must bypass the lazy thunk completely and keep the wrapper installed.
+    void* cfgs[2] = {};
+    EglInt fetched = 0;
+    CHECK(slot(nullptr, gtk422_attrs, cfgs, 2, &fetched) == 1);
+    CHECK(fetched == 2);
+    CHECK(slot == wrapper);
+    CHECK(g_fake.thunk_calls == 1);
+
+    uninstall_for_tests();
+    CHECK(slot == &fake_real_choose_config);
+
+    // Case 2: direct first-call success (ES1 present) also resolves cleanly without recursion.
+    g_fake = FakeEglState{};
+    g_fake.has_es1 = true;
+    g_fake.has_es2 = true;
+    g_fake.has_gl = true;
+
+    slot = &fake_epoxy_global_rewrite_ptr;
+    g_fake.slot_to_rewrite = &slot;
+    g_fake.resolved_fn = &fake_real_choose_config;
+
+    CHECK(install_on_slot(&slot));
+    CHECK(slot != &fake_epoxy_global_rewrite_ptr);
+    count = -1;
+    CHECK(slot(nullptr, gtk422_attrs, nullptr, -1, &count) == 1);
+    CHECK(count == 2);
+    CHECK(g_fake.thunk_calls == 1);
+    CHECK(g_fake.max_thunk_depth == 1);
+    CHECK(g_fake.seen_renderable_types.size() == 1);
+    CHECK(g_fake.seen_renderable_types[0] == 0x0001);
+
+    // Second call still bypasses thunk.
+    count = -1;
+    CHECK(slot(nullptr, gtk422_attrs, nullptr, -1, &count) == 1);
+    CHECK(count == 2);
+    CHECK(g_fake.thunk_calls == 1);
+
+    uninstall_for_tests();
+    CHECK(slot == &fake_real_choose_config);
+}
+
 } // namespace
 
 int
@@ -199,6 +307,7 @@ main()
     test_version_gate();
     test_attrib_helpers();
     test_lazy_epoxy_slot_and_es2_fallback();
+    test_epoxy_global_rewrite_ptr_tail_call_no_recursion();
     std::printf("gtk_egl_compat_tests: PASS\n");
     return 0;
 }
