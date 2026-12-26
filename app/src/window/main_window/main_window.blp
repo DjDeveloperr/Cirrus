@@ -44,6 +44,7 @@ template $MainWindow: Adw.ApplicationWindow {
         create-tab => $on_create_tab();
 
         child: Adw.OverlaySplitView js_sidebar_split_view {
+          collapsed: true;
           show-sidebar: false;
           enable-show-gesture: false;
           enable-hide-gesture: false;

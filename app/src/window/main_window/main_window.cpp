@@ -183,6 +183,8 @@ struct _MainWindow
     double sidebar_drag_start_width;
     double sidebar_drag_start_root_x;
     double sidebar_drag_start_local_x;
+    guint pending_sidebar_visibility_tick_id;
+    gboolean pending_sidebar_visible;
     AdwOverlaySplitView* js_sidebar_split_view;
 
 
@@ -1232,6 +1234,13 @@ main_window_dispose(GObject* object)
 {
     MainWindow* self = MAIN_WINDOW(object);
 
+    if (self->pending_sidebar_visibility_tick_id != 0 && self->overlay_split_view) {
+        gtk_widget_remove_tick_callback(
+            GTK_WIDGET(self->overlay_split_view),
+            self->pending_sidebar_visibility_tick_id);
+        self->pending_sidebar_visibility_tick_id = 0;
+    }
+
     if (self->wrapper.trackpad_gestures) {
         self->wrapper.trackpad_gestures->dispose();
         self->wrapper.trackpad_gestures.reset();
@@ -1344,11 +1353,40 @@ main_window_get_auto_show_sidebar_in_current_screen_mode(MainWindow* self)
     //     : orion::gtk::get_boolean_action_state(G_ACTION_MAP(self), "auto-show-sidebar");
 }
 
+static gboolean
+deferred_apply_sidebar_visibility_tick(GtkWidget* widget, GdkFrameClock* /*clock*/, gpointer user_data)
+{
+    MainWindow* self = MAIN_WINDOW(user_data);
+    if (!self || !self->overlay_split_view) {
+        return G_SOURCE_REMOVE;
+    }
+    if (gtk_widget_get_mapped(widget) && gtk_widget_get_width(widget) <= 0) {
+        return G_SOURCE_CONTINUE;
+    }
+    self->pending_sidebar_visibility_tick_id = 0;
+    adw_overlay_split_view_set_show_sidebar(self->overlay_split_view, self->pending_sidebar_visible);
+    return G_SOURCE_REMOVE;
+}
+
 // Does not persist the setting
 static void
 change_sidebar_visibility(MainWindow* self, gboolean is_visible)
 {
-    adw_overlay_split_view_set_show_sidebar(self->overlay_split_view, is_visible);
+    GtkWidget* split = GTK_WIDGET(self->overlay_split_view);
+    if (self->pending_sidebar_visibility_tick_id != 0) {
+        gtk_widget_remove_tick_callback(split, self->pending_sidebar_visibility_tick_id);
+        self->pending_sidebar_visibility_tick_id = 0;
+    }
+
+    // Guard against Libadwaita's AdwOverlaySplitView NaN spring-animation bug
+    // when show-sidebar toggles on a mapped split view before its first allocation.
+    if (gtk_widget_get_mapped(split) && gtk_widget_get_width(split) <= 0) {
+        self->pending_sidebar_visible = is_visible;
+        self->pending_sidebar_visibility_tick_id =
+            gtk_widget_add_tick_callback(split, deferred_apply_sidebar_visibility_tick, self, nullptr);
+    } else {
+        adw_overlay_split_view_set_show_sidebar(self->overlay_split_view, is_visible);
+    }
 
     gboolean auto_show_sidebar = main_window_get_auto_show_sidebar_in_current_screen_mode(self);
 
