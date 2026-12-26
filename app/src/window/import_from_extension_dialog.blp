@@ -2,75 +2,128 @@ using Gtk 4.0;
 using Adw 1;
 
 template $ImportFromExtensionDialog: Adw.Dialog {
-  content-width: 400;
-  content-height: 200;
+  content-width: 500;
+  title: _("Import from Password Manager");
   name: "import-from-extension-dialog";
-  
-  Box {
-    orientation: vertical;
-    spacing: 8;
-    margin-top: 16;
-    margin-end: 16;
-    margin-bottom: 16;
-    margin-start: 16;
+  styles ["cirrus-sheet-host"]
 
-    Label {
-      label: _("Step 1: Export your passwords from 1Password"); // TODO: fill the name dynamically
-      halign: start;
-    }
+  Box sheet_body {
+    orientation: vertical;
+    spacing: 14;
+    halign: fill;
+    hexpand: true;
+    margin-top: 16;
+    margin-start: 18;
+    margin-end: 18;
+    margin-bottom: 18;
+
     Box {
       orientation: vertical;
-      spacing: 4;
-      margin-start: 32;
-
-      Label {
-        label: _("⏺ Open and unlock 1Password");
-        halign: start;
-      }
-      Label {
-        label: _("⏺ Select the vault you want to export (You can’t export from “All Vaults”.)");
-        halign: start;
-      }
-      Label {
-        label: _("⏺ Select “File” → “Export” → “All Items” from the Menu Bar");
-        halign: start;
-      }
-      Label {
-        label: _("⏺ Enter your 1Password master or account password");
-        halign: start;
-      }
-      Label {
-        label: _("⏺ Select the File Format: iCloud Keychain (.csv)");
-        halign: start;
-      }
-      Label {
-        label: _("⏺ Save the file on your Desktop");
-        halign: start;
-      }
-    }
-
-    Label {
-      margin-top: 16;
-      label: _("Step 2: Import your passwords");
-      halign: start;
-    }
-    Button {
-      label: _("Import 1Password CSV File…");
-      margin-start: 32;
-      halign: start;
-      clicked => $on_import_csv_file_clicked();
-    }
-
-    Separator {}
-    
-    Box {
-      halign: end;
+      spacing: 6;
       hexpand: true;
 
-      Button {
-        label: _("Cancel");
-        clicked => $on_cancel_clicked();
+      Label {
+        label: _("Step 1: Export your passwords from 1Password"); // TODO: fill the name dynamically
+        halign: start;
+        margin-start: 6;
+        styles ["cirrus-section-title", "cirrus-section-header"]
       }
+
+      Box step1_card_host {
+        orientation: vertical;
+        hexpand: true;
+
+        Box step1_card_content {
+          orientation: vertical;
+          spacing: 6;
+          hexpand: true;
+
+          Label {
+            label: _("⏺ Open and unlock 1Password");
+            halign: start;
+            xalign: 0;
+            wrap: true;
+            styles ["cirrus-row-subtitle"]
+          }
+
+          Label {
+            label: _("⏺ Select the vault you want to export (You can’t export from “All Vaults”.)");
+            halign: start;
+            xalign: 0;
+            wrap: true;
+            styles ["cirrus-row-subtitle"]
+          }
+
+          Label {
+            label: _("⏺ Select “File” → “Export” → “All Items” from the Menu Bar");
+            halign: start;
+            xalign: 0;
+            wrap: true;
+            styles ["cirrus-row-subtitle"]
+          }
+
+          Label {
+            label: _("⏺ Enter your 1Password master or account password");
+            halign: start;
+            xalign: 0;
+            wrap: true;
+            styles ["cirrus-row-subtitle"]
+          }
+
+          Label {
+            label: _("⏺ Select the File Format: iCloud Keychain (.csv)");
+            halign: start;
+            xalign: 0;
+            wrap: true;
+            styles ["cirrus-row-subtitle"]
+          }
+
+          Label {
+            label: _("⏺ Save the file on your Desktop");
+            halign: start;
+            xalign: 0;
+            wrap: true;
+            styles ["cirrus-row-subtitle"]
+          }
+        }
+      }
+    }
+
+    Box {
+      orientation: vertical;
+      spacing: 6;
+      hexpand: true;
+
+      Label {
+        label: _("Step 2: Import your passwords");
+        halign: start;
+        margin-start: 6;
+        styles ["cirrus-section-title", "cirrus-section-header"]
+      }
+
+      Box step2_card_host {
+        orientation: vertical;
+        hexpand: true;
+
+        Box step2_card_content {
+          orientation: vertical;
+          spacing: 8;
+          hexpand: true;
+
+          Box import_file_btn_host {
+            orientation: horizontal;
+            halign: start;
+          }
+        }
+      }
+    }
+
+    Box footer_box {
+      orientation: horizontal;
+      spacing: 10;
+      halign: end;
+      hexpand: true;
+      margin-top: 4;
     }
   }
 }

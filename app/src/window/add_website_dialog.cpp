@@ -1,8 +1,10 @@
 #include <gdk/gdk.h>
+#include <glib/gi18n.h>
 #include <utility>
 
 #include <common/src/uri.h>
 #include "../app.h"
+#include "cirruskit/cirrus_controls.h"
 #include "add_website_dialog.h"
 
 namespace {
@@ -18,16 +20,35 @@ struct AddWebsiteDialogContext {
 
 struct _AddWebsiteDialog
 {
-	AdwDialog parent;
+    AdwDialog parent;
 
-    GtkButton* cancel_button;
-    GtkButton* add_button;
+    GtkWidget* chrome_card;
+    GtkBox* sheet_body;
+    GtkBox* form_card_host;
+    GtkBox* form_card_content;
+    GtkBox* footer_box;
+
+    CirrusButton* cancel_button;
+    CirrusButton* add_button;
     GtkEntry* website_entry;
     GtkDropDown* value_drop_down;
     AddWebsiteDialogContext* context;
 };
 
 G_DEFINE_TYPE(AddWebsiteDialog, add_website_dialog, ADW_TYPE_DIALOG)
+
+static void
+wrap_in_section_card(GtkBox* host, GtkWidget* child)
+{
+    g_object_ref(child);
+    gtk_box_remove(host, child);
+    GtkWidget* card = cirrus_glass_card_new(CK_CARD_SECTION, 14.0f);
+    cirrus_glass_card_set_padding(CIRRUS_GLASS_CARD(card), 12, 14, 12, 14);
+    gtk_widget_set_hexpand(card, TRUE);
+    cirrus_glass_card_set_child(CIRRUS_GLASS_CARD(card), child);
+    gtk_box_append(host, card);
+    g_object_unref(child);
+}
 
 static void
 add_website_dialog_update_options(AddWebsiteDialog* dialog)
@@ -52,7 +73,7 @@ add_website_dialog_new(
     const std::string& type,
     std::vector<AddWebsiteDialogSettingOption> options)
 {
-	AddWebsiteDialog* dialog = ADD_WEBSITE_DIALOG(g_object_new(ADD_WEBSITE_DIALOG_TYPE, NULL));
+    AddWebsiteDialog* dialog = ADD_WEBSITE_DIALOG(g_object_new(ADD_WEBSITE_DIALOG_TYPE, NULL));
     delete dialog->context;
     dialog->context = new AddWebsiteDialogContext{
         .profile_id = profile_id,
@@ -61,11 +82,11 @@ add_website_dialog_new(
         .options = std::move(options),
     };
     add_website_dialog_update_options(dialog);
-	return ADW_DIALOG(dialog);
+    return ADW_DIALOG(dialog);
 }
 
 static void
-on_cancel_clicked(GtkButton* button, gpointer user_data)
+on_cancel_clicked(CirrusButton*, gpointer user_data)
 {
     adw_dialog_close(ADW_DIALOG(user_data));
 }
@@ -86,7 +107,7 @@ add_website_dialog_normalized_website(GtkEntry* entry)
 }
 
 static void
-on_add_clicked(GtkButton* button, gpointer user_data)
+on_add_clicked(CirrusButton*, gpointer user_data)
 {
     AddWebsiteDialog* dialog = ADD_WEBSITE_DIALOG(user_data);
     if (!dialog->context || dialog->context->options.empty()) return;
@@ -115,11 +136,41 @@ on_add_clicked(GtkButton* button, gpointer user_data)
 }
 
 static void
+on_add_website_dialog_map(AddWebsiteDialog* self)
+{
+    if (self->chrome_card) {
+        cirrus_glass_card_animate_entrance(CIRRUS_GLASS_CARD(self->chrome_card));
+    }
+}
+
+static void
 add_website_dialog_init(AddWebsiteDialog* win)
 {
-	gtk_widget_init_template(GTK_WIDGET(win));
+    gtk_widget_init_template(GTK_WIDGET(win));
+    adw_dialog_set_follows_content_size(ADW_DIALOG(win), TRUE);
+    adw_dialog_set_can_close(ADW_DIALOG(win), TRUE);
+
+    wrap_in_section_card(win->form_card_host, GTK_WIDGET(win->form_card_content));
+
+    win->cancel_button = CIRRUS_BUTTON(cirrus_button_new(_("Cancel"), CK_BUTTON_SECONDARY));
+    gtk_widget_set_size_request(GTK_WIDGET(win->cancel_button), 88, -1);
+    gtk_box_append(win->footer_box, GTK_WIDGET(win->cancel_button));
+
+    win->add_button = CIRRUS_BUTTON(cirrus_button_new(_("Add"), CK_BUTTON_PRIMARY));
+    gtk_widget_set_size_request(GTK_WIDGET(win->add_button), 88, -1);
+    gtk_box_append(win->footer_box, GTK_WIDGET(win->add_button));
+
+    // Reparent template sheet_body into pure-GPU Tahoe sheet chrome
+    GtkWidget* body = GTK_WIDGET(win->sheet_body);
+    g_object_ref(body);
+    adw_dialog_set_child(ADW_DIALOG(win), nullptr);
+    win->chrome_card = cirrus_sheet_chrome_new(_("Add Website"), body, 440, ADW_DIALOG(win));
+    g_object_unref(body);
+    adw_dialog_set_child(ADW_DIALOG(win), win->chrome_card);
+
     add_website_dialog_update_options(win);
-    
+
+    g_signal_connect(win, "map", G_CALLBACK(on_add_website_dialog_map), NULL);
     g_signal_connect(win->cancel_button, "clicked", G_CALLBACK(on_cancel_clicked), win);
     g_signal_connect(win->add_button, "clicked", G_CALLBACK(on_add_clicked), win);
 }
@@ -141,10 +192,13 @@ add_website_dialog_class_init(AddWebsiteDialogClass* klass)
     object_class->finalize = add_website_dialog_finalize;
 
     GtkWidgetClass* widget_class = GTK_WIDGET_CLASS(klass);
-	gtk_widget_class_set_template_from_resource(widget_class, GRESOURCE_PREFIX "/src/window/add_website_dialog.ui");
-    
-	gtk_widget_class_bind_template_child(widget_class, AddWebsiteDialog, cancel_button);
-	gtk_widget_class_bind_template_child(widget_class, AddWebsiteDialog, add_button);
-	gtk_widget_class_bind_template_child(widget_class, AddWebsiteDialog, website_entry);
-	gtk_widget_class_bind_template_child(widget_class, AddWebsiteDialog, value_drop_down);
+    gtk_widget_class_set_template_from_resource(widget_class, GRESOURCE_PREFIX "/src/window/add_website_dialog.ui");
+
+    gtk_widget_class_bind_template_child(widget_class, AddWebsiteDialog, sheet_body);
+    gtk_widget_class_bind_template_child(widget_class, AddWebsiteDialog, form_card_host);
+    gtk_widget_class_bind_template_child(widget_class, AddWebsiteDialog, form_card_content);
+    gtk_widget_class_bind_template_child(widget_class, AddWebsiteDialog, footer_box);
+
+    gtk_widget_class_bind_template_child(widget_class, AddWebsiteDialog, website_entry);
+    gtk_widget_class_bind_template_child(widget_class, AddWebsiteDialog, value_drop_down);
 }

@@ -2,76 +2,74 @@ using Gtk 4.0;
 using Adw 1;
 
 template $UpToDateDialog: Adw.Dialog {
-  content-width: 300;
-  content-height: 320;
-  title: _("Orion Up-to-Date");
+  content-width: 400;
+  title: _("Cirrus Up-to-Date");
+  name: "up-to-date-dialog";
+  styles ["cirrus-sheet-host"]
 
-  Adw.ToolbarView {
-    [top]
-    Adw.HeaderBar {}
+  Box sheet_body {
+    orientation: vertical;
+    spacing: 14;
+    halign: fill;
+    hexpand: true;
+    margin-top: 18;
+    margin-start: 18;
+    margin-end: 18;
+    margin-bottom: 18;
 
     Box {
       orientation: vertical;
+      spacing: 8;
+      halign: center;
+      hexpand: true;
 
-      Box {
+      Image {
+        name: "orion-logo";
+        icon-name: "orion-logo";
+        pixel-size: 56;
         halign: center;
-        Image {
-          name: "orion-logo";
-          icon-name: "orion-logo";
-          pixel-size: 60;
-          margin-start: 10;
-          margin-end: 10;
-          margin-top: 10;
-        }
       }
 
-      Box {
-        margin-top: 16;
-        halign: center;
-        Label {
-          label: _("You’re up-to-date!");
-          styles ["bold-text"]
-        }
+      Label {
+        label: _("You’re up-to-date!");
+        justify: center;
+        styles ["cirrus-row-title", "bold-text"]
       }
-      Box {
-        margin-top: 8;
-        halign: center;
+
+      Label {
+        label: _("Cirrus <VERSION> is currently the newest version available.");
+        max-width-chars: 42;
+        wrap: true;
+        justify: center;
+        styles ["cirrus-row-subtitle"]
+      }
+    }
+
+    Box promo_card_host {
+      orientation: vertical;
+      hexpand: true;
+
+      Box promo_card_content {
+        orientation: vertical;
+        hexpand: true;
+
         Label {
-          label: _("Orion <VERSION> is currently the newest version available.");
-          styles ["small-text"]
+          label: _("For access to more frequent updates, please subscribe to Cirrus+"); // TODO: hide this label if the user is already subscribed
+          max-width-chars: 40;
           wrap: true;
           justify: center;
-        }
-      }
-      Box {
-        margin-top: 16;
-        halign: center;
-        Label {
-          label: _("For access to more frequent updates, please subscribe to Orion+"); // TODO: hide this label if the user is already subscribed
-          styles ["small-text"]
-          wrap: true;
-          justify: center;
-        }
-      }
-
-      Box {
-        margin-top: 16;
-        halign: center;
-        Button cancel_button {
-          label: _("Cancel");
-          clicked => $on_cancel_clicked();
-        }
-        Button get_orion_plus_button {
-          label: _("Get Orion+"); // TODO: hide this label if the user is already subscribed
-          styles ["suggested-action"]
-          margin-start: 8;
+          halign: center;
+          styles ["cirrus-row-subtitle"]
         }
       }
     }
-  }
-}
 
-SizeGroup {
-  mode: horizontal;
-  widgets [cancel_button, get_orion_plus_button]
+    Box footer_box {
+      orientation: horizontal;
+      spacing: 10;
+      halign: end;
+      hexpand: true;
+      margin-top: 2;
+    }
+  }
 }

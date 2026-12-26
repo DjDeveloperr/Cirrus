@@ -2,92 +2,57 @@ using Gtk 4.0;
 using Adw 1;
 
 template $SummaryUnavailableDialog: Adw.Dialog {
-  content-width: 250;
-  content-height: 250;
+  content-width: 420;
   title: _("Summary Unavailable");
+  name: "summary-unavailable-dialog";
+  styles ["cirrus-sheet-host"]
 
-  Adw.ToolbarView {    
+  Box sheet_body {
+    orientation: vertical;
+    spacing: 16;
+    halign: fill;
+    hexpand: true;
+    margin-top: 18;
+    margin-start: 18;
+    margin-end: 18;
+    margin-bottom: 18;
 
     Box {
       orientation: vertical;
-      Box {
-        margin-top: 20;
+      spacing: 10;
+      halign: center;
+      hexpand: true;
+
+      Image {
+        name: "orion-logo";
+        icon-name: "orion-logo";
+        pixel-size: 56;
         halign: center;
-        Image {
-          name: "orion-logo";
-          icon-name: "orion-logo";
-          pixel-size: 49;
-          margin-start: 40;
-          margin-end: 40;
-        }
       }
-      Box {          
-        margin-top: 20;
-        margin-start: 20;
-        margin-end: 20;
-        halign: center;
-        Label {
-          styles ["bold-text"]
-          label: _("Summary is Unavailable");
-        }
-      }      
-      Box {
-        margin-top: 15;
-        margin-start: 20;
-        margin-end: 20;
-        halign: center;
-        Label {   
-          label: _("Summary is available for logged-in Kagi search users only (select Kagi as your default search engine).");
-          wrap: true;
-          max-width-chars: 50;
-          xalign: 0.5;
-          justify: center;
-        }
+
+      Label {
+        label: _("Summary is Unavailable");
+        wrap: true;
+        justify: center;
+        styles ["cirrus-row-title", "bold-text"]
       }
-      Box {        
-        margin-top: 20;
-        margin-bottom: 5;
-        homogeneous: true;              
-        Button {
-          label: _("Open Settings…");
-          margin-start: 20;
-          margin-end: 20;
-          hexpand: true; 
-          halign: fill; 
-          valign: center;
-          styles ["suggested-action"]
-          clicked => $on_open_settings_clicked();
-        }
+
+      Label {
+        label: _("Summary is available for logged-in Kagi search users only (select Kagi as your default search engine).");
+        wrap: true;
+        max-width-chars: 44;
+        xalign: 0.5;
+        justify: center;
+        styles ["cirrus-row-subtitle"]
       }
-      Box {        
-        margin-top: 0;
-        margin-bottom: 20;
-        homogeneous: true;
-        Button {
-          label: _("Remove item from the menu");
-          margin-start: 20;
-          margin-end: 20;
-          hexpand: true; 
-          halign: fill; 
-          valign: center;          
-        }
-      }
-      Box {        
-        margin-top: 5;
-        margin-bottom: 20;
-        homogeneous: true;
-        Button {
-          label: _("Cancel");
-          margin-start: 20;
-          margin-end: 20;
-          hexpand: true; 
-          halign: fill; 
-          valign: center;
-          clicked => $on_cancel_clicked();
-        }
-      }
+    }
+
+    Box footer_box {
+      orientation: vertical;
+      spacing: 8;
+      halign: fill;
+      hexpand: true;
+      margin-top: 2;
     }
   }
 }
-
-

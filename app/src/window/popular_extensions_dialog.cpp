@@ -1,4 +1,5 @@
 #include <gtk/gtk.h>
+#include <glib/gi18n.h>
 
 #include <vector>
 #include <string>
@@ -8,6 +9,7 @@
 #include <common/src/defer.h>
 
 #include "app.h"
+#include "cirruskit/cirrus_controls.h"
 
 #include "popular_extensions_dialog.h"
 
@@ -34,29 +36,51 @@ fetch_extension(WebExtensions::ExtensionInfo extension, WebExtensions::WebExtens
 
 struct _PopularExtensionsDialog
 {
-	AdwDialog parent;
+    AdwDialog parent;
 
-	GtkListBox* sidebar_list_box;
+    GtkWidget* chrome_card;
+    GtkBox* sheet_body;
+    GtkBox* sidebar_card_host;
+    GtkBox* sidebar_card_content;
+    GtkBox* content_card_host;
+    GtkBox* content_card_content;
+    GtkBox* footer_box;
+
+    GtkListBox* sidebar_list_box;
 
     GtkAdjustment* content_vadjustment;
 
     GtkLabel* password_managers_label;
 
-	GtkListBoxRow* debug_sidebar_row;
-	GtkWidget* debug_section;
-	GtkGridView* debug_grid_view;
-	GtkGridView* password_managers_grid_view;
+    GtkListBoxRow* debug_sidebar_row;
+    GtkWidget* debug_section;
+    GtkGridView* debug_grid_view;
+    GtkGridView* password_managers_grid_view;
     GtkLabel* ads_and_tracking_label;
-	GtkGridView* ads_and_tracking_grid_view;
+    GtkGridView* ads_and_tracking_grid_view;
     GtkLabel* vpns_label;
-	GtkGridView* vpns_grid_view;
+    GtkGridView* vpns_grid_view;
     GtkLabel* browse_better_label;
-	GtkGridView* browse_better_grid_view;
+    GtkGridView* browse_better_grid_view;
 
     orion::ObserverId extensions_change_observer_id;
 };
 
 G_DEFINE_TYPE(PopularExtensionsDialog, popular_extensions_dialog, ADW_TYPE_DIALOG)
+
+static void
+wrap_in_section_card(GtkBox* host, GtkWidget* child, int pad_v, int pad_h, gboolean hexpand)
+{
+    g_object_ref(child);
+    gtk_box_remove(host, child);
+    GtkWidget* card = cirrus_glass_card_new(CK_CARD_SECTION, 14.0f);
+    cirrus_glass_card_set_padding(CIRRUS_GLASS_CARD(card), pad_v, pad_h, pad_v, pad_h);
+    gtk_widget_set_hexpand(card, hexpand);
+    gtk_widget_set_vexpand(card, TRUE);
+    cirrus_glass_card_set_child(CIRRUS_GLASS_CARD(card), child);
+    gtk_box_append(host, card);
+    g_object_unref(child);
+}
 
 static GListStore*
 list_store_init(const std::vector<WebExtensions::ExtensionInfo>& extension_info_list)
@@ -102,11 +126,17 @@ popular_extensions_dialog_new()
 }
 
 static void
-on_manage_extensions_button_clicked(GtkButton* button, gpointer user_data)
+on_manage_extensions_button_clicked(CirrusButton*, gpointer user_data)
 {
-	AdwDialog* dialog = bookmarks_dialog_new();
-	adw_dialog_present(dialog, GTK_WIDGET(user_data));
-	bookmarks_dialog_sidebar_select(BOOKMARKS_DIALOG(dialog), 4);
+    AdwDialog* dialog = bookmarks_dialog_new();
+    adw_dialog_present(dialog, GTK_WIDGET(user_data));
+    bookmarks_dialog_sidebar_select(BOOKMARKS_DIALOG(dialog), 4);
+}
+
+static void
+on_done_button_clicked(CirrusButton*, gpointer user_data)
+{
+    adw_dialog_close(ADW_DIALOG(user_data));
 }
 
 static GListStore*
@@ -336,11 +366,47 @@ popular_extensions_dialog_attached(GtkWidget* widget)
 }
 
 static void
+on_popular_extensions_dialog_map(PopularExtensionsDialog* self)
+{
+    if (self->chrome_card) {
+        cirrus_glass_card_animate_entrance(CIRRUS_GLASS_CARD(self->chrome_card));
+    }
+}
+
+static void
 popular_extensions_dialog_init(PopularExtensionsDialog* win)
 {
-	g_type_ensure(APP_TYPE_URL_IMAGE_WIDGET);
+    g_type_ensure(APP_TYPE_URL_IMAGE_WIDGET);
 
-	gtk_widget_init_template(GTK_WIDGET(win));
+    gtk_widget_init_template(GTK_WIDGET(win));
+    adw_dialog_set_follows_content_size(ADW_DIALOG(win), TRUE);
+    adw_dialog_set_can_close(ADW_DIALOG(win), TRUE);
+
+    wrap_in_section_card(win->sidebar_card_host, GTK_WIDGET(win->sidebar_card_content), 10, 10, FALSE);
+    wrap_in_section_card(win->content_card_host, GTK_WIDGET(win->content_card_content), 8, 10, TRUE);
+
+    GtkWidget* manage_btn = cirrus_button_new(_("Manage Extensions"), CK_BUTTON_SECONDARY);
+    g_signal_connect(manage_btn, "clicked", G_CALLBACK(on_manage_extensions_button_clicked), win);
+    gtk_box_append(win->footer_box, manage_btn);
+
+    GtkWidget* spacer = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+    gtk_widget_set_hexpand(spacer, TRUE);
+    gtk_box_append(win->footer_box, spacer);
+
+    GtkWidget* done_btn = cirrus_button_new(_("Done"), CK_BUTTON_PRIMARY);
+    gtk_widget_set_size_request(done_btn, 88, -1);
+    g_signal_connect(done_btn, "clicked", G_CALLBACK(on_done_button_clicked), win);
+    gtk_box_append(win->footer_box, done_btn);
+
+    // Reparent template sheet_body into pure-GPU Tahoe sheet chrome
+    GtkWidget* body = GTK_WIDGET(win->sheet_body);
+    g_object_ref(body);
+    adw_dialog_set_child(ADW_DIALOG(win), nullptr);
+    win->chrome_card = cirrus_sheet_chrome_new(_("Popular Extensions"), body, 960, ADW_DIALOG(win));
+    g_object_unref(body);
+    adw_dialog_set_child(ADW_DIALOG(win), win->chrome_card);
+
+    g_signal_connect(win, "map", G_CALLBACK(on_popular_extensions_dialog_map), NULL);
 
     if(!global_core_api->debug_mode()) {
         gtk_widget_set_visible(GTK_WIDGET(win->debug_sidebar_row), false);
@@ -361,7 +427,6 @@ popular_extensions_dialog_init(PopularExtensionsDialog* win)
         });
 
     popular_extensions_dialog_init_from_internal_store(win);
-	//g_signal_connect(win->sidebar_list_box, "row-selected", G_CALLBACK(orion::gtk::bookmarks_dialog::change_tab), win->contentStack);
 }
 
 static char*
@@ -557,15 +622,17 @@ after_frame_clock_paint(GdkFrameClock* clock, orion::gtk::WeakRefWrapper* self_w
 }
 
 static void
-on_vadjustment_changed(GtkAdjustment* vadjustment, PopularExtensionsDialog* self)
+on_vadjustment_changed(GtkAdjustment*, PopularExtensionsDialog* self)
 {
-    auto destroy_notify = [](gpointer data, GClosure* closure){
+    GdkFrameClock* frame_clock = gtk_widget_get_frame_clock(GTK_WIDGET(self));
+    if (!frame_clock) return;
+
+    auto destroy_notify = [](gpointer data, GClosure*){
         delete static_cast<orion::gtk::WeakRefWrapper*>(data);
     };
 
     auto* self_weak = new orion::gtk::WeakRefWrapper(self);
 
-    GdkFrameClock* frame_clock = gtk_widget_get_frame_clock(GTK_WIDGET(self));
     g_signal_connect_data(frame_clock, "after-paint", G_CALLBACK(after_frame_clock_paint), self_weak, destroy_notify, G_CONNECT_DEFAULT);
 }
 
@@ -583,7 +650,6 @@ popular_extensions_dialog_class_init(PopularExtensionsDialogClass* klass)
     widget_class->root = popular_extensions_dialog_attached;
 	gtk_widget_class_set_template_from_resource(widget_class, GRESOURCE_PREFIX "/src/window/popular_extensions_dialog.ui");
 
-	gtk_widget_class_bind_template_callback(widget_class, on_manage_extensions_button_clicked);
     gtk_widget_class_bind_template_callback(widget_class, on_action_clicked);
     gtk_widget_class_bind_template_callback(widget_class, get_extension_name);
     gtk_widget_class_bind_template_callback(widget_class, get_extension_description);
@@ -595,6 +661,14 @@ popular_extensions_dialog_class_init(PopularExtensionsDialogClass* klass)
     gtk_widget_class_bind_template_callback(widget_class, on_sidebar_row_activated);
     gtk_widget_class_bind_template_callback(widget_class, on_vadjustment_changed);
     gtk_widget_class_bind_template_callback(widget_class, on_vadjustment_value_changed);
+
+    gtk_widget_class_bind_template_child(widget_class, PopularExtensionsDialog, sheet_body);
+    gtk_widget_class_bind_template_child(widget_class, PopularExtensionsDialog, sidebar_card_host);
+    gtk_widget_class_bind_template_child(widget_class, PopularExtensionsDialog, sidebar_card_content);
+    gtk_widget_class_bind_template_child(widget_class, PopularExtensionsDialog, content_card_host);
+    gtk_widget_class_bind_template_child(widget_class, PopularExtensionsDialog, content_card_content);
+    gtk_widget_class_bind_template_child(widget_class, PopularExtensionsDialog, footer_box);
+
     gtk_widget_class_bind_template_child(widget_class, PopularExtensionsDialog, sidebar_list_box);
     gtk_widget_class_bind_template_child(widget_class, PopularExtensionsDialog, content_vadjustment);
     gtk_widget_class_bind_template_child(widget_class, PopularExtensionsDialog, password_managers_label);

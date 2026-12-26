@@ -1,3 +1,4 @@
+#include <glib/gi18n.h>
 #include <gtk/gtk.h>
 
 #include <memory>
@@ -5,6 +6,7 @@
 #include <string>
 
 #include "app.h"
+#include "cirruskit/cirrus_controls.h"
 #include "import_profile_data_dialog.h"
 #include <core/sync/sync_service.h>
 
@@ -25,13 +27,42 @@ struct _ImportProfileDataDialog
 {
     AdwDialog parent;
 
+    GtkWidget* chrome_card;
+    GtkBox* sheet_body;
+    GtkBox* log_card_host;
+    GtkBox* log_card_content;
+    GtkBox* footer_box;
+
     GtkTextView* log_text_view;
-    GtkButton* ok_button;
-    GtkButton* cancel_button;
+    CirrusButton* ok_button;
+    CirrusButton* cancel_button;
     ImportProfileDataDialogPrivate private_data;
 };
 
 G_DEFINE_TYPE(ImportProfileDataDialog, import_profile_data_dialog, ADW_TYPE_DIALOG)
+
+static void
+wrap_in_section_card(GtkBox* host, GtkWidget* child, int pad_v, int pad_h)
+{
+    g_object_ref(child);
+    gtk_box_remove(host, child);
+    GtkWidget* card = cirrus_glass_card_new(CK_CARD_SECTION, 14.0f);
+    cirrus_glass_card_set_padding(CIRRUS_GLASS_CARD(card), pad_v, pad_h, pad_v, pad_h);
+    gtk_widget_set_hexpand(card, TRUE);
+    gtk_widget_set_vexpand(card, gtk_widget_get_vexpand(child));
+    cirrus_glass_card_set_child(CIRRUS_GLASS_CARD(card), child);
+    gtk_box_append(host, card);
+    g_object_unref(child);
+}
+
+static void
+on_dialog_map(GtkWidget* widget, gpointer)
+{
+    ImportProfileDataDialog* self = APP_IMPORT_PROFILE_DATA_DIALOG(widget);
+    if (self->chrome_card) {
+        cirrus_glass_card_animate_entrance(CIRRUS_GLASS_CARD(self->chrome_card));
+    }
+}
 
 static void
 append_log_line(ImportProfileDataDialog* self, const std::string& line)
@@ -76,7 +107,7 @@ import_profile_data_dialog_new_for_file_name(const char* file_name, orion::Profi
 }
 
 static void
-on_cancel_clicked(GtkButton* button, gpointer user_data)
+on_cancel_clicked(CirrusButton*, gpointer user_data)
 {
     ImportProfileDataDialog* self = APP_IMPORT_PROFILE_DATA_DIALOG(user_data);
     if (self->private_data.import_running && self->private_data.sync_service) {
@@ -94,7 +125,7 @@ on_cancel_clicked(GtkButton* button, gpointer user_data)
 }
 
 static void
-on_ok_clicked(GtkButton* button, gpointer user_data)
+on_ok_clicked(CirrusButton*, gpointer user_data)
 {
     adw_dialog_close(ADW_DIALOG(user_data));
 }
@@ -203,6 +234,32 @@ import_profile_data_dialog_init(ImportProfileDataDialog* self)
     std::construct_at(&self->private_data);
 
     gtk_widget_init_template(GTK_WIDGET(self));
+    adw_dialog_set_follows_content_size(ADW_DIALOG(self), TRUE);
+    adw_dialog_set_can_close(ADW_DIALOG(self), TRUE);
+
+    wrap_in_section_card(self->log_card_host, GTK_WIDGET(self->log_card_content), 8, 8);
+
+    GtkWidget* cancel_btn = cirrus_button_new(_("Cancel"), CK_BUTTON_SECONDARY);
+    gtk_widget_set_size_request(cancel_btn, 88, -1);
+    g_signal_connect(cancel_btn, "clicked", G_CALLBACK(on_cancel_clicked), self);
+    gtk_box_append(self->footer_box, cancel_btn);
+    self->cancel_button = CIRRUS_BUTTON(cancel_btn);
+
+    GtkWidget* ok_btn = cirrus_button_new(_("OK"), CK_BUTTON_PRIMARY);
+    gtk_widget_set_size_request(ok_btn, 88, -1);
+    gtk_widget_set_sensitive(ok_btn, FALSE);
+    g_signal_connect(ok_btn, "clicked", G_CALLBACK(on_ok_clicked), self);
+    gtk_box_append(self->footer_box, ok_btn);
+    self->ok_button = CIRRUS_BUTTON(ok_btn);
+
+    GtkWidget* body = GTK_WIDGET(self->sheet_body);
+    g_object_ref(body);
+    adw_dialog_set_child(ADW_DIALOG(self), nullptr);
+    self->chrome_card = cirrus_sheet_chrome_new(_("Import Profile Data"), body, 620, ADW_DIALOG(self));
+    g_object_unref(body);
+    adw_dialog_set_child(ADW_DIALOG(self), self->chrome_card);
+
+    g_signal_connect(self, "map", G_CALLBACK(on_dialog_map), nullptr);
 }
 
 static void
@@ -216,10 +273,9 @@ import_profile_data_dialog_class_init(ImportProfileDataDialogClass* klass)
     widget_class->unroot = import_profile_data_dialog_detached;
     gtk_widget_class_set_template_from_resource(widget_class, GRESOURCE_PREFIX "/src/window/import_profile_data_dialog.ui");
 
+    gtk_widget_class_bind_template_child(widget_class, ImportProfileDataDialog, sheet_body);
+    gtk_widget_class_bind_template_child(widget_class, ImportProfileDataDialog, log_card_host);
+    gtk_widget_class_bind_template_child(widget_class, ImportProfileDataDialog, log_card_content);
+    gtk_widget_class_bind_template_child(widget_class, ImportProfileDataDialog, footer_box);
     gtk_widget_class_bind_template_child(widget_class, ImportProfileDataDialog, log_text_view);
-    gtk_widget_class_bind_template_child(widget_class, ImportProfileDataDialog, ok_button);
-    gtk_widget_class_bind_template_child(widget_class, ImportProfileDataDialog, cancel_button);
-
-    gtk_widget_class_bind_template_callback(widget_class, on_cancel_clicked);
-    gtk_widget_class_bind_template_callback(widget_class, on_ok_clicked);
 }

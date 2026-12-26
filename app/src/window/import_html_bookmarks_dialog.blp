@@ -2,36 +2,70 @@ using Gtk 4.0;
 using Adw 1;
 
 template $ImportHtmlBookmarksDialog: Adw.Dialog {
-  content-width: 400;
-  content-height: 150;
+  content-width: 440;
+  title: _("Import Bookmarks");
   name: "import-html-bookmarks-dialog";
   can-close: false; // prevent closing the dialog while importing
+  styles ["cirrus-sheet-host"]
 
-  Box {
+  Box sheet_body {
     orientation: vertical;
-    spacing: 8;
+    spacing: 14;
+    halign: fill;
+    hexpand: true;
     margin-top: 16;
-    margin-end: 16;
-    margin-bottom: 16;
-    margin-start: 16;
+    margin-start: 18;
+    margin-end: 18;
+    margin-bottom: 18;
 
-    Label status_label {
-      label: _("Importing…");
-      halign: start;
+    Box {
+      orientation: vertical;
+      spacing: 6;
       hexpand: true;
+
+      Label {
+        label: _("Import Status");
+        halign: start;
+        margin-start: 6;
+        styles ["cirrus-section-title", "cirrus-section-header"]
+      }
+
+      Box status_card_host {
+        orientation: vertical;
+        hexpand: true;
+
+        Box status_card_content {
+          orientation: vertical;
+          spacing: 6;
+          hexpand: true;
+
+          Label status_label {
+            label: _("Importing…");
+            halign: start;
+            xalign: 0;
+            wrap: true;
+            hexpand: true;
+            styles ["cirrus-row-title"]
+          }
+
+          Label result_label {
+            halign: start;
+            xalign: 0;
+            wrap: true;
+            hexpand: true;
+            visible: false;
+            styles ["cirrus-row-subtitle"]
+          }
+        }
+      }
     }
-    Label result_label {
-      halign: start;
-      hexpand: true;
-    }
-    Button close_button {
-      label: _("Close");
-      hexpand: false;
+
+    Box footer_box {
+      orientation: horizontal;
+      spacing: 10;
       halign: end;
-      vexpand: true;
-      valign: end;
-      clicked => $on_close_clicked();
-      sensitive: false; // will be set to true when the result is ready
+      hexpand: true;
+      margin-top: 4;
     }
   }
 }

@@ -12,6 +12,21 @@
 #include <glib/gi18n.h>
 #if defined(ENABLE_WEBKIT) && ENABLE_WEBKIT
 #include <webkit/webkit.h>
+#ifndef WEBKIT_EDITING_COMMAND_CUT
+#define WEBKIT_EDITING_COMMAND_CUT "Cut"
+#endif
+#ifndef WEBKIT_EDITING_COMMAND_COPY
+#define WEBKIT_EDITING_COMMAND_COPY "Copy"
+#endif
+#ifndef WEBKIT_EDITING_COMMAND_PASTE
+#define WEBKIT_EDITING_COMMAND_PASTE "Paste"
+#endif
+#ifndef WEBKIT_EDITING_COMMAND_PASTE_AS_PLAIN_TEXT
+#define WEBKIT_EDITING_COMMAND_PASTE_AS_PLAIN_TEXT "PasteAsPlainText"
+#endif
+#ifndef WEBKIT_EDITING_COMMAND_SELECT_ALL
+#define WEBKIT_EDITING_COMMAND_SELECT_ALL "SelectAll"
+#endif
 #endif
 #include <regex>
 #include <rfl.hpp>
@@ -8119,7 +8134,7 @@ import_passwords_from_browser(GSimpleAction* self, GVariant* parameter, gpointer
     AdwDialog* dialog = adw_alert_dialog_new(
         _("Use Import From CSV file"),
         _("Export your passwords from the other browser as a CSV file"
-            " and import them into Orion using Import From CSV file action.")
+            " and import them into Cirrus using Import From CSV file action.")
     );
 
     adw_alert_dialog_add_response(ADW_ALERT_DIALOG(dialog), "ok", _("OK"));

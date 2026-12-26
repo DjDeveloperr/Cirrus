@@ -1,9 +1,11 @@
 #include <gdk/gdk.h>
+#include <glib/gi18n.h>
 
 #include "../app.h"
 
 #include <common/src/defer.h>
 
+#include "cirruskit/cirrus_controls.h"
 #include "manage_website_data_dialog.h"
 
 #include "window/main_window/orion_window_iface.h"
@@ -15,7 +17,13 @@
 
 struct _ManageWebsiteDataDialog
 {
-	AdwDialog parent;
+    AdwDialog parent;
+
+    GtkWidget* chrome_card;
+    GtkBox* sheet_body;
+    GtkBox* data_card_host;
+    GtkBox* data_card_content;
+    GtkBox* footer_box;
 
     GtkListView* view;
 
@@ -24,24 +32,37 @@ struct _ManageWebsiteDataDialog
 
 G_DEFINE_TYPE(ManageWebsiteDataDialog, manage_website_data_dialog, ADW_TYPE_DIALOG)
 
+static void
+wrap_in_section_card(GtkBox* host, GtkWidget* child)
+{
+    g_object_ref(child);
+    gtk_box_remove(host, child);
+    GtkWidget* card = cirrus_glass_card_new(CK_CARD_SECTION, 14.0f);
+    cirrus_glass_card_set_padding(CIRRUS_GLASS_CARD(card), 8, 10, 8, 10);
+    gtk_widget_set_hexpand(card, TRUE);
+    gtk_widget_set_vexpand(card, TRUE);
+    cirrus_glass_card_set_child(CIRRUS_GLASS_CARD(card), child);
+    gtk_box_append(host, card);
+    g_object_unref(child);
+}
+
 AdwDialog*
 manage_website_data_dialog_new()
 {
-	return ADW_DIALOG(g_object_new(MANAGE_WEBSITE_DATA_DIALOG_TYPE, NULL));
+    return ADW_DIALOG(g_object_new(MANAGE_WEBSITE_DATA_DIALOG_TYPE, NULL));
 }
 
 static void
-on_done_clicked(GtkButton* button, gpointer user_data)
+on_done_clicked(CirrusButton*, gpointer user_data)
 {
     adw_dialog_close(ADW_DIALOG(user_data));
 }
 
+#if defined(ENABLE_WEBKIT) && ENABLE_WEBKIT
 namespace orion::gtk {
 static void webkit_website_data_unref_wrapper(gpointer data) {
-#if defined(ENABLE_WEBKIT) && ENABLE_WEBKIT
     webkit_website_data_unref(static_cast<WebKitWebsiteData*>(data));
-#endif
-};
+}
 }
 
 
@@ -55,7 +76,6 @@ g_list_contains(GList* list, gpointer data)
     return FALSE;
 }
 
-#if defined(ENABLE_WEBKIT) && ENABLE_WEBKIT
 static detached_task
 remove_website_data(ManageWebsiteDataDialog* self, GList* list)
 {
@@ -65,7 +85,7 @@ remove_website_data(ManageWebsiteDataDialog* self, GList* list)
     defer([list]{ g_list_free_full(list, orion::gtk::webkit_website_data_unref_wrapper); });
     OrionWindow* win = ORION_WINDOW(gtk_widget_get_root(GTK_WIDGET(self)));
     if(!ORION_IS_WINDOW(win)) co_return;
-    
+
 
     WebExtensions::WebExtensionWebViewFactory& factory = orion_window_get_webview_factory(win);
     WebKitNetworkSession* session = WEBKIT_NETWORK_SESSION(factory.network_session());
@@ -109,7 +129,7 @@ remove_website_data(ManageWebsiteDataDialog* self, GList* list)
 #endif
 
 static void
-on_remove_clicked(GtkButton* button, gpointer user_data)
+on_remove_clicked(CirrusButton*, gpointer user_data)
 {
 #if defined(ENABLE_WEBKIT) && ENABLE_WEBKIT
     ManageWebsiteDataDialog* self = MANAGE_WEBSITE_DATA_DIALOG(user_data);
@@ -137,13 +157,15 @@ on_remove_clicked(GtkButton* button, gpointer user_data)
             list = g_list_prepend(list, webkit_website_data_ref(data));
         }
     }
-    
+
     remove_website_data(self, list);
+#else
+    (void)user_data;
 #endif
 }
 
 static void
-on_remove_all_clicked(GtkButton* button, gpointer user_data)
+on_remove_all_clicked(CirrusButton*, gpointer user_data)
 {
 #if defined(ENABLE_WEBKIT) && ENABLE_WEBKIT
     ManageWebsiteDataDialog* self = MANAGE_WEBSITE_DATA_DIALOG(user_data);
@@ -168,8 +190,10 @@ on_remove_all_clicked(GtkButton* button, gpointer user_data)
             list = g_list_prepend(list, webkit_website_data_ref(data));
         }
     }
-    
+
     remove_website_data(self, list);
+#else
+    (void)user_data;
 #endif
 }
 
@@ -184,8 +208,39 @@ static void
 manage_website_data_dialog_init(ManageWebsiteDataDialog* win)
 {
     win->search_filter = gtk_custom_filter_new(website_data_storage_item_filter_func, NULL, NULL);
-    
-	gtk_widget_init_template(GTK_WIDGET(win));
+
+    gtk_widget_init_template(GTK_WIDGET(win));
+    adw_dialog_set_follows_content_size(ADW_DIALOG(win), TRUE);
+    adw_dialog_set_can_close(ADW_DIALOG(win), TRUE);
+
+    wrap_in_section_card(win->data_card_host, GTK_WIDGET(win->data_card_content));
+
+    GtkWidget* remove_btn = cirrus_button_new(_("Remove"), CK_BUTTON_DESTRUCTIVE);
+    gtk_widget_set_size_request(remove_btn, 88, -1);
+    g_signal_connect(remove_btn, "clicked", G_CALLBACK(on_remove_clicked), win);
+    gtk_box_append(win->footer_box, remove_btn);
+
+    GtkWidget* remove_all_btn = cirrus_button_new(_("Remove all"), CK_BUTTON_DESTRUCTIVE);
+    gtk_widget_set_size_request(remove_all_btn, 100, -1);
+    g_signal_connect(remove_all_btn, "clicked", G_CALLBACK(on_remove_all_clicked), win);
+    gtk_box_append(win->footer_box, remove_all_btn);
+
+    GtkWidget* spacer = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+    gtk_widget_set_hexpand(spacer, TRUE);
+    gtk_box_append(win->footer_box, spacer);
+
+    GtkWidget* done_btn = cirrus_button_new(_("Done"), CK_BUTTON_PRIMARY);
+    gtk_widget_set_size_request(done_btn, 88, -1);
+    g_signal_connect(done_btn, "clicked", G_CALLBACK(on_done_clicked), win);
+    gtk_box_append(win->footer_box, done_btn);
+
+    // Reparent template sheet_body into pure-GPU Tahoe sheet chrome
+    GtkWidget* body = GTK_WIDGET(win->sheet_body);
+    g_object_ref(body);
+    adw_dialog_set_child(ADW_DIALOG(win), nullptr);
+    win->chrome_card = cirrus_sheet_chrome_new(_("Manage Website Data"), body, 560, ADW_DIALOG(win));
+    g_object_unref(body);
+    adw_dialog_set_child(ADW_DIALOG(win), win->chrome_card);
 }
 
 static detached_task
@@ -201,14 +256,14 @@ manage_website_data_dialog_populate(ManageWebsiteDataDialog* self)
     {
         OrionWindow* win = ORION_WINDOW(gtk_widget_get_root(GTK_WIDGET(self)));
         if(!ORION_IS_WINDOW(win)) co_return;
-        
+
 
         WebExtensions::WebExtensionWebViewFactory& factory = orion_window_get_webview_factory(win);
         WebKitNetworkSession* session = WEBKIT_NETWORK_SESSION(factory.network_session());
         if(!session) co_return;
         mgr = webkit_network_session_get_website_data_manager(session);
     }
-    
+
     auto res = co_await orion::gtk::await<webkit_website_data_manager_fetch, webkit_website_data_manager_fetch_finish>(mgr, WEBKIT_WEBSITE_DATA_ALL, nullptr);
 
     if(!orion::gtk::log_result_error(res))
@@ -216,7 +271,7 @@ manage_website_data_dialog_populate(ManageWebsiteDataDialog* self)
         GList* list = res.value();
         defer([list]{ g_list_free_full(list, orion::gtk::webkit_website_data_unref_wrapper); });
 
-        
+
         GListStore* store = g_list_store_new(G_TYPE_OBJECT);
 
         for(GList* current = list; current; current = current->next)
@@ -239,12 +294,13 @@ manage_website_data_dialog_populate(ManageWebsiteDataDialog* self)
         g_object_unref(selection);
     }
 #else
+    (void)self;
     return {};
 #endif
 }
 
 static GIcon*
-get_uri_favicon(GtkListItem* closure_object, const gchar* name, GtkImage* image)
+get_uri_favicon(GtkListItem*, const gchar* name, GtkImage* image)
 {
     OrionWindow* win = ORION_WINDOW(gtk_widget_get_root(GTK_WIDGET(image)));
     if(!ORION_IS_WINDOW(win)) return NULL;
@@ -263,8 +319,11 @@ static void
 manage_website_data_dialog_map(GtkWidget* widget)
 {
     GTK_WIDGET_CLASS(manage_website_data_dialog_parent_class)->map(widget);
-    
+
     ManageWebsiteDataDialog* self = MANAGE_WEBSITE_DATA_DIALOG(widget);
+    if (self->chrome_card) {
+        cirrus_glass_card_animate_entrance(CIRRUS_GLASS_CARD(self->chrome_card));
+    }
     manage_website_data_dialog_populate(self);
 }
 
@@ -272,7 +331,7 @@ static void
 manage_website_data_dialog_unmap(GtkWidget* widget)
 {
     GTK_WIDGET_CLASS(manage_website_data_dialog_parent_class)->unmap(widget);
-    
+
     ManageWebsiteDataDialog* self = MANAGE_WEBSITE_DATA_DIALOG(widget);
     gtk_list_view_set_model(self->view, NULL);
 }
@@ -296,11 +355,13 @@ manage_website_data_dialog_class_init(ManageWebsiteDataDialogClass* klass)
     widget_class->map = manage_website_data_dialog_map;
     widget_class->unmap = manage_website_data_dialog_unmap;
 
-	gtk_widget_class_set_template_from_resource(widget_class, GRESOURCE_PREFIX "/src/window/manage_website_data_dialog.ui");
+    gtk_widget_class_set_template_from_resource(widget_class, GRESOURCE_PREFIX "/src/window/manage_website_data_dialog.ui");
+    gtk_widget_class_bind_template_child(widget_class, ManageWebsiteDataDialog, sheet_body);
+    gtk_widget_class_bind_template_child(widget_class, ManageWebsiteDataDialog, data_card_host);
+    gtk_widget_class_bind_template_child(widget_class, ManageWebsiteDataDialog, data_card_content);
+    gtk_widget_class_bind_template_child(widget_class, ManageWebsiteDataDialog, footer_box);
     gtk_widget_class_bind_template_child(widget_class, ManageWebsiteDataDialog, view);
-    gtk_widget_class_bind_template_callback(widget_class, on_done_clicked);
-    gtk_widget_class_bind_template_callback(widget_class, on_remove_clicked);
-    gtk_widget_class_bind_template_callback(widget_class, on_remove_all_clicked);
+
     gtk_widget_class_bind_template_callback(widget_class, get_uri_favicon);
     gtk_widget_class_bind_template_callback(widget_class, on_entry_search_changed);
 }

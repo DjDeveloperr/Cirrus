@@ -1,4 +1,5 @@
 #include <gdk/gdk.h>
+#include <glib/gi18n.h>
 
 #include <algorithm>
 #include <limits>
@@ -6,6 +7,7 @@
 #include <vector>
 
 #include "app.h"
+#include "cirruskit/cirrus_controls.h"
 #include "filter_lists_dialog.h"
 #include "custom_filter_url_dialog.h"
 #include "util/click_util.h"
@@ -21,17 +23,26 @@ struct StagedFilterList {
 
 struct _FilterListsDialog
 {
-	AdwDialog parent;
+    AdwDialog parent;
+
+    GtkWidget* chrome_card;
+    GtkBox* sheet_body;
+    GtkBox* lists_card_host;
+    GtkBox* lists_card_content;
+    GtkBox* list_actions_box;
+    GtkBox* custom_card_host;
+    GtkBox* custom_card_content;
+    GtkBox* footer_box;
 
     GtkListBox* list_box;
     GtkTextBuffer* custom_filter_buffer;
     GtkCheckButton* custom_filters_check_button;
 
-    GtkButton* add_button;
-    GtkButton* remove_button;
+    CirrusButton* add_button;
+    CirrusButton* remove_button;
 
-    GtkButton* cancel_button;
-    GtkButton* done_button;
+    CirrusButton* cancel_button;
+    CirrusButton* done_button;
 
     std::vector<orion::FilterListDto>* filter_lists;
     std::vector<orion::FilterListDto>* original_filter_lists;
@@ -41,6 +52,20 @@ struct _FilterListsDialog
 };
 
 G_DEFINE_TYPE(FilterListsDialog, filter_lists_dialog, ADW_TYPE_DIALOG)
+
+static void
+wrap_in_section_card(GtkBox* host, GtkWidget* child, int pad_v, int pad_h, gboolean vexpand)
+{
+    g_object_ref(child);
+    gtk_box_remove(host, child);
+    GtkWidget* card = cirrus_glass_card_new(CK_CARD_SECTION, 14.0f);
+    cirrus_glass_card_set_padding(CIRRUS_GLASS_CARD(card), pad_v, pad_h, pad_v, pad_h);
+    gtk_widget_set_hexpand(card, TRUE);
+    gtk_widget_set_vexpand(card, vexpand);
+    cirrus_glass_card_set_child(CIRRUS_GLASS_CARD(card), child);
+    gtk_box_append(host, card);
+    g_object_unref(child);
+}
 
 static void stage_user_filter_list(FilterListsDialog* self, const orion::FilterListDto& filter_list);
 static void on_filter_list_toggled(GtkCheckButton* check_button, gpointer user_data);
@@ -87,7 +112,7 @@ get_next_user_filter_list_position(FilterListsDialog* self)
 }
 
 static void
-on_add_button_clicked(GtkButton* button, gpointer user_data)
+on_add_button_clicked(CirrusButton*, gpointer user_data)
 {
     FilterListsDialog* self = FILTER_LISTS_DIALOG(user_data);
     MainWindow* main_window = orion::gtk::get_root_main_window(GTK_WIDGET(self));
@@ -144,9 +169,8 @@ on_add_button_clicked(GtkButton* button, gpointer user_data)
 }
 
 static void
-on_cancel_button_clicked(GtkButton* button, gpointer user_data)
+on_cancel_button_clicked(CirrusButton*, gpointer user_data)
 {
-    (void)button;
     adw_dialog_close(ADW_DIALOG(user_data));
 }
 
@@ -287,6 +311,7 @@ create_filter_list_widget_from_dto(FilterListsDialog* self, const orion::FilterL
     gtk_widget_set_margin_start(label, 28);
     gtk_label_set_wrap(GTK_LABEL(label), TRUE);
     gtk_label_set_xalign(GTK_LABEL(label), 0.0);
+    gtk_widget_add_css_class(label, "cirrus-row-subtitle");
     gtk_box_append(GTK_BOX(box), label);
     add_filter_list_context_menu(self, box, dto);
     gtk_list_box_row_set_child(GTK_LIST_BOX_ROW(row), box);
@@ -495,7 +520,7 @@ on_filter_list_row_selected(GtkListBox*, GtkListBoxRow* row, gpointer user_data)
 }
 
 static void
-on_remove_button_clicked(GtkButton*, gpointer user_data)
+on_remove_button_clicked(CirrusButton*, gpointer user_data)
 {
     FilterListsDialog* self = FILTER_LISTS_DIALOG(user_data);
     const orion::FilterListDto* selected = get_filter_list(
@@ -719,7 +744,7 @@ on_staged_filter_list_operation_finished(
 }
 
 static void
-on_done_button_clicked(GtkButton* button, gpointer user_data)
+on_done_button_clicked(CirrusButton* button, gpointer user_data)
 {
     FilterListsDialog* self = FILTER_LISTS_DIALOG(user_data);
     if (self->staged_filter_lists->empty()
@@ -783,14 +808,54 @@ filter_lists_dialog_root(GtkWidget* widget)
 }
 
 static void
+on_filter_lists_dialog_map(FilterListsDialog* self)
+{
+    if (self->chrome_card) {
+        cirrus_glass_card_animate_entrance(CIRRUS_GLASS_CARD(self->chrome_card));
+    }
+}
+
+static void
 filter_lists_dialog_init(FilterListsDialog* self)
 {
     self->filter_lists = new std::vector<orion::FilterListDto>();
-	self->original_filter_lists = new std::vector<orion::FilterListDto>();
-	self->staged_filter_lists = new std::vector<StagedFilterList>();
-	self->staged_removed_filter_list_ids = new std::vector<orion::FilterListId>();
-	gtk_widget_init_template(GTK_WIDGET(self));
+    self->original_filter_lists = new std::vector<orion::FilterListDto>();
+    self->staged_filter_lists = new std::vector<StagedFilterList>();
+    self->staged_removed_filter_list_ids = new std::vector<orion::FilterListId>();
+    gtk_widget_init_template(GTK_WIDGET(self));
+    adw_dialog_set_follows_content_size(ADW_DIALOG(self), TRUE);
+    adw_dialog_set_can_close(ADW_DIALOG(self), TRUE);
 
+    wrap_in_section_card(self->lists_card_host, GTK_WIDGET(self->lists_card_content), 10, 12, TRUE);
+    wrap_in_section_card(self->custom_card_host, GTK_WIDGET(self->custom_card_content), 12, 14, FALSE);
+
+    self->add_button = CIRRUS_BUTTON(cirrus_button_new_icon("plus-large-symbolic", CK_BUTTON_SECONDARY));
+    gtk_widget_set_tooltip_text(GTK_WIDGET(self->add_button), _("Add Filter List"));
+    gtk_box_append(self->list_actions_box, GTK_WIDGET(self->add_button));
+
+    self->remove_button = CIRRUS_BUTTON(cirrus_button_new_icon("minus-large-symbolic", CK_BUTTON_DESTRUCTIVE));
+    gtk_widget_set_tooltip_text(GTK_WIDGET(self->remove_button), _("Remove Selected Filter List"));
+    gtk_widget_set_sensitive(GTK_WIDGET(self->remove_button), FALSE);
+    gtk_box_append(self->list_actions_box, GTK_WIDGET(self->remove_button));
+
+    self->cancel_button = CIRRUS_BUTTON(cirrus_button_new(_("Cancel"), CK_BUTTON_SECONDARY));
+    gtk_widget_set_size_request(GTK_WIDGET(self->cancel_button), 88, -1);
+    gtk_box_append(self->footer_box, GTK_WIDGET(self->cancel_button));
+
+    self->done_button = CIRRUS_BUTTON(cirrus_button_new(_("Done"), CK_BUTTON_PRIMARY));
+    gtk_widget_set_size_request(GTK_WIDGET(self->done_button), 88, -1);
+    gtk_widget_set_sensitive(GTK_WIDGET(self->done_button), FALSE);
+    gtk_box_append(self->footer_box, GTK_WIDGET(self->done_button));
+
+    // Reparent template sheet_body into pure-GPU Tahoe sheet chrome
+    GtkWidget* body = GTK_WIDGET(self->sheet_body);
+    g_object_ref(body);
+    adw_dialog_set_child(ADW_DIALOG(self), nullptr);
+    self->chrome_card = cirrus_sheet_chrome_new(_("Filter Lists"), body, 560, ADW_DIALOG(self));
+    g_object_unref(body);
+    adw_dialog_set_child(ADW_DIALOG(self), self->chrome_card);
+
+    g_signal_connect(self, "map", G_CALLBACK(on_filter_lists_dialog_map), NULL);
     g_signal_connect(self->add_button, "clicked", G_CALLBACK(on_add_button_clicked), self);
     g_signal_connect(self->remove_button, "clicked", G_CALLBACK(on_remove_button_clicked), self);
     g_signal_connect(self->list_box, "row-selected", G_CALLBACK(on_filter_list_row_selected), self);
@@ -841,11 +906,15 @@ filter_lists_dialog_class_init(FilterListsDialogClass* klass)
 
     GTK_WIDGET_CLASS(klass)->root = filter_lists_dialog_root;
     
+    gtk_widget_class_bind_template_child(GTK_WIDGET_CLASS(klass), FilterListsDialog, sheet_body);
+    gtk_widget_class_bind_template_child(GTK_WIDGET_CLASS(klass), FilterListsDialog, lists_card_host);
+    gtk_widget_class_bind_template_child(GTK_WIDGET_CLASS(klass), FilterListsDialog, lists_card_content);
+    gtk_widget_class_bind_template_child(GTK_WIDGET_CLASS(klass), FilterListsDialog, list_actions_box);
+    gtk_widget_class_bind_template_child(GTK_WIDGET_CLASS(klass), FilterListsDialog, custom_card_host);
+    gtk_widget_class_bind_template_child(GTK_WIDGET_CLASS(klass), FilterListsDialog, custom_card_content);
+    gtk_widget_class_bind_template_child(GTK_WIDGET_CLASS(klass), FilterListsDialog, footer_box);
+
     gtk_widget_class_bind_template_child(GTK_WIDGET_CLASS(klass), FilterListsDialog, list_box);
     gtk_widget_class_bind_template_child(GTK_WIDGET_CLASS(klass), FilterListsDialog, custom_filter_buffer);
     gtk_widget_class_bind_template_child(GTK_WIDGET_CLASS(klass), FilterListsDialog, custom_filters_check_button);
-    gtk_widget_class_bind_template_child(GTK_WIDGET_CLASS(klass), FilterListsDialog, add_button);
-	gtk_widget_class_bind_template_child(GTK_WIDGET_CLASS(klass), FilterListsDialog, remove_button);
-	gtk_widget_class_bind_template_child(GTK_WIDGET_CLASS(klass), FilterListsDialog, cancel_button);
-	gtk_widget_class_bind_template_child(GTK_WIDGET_CLASS(klass), FilterListsDialog, done_button);
 }

@@ -2,46 +2,64 @@ using Gtk 4.0;
 using Adw 1;
 
 template $ImportFromUrlDialog: Adw.Dialog {
-  width-request: 500;
+  content-width: 500;
+  title: _("Import from URL");
+  name: "import-from-url-dialog";
+  styles ["cirrus-sheet-host"]
 
-  Box {
+  Box sheet_body {
     orientation: vertical;
-    margin-start: 8;
-    margin-end: 8;
-    margin-top: 8;
-    margin-bottom: 8;
-
-    Label {
-      label: _("URL:");
-      halign: start;
-    }
-
-    Entry entry {
-      margin-top: 8;
-      placeholder-text: _("https://");
-    }
+    spacing: 14;
+    halign: fill;
+    hexpand: true;
+    margin-top: 16;
+    margin-start: 18;
+    margin-end: 18;
+    margin-bottom: 18;
 
     Box {
-      orientation: horizontal;
-      halign: end;
-      margin-top: 8;
+      orientation: vertical;
+      spacing: 6;
+      hexpand: true;
 
-      Button cancel_button {
-        label: _("Cancel");
-        clicked => $on_cancel_button_clicked();
+      Label {
+        label: _("Source URL");
+        halign: start;
+        margin-start: 6;
+        styles ["cirrus-section-title", "cirrus-section-header"]
       }
 
-      Button import_button {
-        label: _("Import");
-        styles ["suggested-action"]
-        margin-start: 8;
-        clicked => $on_import_button_clicked();
+      Box url_card_host {
+        orientation: vertical;
+        hexpand: true;
+
+        Box url_card_content {
+          orientation: vertical;
+          spacing: 8;
+          hexpand: true;
+
+          Label {
+            label: _("URL:");
+            halign: start;
+            xalign: 0;
+            styles ["cirrus-row-subtitle"]
+          }
+
+          Entry entry {
+            hexpand: true;
+            halign: fill;
+            placeholder-text: _("https://");
+          }
+        }
       }
     }
-  }
-}
 
-SizeGroup {
-  mode: horizontal;
-  widgets [cancel_button, import_button]
+    Box footer_box {
+      orientation: horizontal;
+      spacing: 10;
+      halign: end;
+      hexpand: true;
+      margin-top: 4;
+    }
+  }
 }

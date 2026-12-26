@@ -15,6 +15,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include <glib/gi18n.h>
 #include <gtk/gtk.h>
 #include <rfl/json.hpp>
 
@@ -23,6 +24,7 @@
 #include <common/src/uri.h>
 
 #include "app.h"
+#include "cirruskit/cirrus_controls.h"
 #include "import_from_browser_dialog.h"
 #include "util/ref_util.h"
 #include "window/main_window/main_window.h"
@@ -508,19 +510,49 @@ struct _ImportFromBrowserDialog
 {
     AdwDialog parent;
 
+    GtkWidget* chrome_card;
+    GtkBox* sheet_body;
+    GtkBox* profile_card_host;
+    GtkBox* profile_card_content;
+    GtkBox* items_card_host;
+    GtkBox* items_card_content;
+    GtkBox* footer_box;
+
     GtkLabel* browser_title_label;
     GtkLabel* browser_subtitle_label;
     GtkDropDown* profile_dropdown;
     GtkCheckButton* bookmarks_check;
     GtkCheckButton* history_check;
     GtkLabel* status_label;
-    GtkButton* cancel_button;
-    GtkButton* import_button;
+    CirrusButton* cancel_button;
+    CirrusButton* import_button;
 
     ImportDialogCppData* cpp_data;
 };
 
 G_DEFINE_TYPE(ImportFromBrowserDialog, import_from_browser_dialog, ADW_TYPE_DIALOG)
+
+static void
+wrap_in_section_card(GtkBox* host, GtkWidget* child, int pad_v, int pad_h)
+{
+    g_object_ref(child);
+    gtk_box_remove(host, child);
+    GtkWidget* card = cirrus_glass_card_new(CK_CARD_SECTION, 14.0f);
+    cirrus_glass_card_set_padding(CIRRUS_GLASS_CARD(card), pad_v, pad_h, pad_v, pad_h);
+    gtk_widget_set_hexpand(card, TRUE);
+    cirrus_glass_card_set_child(CIRRUS_GLASS_CARD(card), child);
+    gtk_box_append(host, card);
+    g_object_unref(child);
+}
+
+static void
+on_dialog_map(GtkWidget* widget, gpointer)
+{
+    ImportFromBrowserDialog* self = IMPORT_FROM_BROWSER_DIALOG(widget);
+    if (self->chrome_card) {
+        cirrus_glass_card_animate_entrance(CIRRUS_GLASS_CARD(self->chrome_card));
+    }
+}
 
 static void
 update_ui_for_selection(ImportFromBrowserDialog* self)
@@ -561,19 +593,19 @@ import_from_browser_dialog_new()
 }
 
 static void
-on_profile_selected(GtkDropDown* dropdown, GParamSpec* pspec, gpointer user_data)
+on_profile_selected(GtkDropDown*, GParamSpec*, gpointer user_data)
 {
     update_ui_for_selection(IMPORT_FROM_BROWSER_DIALOG(user_data));
 }
 
 static void
-on_option_toggled(GtkCheckButton* check, gpointer user_data)
+on_option_toggled(GtkCheckButton*, gpointer user_data)
 {
     update_ui_for_selection(IMPORT_FROM_BROWSER_DIALOG(user_data));
 }
 
 static void
-on_cancel_clicked(GtkButton* button, gpointer user_data)
+on_cancel_clicked(CirrusButton*, gpointer user_data)
 {
     adw_dialog_close(ADW_DIALOG(user_data));
 }
@@ -602,7 +634,7 @@ struct ImportProgress {
                 bookmarks_imported, history_imported);
             gtk_label_set_text(dlg->status_label, summary.c_str());
             gtk_widget_set_visible(GTK_WIDGET(dlg->status_label), TRUE);
-            gtk_button_set_label(dlg->import_button, _("Import"));
+            cirrus_button_set_label(dlg->import_button, _("Import"));
             update_ui_for_selection(dlg);
         }
     }
@@ -653,7 +685,7 @@ import_folder_contents(
 } // namespace
 
 static void
-on_import_clicked(GtkButton* button, gpointer user_data)
+on_import_clicked(CirrusButton*, gpointer user_data)
 {
     ImportFromBrowserDialog* self = IMPORT_FROM_BROWSER_DIALOG(user_data);
     if (!self->cpp_data || self->cpp_data->profiles.empty() || self->cpp_data->importing) return;
@@ -683,7 +715,7 @@ on_import_clicked(GtkButton* button, gpointer user_data)
     orion::ProfileId profile_id = main_window_get_current_profile_id(win);
 
     self->cpp_data->importing = true;
-    gtk_button_set_label(self->import_button, _("Importing…"));
+    cirrus_button_set_label(self->import_button, _("Importing…"));
     gtk_label_set_text(self->status_label, _("Reading browser data…"));
     gtk_widget_set_visible(GTK_WIDGET(self->status_label), TRUE);
     update_ui_for_selection(self);
@@ -705,7 +737,7 @@ on_import_clicked(GtkButton* button, gpointer user_data)
     size_t total_bm = bookmarks_tree.count_bookmarks();
     if (total_bm == 0 && history_entries.empty()) {
         self->cpp_data->importing = false;
-        gtk_button_set_label(self->import_button, _("Import"));
+        cirrus_button_set_label(self->import_button, _("Import"));
         gtk_label_set_text(self->status_label, _("No bookmarks or history entries found in this profile."));
         update_ui_for_selection(self);
         return;
@@ -768,6 +800,32 @@ import_from_browser_dialog_init(ImportFromBrowserDialog* self)
 {
     self->cpp_data = new ImportDialogCppData();
     gtk_widget_init_template(GTK_WIDGET(self));
+    adw_dialog_set_follows_content_size(ADW_DIALOG(self), TRUE);
+    adw_dialog_set_can_close(ADW_DIALOG(self), TRUE);
+
+    wrap_in_section_card(self->profile_card_host, GTK_WIDGET(self->profile_card_content), 12, 14);
+    wrap_in_section_card(self->items_card_host, GTK_WIDGET(self->items_card_content), 12, 14);
+
+    GtkWidget* cancel_btn = cirrus_button_new(_("Close"), CK_BUTTON_SECONDARY);
+    gtk_widget_set_size_request(cancel_btn, 88, -1);
+    g_signal_connect(cancel_btn, "clicked", G_CALLBACK(on_cancel_clicked), self);
+    gtk_box_append(self->footer_box, cancel_btn);
+    self->cancel_button = CIRRUS_BUTTON(cancel_btn);
+
+    GtkWidget* import_btn = cirrus_button_new(_("Import"), CK_BUTTON_PRIMARY);
+    gtk_widget_set_size_request(import_btn, 96, -1);
+    g_signal_connect(import_btn, "clicked", G_CALLBACK(on_import_clicked), self);
+    gtk_box_append(self->footer_box, import_btn);
+    self->import_button = CIRRUS_BUTTON(import_btn);
+
+    GtkWidget* body = GTK_WIDGET(self->sheet_body);
+    g_object_ref(body);
+    adw_dialog_set_child(ADW_DIALOG(self), nullptr);
+    self->chrome_card = cirrus_sheet_chrome_new(_("Import from Browser"), body, 480, ADW_DIALOG(self));
+    g_object_unref(body);
+    adw_dialog_set_child(ADW_DIALOG(self), self->chrome_card);
+
+    g_signal_connect(self, "map", G_CALLBACK(on_dialog_map), nullptr);
 
     self->cpp_data->profiles = detect_installed_profiles();
 
@@ -794,17 +852,19 @@ import_from_browser_dialog_class_init(ImportFromBrowserDialogClass* klass)
     GtkWidgetClass* widget_class = GTK_WIDGET_CLASS(klass);
     gtk_widget_class_set_template_from_resource(widget_class, GRESOURCE_PREFIX "/src/window/import_from_browser_dialog.ui");
 
+    gtk_widget_class_bind_template_child(widget_class, ImportFromBrowserDialog, sheet_body);
+    gtk_widget_class_bind_template_child(widget_class, ImportFromBrowserDialog, profile_card_host);
+    gtk_widget_class_bind_template_child(widget_class, ImportFromBrowserDialog, profile_card_content);
+    gtk_widget_class_bind_template_child(widget_class, ImportFromBrowserDialog, items_card_host);
+    gtk_widget_class_bind_template_child(widget_class, ImportFromBrowserDialog, items_card_content);
+    gtk_widget_class_bind_template_child(widget_class, ImportFromBrowserDialog, footer_box);
     gtk_widget_class_bind_template_child(widget_class, ImportFromBrowserDialog, browser_title_label);
     gtk_widget_class_bind_template_child(widget_class, ImportFromBrowserDialog, browser_subtitle_label);
     gtk_widget_class_bind_template_child(widget_class, ImportFromBrowserDialog, profile_dropdown);
     gtk_widget_class_bind_template_child(widget_class, ImportFromBrowserDialog, bookmarks_check);
     gtk_widget_class_bind_template_child(widget_class, ImportFromBrowserDialog, history_check);
     gtk_widget_class_bind_template_child(widget_class, ImportFromBrowserDialog, status_label);
-    gtk_widget_class_bind_template_child(widget_class, ImportFromBrowserDialog, cancel_button);
-    gtk_widget_class_bind_template_child(widget_class, ImportFromBrowserDialog, import_button);
 
     gtk_widget_class_bind_template_callback(widget_class, on_profile_selected);
     gtk_widget_class_bind_template_callback(widget_class, on_option_toggled);
-    gtk_widget_class_bind_template_callback(widget_class, on_cancel_clicked);
-    gtk_widget_class_bind_template_callback(widget_class, on_import_clicked);
 }

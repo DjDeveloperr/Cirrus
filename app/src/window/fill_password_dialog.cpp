@@ -1,6 +1,8 @@
 #include <gdk/gdk.h>
+#include <glib/gi18n.h>
 
 #include "app.h"
+#include "cirruskit/cirrus_controls.h"
 #include "fill_password_dialog.h"
 #include "window/main_window/main_window.h"
 #include "data_item/passwords_columnview_item.h"
@@ -13,15 +15,35 @@ struct _FillPasswordDialog
 {
     AdwDialog parent;
 
+    GtkWidget* chrome_card;
+    GtkBox* sheet_body;
+    GtkBox* list_card_host;
+    GtkBox* list_card_content;
+    GtkBox* footer_box;
+
     GtkEntry* search_entry;
     GtkColumnView* column_view;
-    GtkButton* fill_button;
+    CirrusButton* fill_button;
     GtkSingleSelection* selection;
     FillPasswordDialogResultCb result_cb;
     gpointer cb_user_data;
 };
 
 G_DEFINE_TYPE(FillPasswordDialog, fill_password_dialog, ADW_TYPE_DIALOG)
+
+static void
+wrap_in_section_card(GtkBox* host, GtkWidget* child)
+{
+    g_object_ref(child);
+    gtk_box_remove(host, child);
+    GtkWidget* card = cirrus_glass_card_new(CK_CARD_SECTION, 14.0f);
+    cirrus_glass_card_set_padding(CIRRUS_GLASS_CARD(card), 8, 10, 8, 10);
+    gtk_widget_set_hexpand(card, TRUE);
+    gtk_widget_set_vexpand(card, TRUE);
+    cirrus_glass_card_set_child(CIRRUS_GLASS_CARD(card), child);
+    gtk_box_append(host, card);
+    g_object_unref(child);
+}
 
 AdwDialog*
 fill_password_dialog_new(FillPasswordDialogResultCb cb, gpointer user_data)
@@ -33,7 +55,7 @@ fill_password_dialog_new(FillPasswordDialogResultCb cb, gpointer user_data)
 }
 
 static void
-on_fill_button_clicked(GtkButton* button, gpointer user_data)
+on_fill_button_clicked(CirrusButton*, gpointer user_data)
 {
     FillPasswordDialog* dialog = APP_FILL_PASSWORD_DIALOG(user_data);
     if (!dialog->result_cb) {
@@ -91,7 +113,7 @@ on_fill_button_clicked(GtkButton* button, gpointer user_data)
 }
 
 static void
-on_cancel_button_clicked(GtkButton* button, gpointer user_data)
+on_cancel_button_clicked(CirrusButton*, gpointer user_data)
 {
     adw_dialog_close(ADW_DIALOG(user_data));
 }
@@ -265,10 +287,42 @@ column_view_realize(GtkWidget* self, gpointer user_data)
 }
 
 static void
+on_fill_password_dialog_map(FillPasswordDialog* self)
+{
+    if (self->chrome_card) {
+        cirrus_glass_card_animate_entrance(CIRRUS_GLASS_CARD(self->chrome_card));
+    }
+}
+
+static void
 fill_password_dialog_init(FillPasswordDialog* self)
 {
     gtk_widget_init_template(GTK_WIDGET(self));
+    adw_dialog_set_follows_content_size(ADW_DIALOG(self), TRUE);
+    adw_dialog_set_can_close(ADW_DIALOG(self), TRUE);
 
+    wrap_in_section_card(self->list_card_host, GTK_WIDGET(self->list_card_content));
+
+    GtkWidget* cancel_btn = cirrus_button_new(_("Cancel"), CK_BUTTON_SECONDARY);
+    gtk_widget_set_size_request(cancel_btn, 88, -1);
+    g_signal_connect(cancel_btn, "clicked", G_CALLBACK(on_cancel_button_clicked), self);
+    gtk_box_append(self->footer_box, cancel_btn);
+
+    self->fill_button = CIRRUS_BUTTON(cirrus_button_new(_("Fill"), CK_BUTTON_PRIMARY));
+    gtk_widget_set_size_request(GTK_WIDGET(self->fill_button), 88, -1);
+    gtk_widget_set_sensitive(GTK_WIDGET(self->fill_button), FALSE);
+    g_signal_connect(self->fill_button, "clicked", G_CALLBACK(on_fill_button_clicked), self);
+    gtk_box_append(self->footer_box, GTK_WIDGET(self->fill_button));
+
+    // Reparent template sheet_body into pure-GPU Tahoe sheet chrome
+    GtkWidget* body = GTK_WIDGET(self->sheet_body);
+    g_object_ref(body);
+    adw_dialog_set_child(ADW_DIALOG(self), nullptr);
+    self->chrome_card = cirrus_sheet_chrome_new(_("Fill Password"), body, 560, ADW_DIALOG(self));
+    g_object_unref(body);
+    adw_dialog_set_child(ADW_DIALOG(self), self->chrome_card);
+
+    g_signal_connect(self, "map", G_CALLBACK(on_fill_password_dialog_map), NULL);
     g_signal_connect(self->column_view, "realize", G_CALLBACK(column_view_realize), self);
     g_signal_connect(self->column_view, "unrealize", G_CALLBACK(column_view_unrealize), self);
     g_signal_connect(self->search_entry, "changed", G_CALLBACK(on_search_entry_changed), self);
@@ -279,10 +333,11 @@ fill_password_dialog_class_init(FillPasswordDialogClass* klass)
 {
     gtk_widget_class_set_template_from_resource(GTK_WIDGET_CLASS(klass), GRESOURCE_PREFIX "/src/window/fill_password_dialog.ui");
 
+    gtk_widget_class_bind_template_child(GTK_WIDGET_CLASS(klass), FillPasswordDialog, sheet_body);
+    gtk_widget_class_bind_template_child(GTK_WIDGET_CLASS(klass), FillPasswordDialog, list_card_host);
+    gtk_widget_class_bind_template_child(GTK_WIDGET_CLASS(klass), FillPasswordDialog, list_card_content);
+    gtk_widget_class_bind_template_child(GTK_WIDGET_CLASS(klass), FillPasswordDialog, footer_box);
+
     gtk_widget_class_bind_template_child(GTK_WIDGET_CLASS(klass), FillPasswordDialog, column_view);
     gtk_widget_class_bind_template_child(GTK_WIDGET_CLASS(klass), FillPasswordDialog, search_entry);
-    gtk_widget_class_bind_template_child(GTK_WIDGET_CLASS(klass), FillPasswordDialog, fill_button);
-
-    gtk_widget_class_bind_template_callback(GTK_WIDGET_CLASS(klass), on_cancel_button_clicked);
-    gtk_widget_class_bind_template_callback(GTK_WIDGET_CLASS(klass), on_fill_button_clicked);
 }

@@ -2,81 +2,77 @@ using Gtk 4.0;
 using Adw 1;
 
 template $UpdatingOrionDialog: Adw.Dialog {
-  content-width: 410;
-  content-height: 170;
-  title: _("Updating Orion");
+  content-width: 420;
+  title: _("Updating Cirrus");
+  name: "updating-orion-dialog";
+  styles ["cirrus-sheet-host"]
 
-  Adw.ToolbarView {
-    [top]
-    Adw.HeaderBar {}
+  Box sheet_body {
+    orientation: vertical;
+    spacing: 14;
+    halign: fill;
+    hexpand: true;
+    margin-top: 18;
+    margin-start: 18;
+    margin-end: 18;
+    margin-bottom: 18;
 
-    Grid {
-      Box {
-        layout {
-          row: 0;
-          column: 0;
-        }
+    Box {
+      orientation: vertical;
+      spacing: 8;
+      halign: center;
+      hexpand: true;
 
-        Image {
-          name: "orion-logo";
-          icon-name: "orion-logo";
-          pixel-size: 60;
-          margin-start: 10;
-          margin-end: 10;
-          margin-top: 10;
-        }
+      Image {
+        name: "orion-logo";
+        icon-name: "orion-logo";
+        pixel-size: 56;
+        halign: center;
       }
 
-      Box {
-        layout {
-          row: 0;
-          column: 1;
-        }
+      Label {
+        label: _("Downloading Update…");
+        justify: center;
+        styles ["cirrus-row-title", "bold-text"]
+      }
+    }
+
+    Box progress_card_host {
+      orientation: vertical;
+      hexpand: true;
+
+      Box progress_card_content {
         orientation: vertical;
-        valign: start;
-        halign: start;
-        margin-start: 10;
-        margin-top: 20;
+        spacing: 8;
+        hexpand: true;
 
-        Box {
-          Label {
-            label: _("Downloading update...");
-          }
+        Label {
+          label: _("Downloading update...");
+          halign: start;
+          xalign: 0;
+          styles ["cirrus-row-title"]
         }
 
-        Box {
-          margin-top: 10;
-
-          ProgressBar progress_bar {
-            width-request: 300;
-            height-request: 20;
-          }
+        ProgressBar progress_bar {
+          hexpand: true;
+          valign: center;
         }
-      }
 
-      Box {
-        layout {
-          row: 1;
-          column: 1;
-        }
-        margin-start: 10;
         Label {
           label: _("10,7 MB of 83,6 MB"); // TODO: fill in actual size values
+          halign: start;
+          xalign: 0;
+          styles ["cirrus-row-subtitle"]
         }
       }
+    }
 
-      Box {
-        layout {
-          row: 1;
-          column: 1;
-        }
-        halign: end;
-
-        Button {
-          label: _("Cancel");
-          clicked => $on_cancel_clicked();
-        }
-      }
+    Box footer_box {
+      orientation: horizontal;
+      spacing: 10;
+      halign: end;
+      hexpand: true;
+      margin-top: 2;
     }
   }
 }

@@ -1,4 +1,5 @@
 #include <gdk/gdk.h>
+#include <glib/gi18n.h>
 
 #include <common/src/filter_list.h>
 #include <common/src/uuid.h>
@@ -9,6 +10,7 @@
 #include <regex>
 
 #include "../app.h"
+#include "cirruskit/cirrus_controls.h"
 #include "custom_filter_url_dialog.h"
 
 namespace {
@@ -18,11 +20,17 @@ constexpr char url_exists_callback_data_key[] = "url-exists-callback";
 
 struct _CustomFilterUrlDialog
 {
-	AdwDialog parent;
+    AdwDialog parent;
+
+    GtkWidget* chrome_card;
+    GtkBox* sheet_body;
+    GtkBox* form_card_host;
+    GtkBox* form_card_content;
+    GtkBox* footer_box;
 
     GtkEntry* url_entry;
-    GtkButton* cancel_button;
-    GtkButton* add_button;
+    CirrusButton* cancel_button;
+    CirrusButton* add_button;
     GtkEntry* title_entry;
     GtkTextView* description_text_view;
 
@@ -33,6 +41,19 @@ struct _CustomFilterUrlDialog
 };
 
 G_DEFINE_TYPE(CustomFilterUrlDialog, custom_filter_url_dialog, ADW_TYPE_DIALOG)
+
+static void
+wrap_in_section_card(GtkBox* host, GtkWidget* child)
+{
+    g_object_ref(child);
+    gtk_box_remove(host, child);
+    GtkWidget* card = cirrus_glass_card_new(CK_CARD_SECTION, 14.0f);
+    cirrus_glass_card_set_padding(CIRRUS_GLASS_CARD(card), 12, 14, 12, 14);
+    gtk_widget_set_hexpand(card, TRUE);
+    cirrus_glass_card_set_child(CIRRUS_GLASS_CARD(card), child);
+    gtk_box_append(host, card);
+    g_object_unref(child);
+}
 
 AdwDialog*
 custom_filter_url_dialog_new()
@@ -53,7 +74,7 @@ custom_filter_url_dialog_set_values(
     );
     gtk_editable_set_editable(GTK_EDITABLE(self->url_entry), FALSE);
     self->is_editing = true;
-    gtk_button_set_label(self->add_button, _("Save"));
+    cirrus_button_set_label(self->add_button, _("Save"));
 }
 
 void
@@ -97,7 +118,7 @@ custom_filter_url_dialog_set_url_exists_callback(
 }
 
 static void
-on_cancel_button_clicked(GtkButton* button, gpointer user_data)
+on_cancel_button_clicked(CirrusButton*, gpointer user_data)
 {
     adw_dialog_close(ADW_DIALOG(user_data));
 }
@@ -121,7 +142,7 @@ set_downloading(CustomFilterUrlDialog* self, bool is_downloading)
     gtk_widget_set_sensitive(GTK_WIDGET(self->url_entry), !is_downloading);
     gtk_widget_set_sensitive(GTK_WIDGET(self->title_entry), !is_downloading);
     gtk_widget_set_sensitive(GTK_WIDGET(self->description_text_view), !is_downloading);
-    gtk_button_set_label(
+    cirrus_button_set_label(
         self->add_button,
         is_downloading ? _("Downloading…") : (self->is_editing ? _("Save") : _("Add"))
     );
@@ -254,9 +275,8 @@ on_filter_list_download_finished(
 }
 
 static void
-on_add_button_clicked(GtkButton* button, gpointer user_data)
+on_add_button_clicked(CirrusButton*, gpointer user_data)
 {
-    (void)button;
     CustomFilterUrlDialog* self = CUSTOM_FILTER_URL_DIALOG(user_data);
     std::string url = gtk_editable_get_text(GTK_EDITABLE(self->url_entry));
     std::string title = gtk_editable_get_text(GTK_EDITABLE(self->title_entry));
@@ -322,12 +342,42 @@ custom_filter_url_dialog_finalize(GObject* object)
 }
 
 static void
+on_custom_filter_url_dialog_map(CustomFilterUrlDialog* self)
+{
+    if (self->chrome_card) {
+        cirrus_glass_card_animate_entrance(CIRRUS_GLASS_CARD(self->chrome_card));
+    }
+}
+
+static void
 custom_filter_url_dialog_init(CustomFilterUrlDialog* win)
 {
-	std::construct_at(&win->downloader);
-	std::construct_at(&win->download_path);
-	gtk_widget_init_template(GTK_WIDGET(win));
+    std::construct_at(&win->downloader);
+    std::construct_at(&win->download_path);
+    gtk_widget_init_template(GTK_WIDGET(win));
+    adw_dialog_set_follows_content_size(ADW_DIALOG(win), TRUE);
+    adw_dialog_set_can_close(ADW_DIALOG(win), TRUE);
 
+    wrap_in_section_card(win->form_card_host, GTK_WIDGET(win->form_card_content));
+
+    win->cancel_button = CIRRUS_BUTTON(cirrus_button_new(_("Cancel"), CK_BUTTON_SECONDARY));
+    gtk_widget_set_size_request(GTK_WIDGET(win->cancel_button), 88, -1);
+    gtk_box_append(win->footer_box, GTK_WIDGET(win->cancel_button));
+
+    win->add_button = CIRRUS_BUTTON(cirrus_button_new(_("Add"), CK_BUTTON_PRIMARY));
+    gtk_widget_set_size_request(GTK_WIDGET(win->add_button), 88, -1);
+    gtk_widget_set_sensitive(GTK_WIDGET(win->add_button), FALSE);
+    gtk_box_append(win->footer_box, GTK_WIDGET(win->add_button));
+
+    // Reparent template sheet_body into pure-GPU Tahoe sheet chrome
+    GtkWidget* body = GTK_WIDGET(win->sheet_body);
+    g_object_ref(body);
+    adw_dialog_set_child(ADW_DIALOG(win), nullptr);
+    win->chrome_card = cirrus_sheet_chrome_new(_("Add Custom Filter"), body, 460, ADW_DIALOG(win));
+    g_object_unref(body);
+    adw_dialog_set_child(ADW_DIALOG(win), win->chrome_card);
+
+    g_signal_connect(win, "map", G_CALLBACK(on_custom_filter_url_dialog_map), NULL);
     g_signal_connect(win->url_entry, "changed", G_CALLBACK(on_url_entry_changed), win);
     g_signal_connect(win->cancel_button, "clicked", G_CALLBACK(on_cancel_button_clicked), win);
     g_signal_connect(win->add_button, "clicked", G_CALLBACK(on_add_button_clicked), win);
@@ -336,12 +386,15 @@ custom_filter_url_dialog_init(CustomFilterUrlDialog* win)
 static void
 custom_filter_url_dialog_class_init(CustomFilterUrlDialogClass* klass)
 {
-	G_OBJECT_CLASS(klass)->finalize = custom_filter_url_dialog_finalize;
-	gtk_widget_class_set_template_from_resource(GTK_WIDGET_CLASS(klass), GRESOURCE_PREFIX "/src/window/custom_filter_url_dialog.ui");
-    
-	gtk_widget_class_bind_template_child(GTK_WIDGET_CLASS(klass), CustomFilterUrlDialog, url_entry);
-	gtk_widget_class_bind_template_child(GTK_WIDGET_CLASS(klass), CustomFilterUrlDialog, cancel_button);
-    gtk_widget_class_bind_template_child(GTK_WIDGET_CLASS(klass), CustomFilterUrlDialog, add_button);
+    G_OBJECT_CLASS(klass)->finalize = custom_filter_url_dialog_finalize;
+    gtk_widget_class_set_template_from_resource(GTK_WIDGET_CLASS(klass), GRESOURCE_PREFIX "/src/window/custom_filter_url_dialog.ui");
+
+    gtk_widget_class_bind_template_child(GTK_WIDGET_CLASS(klass), CustomFilterUrlDialog, sheet_body);
+    gtk_widget_class_bind_template_child(GTK_WIDGET_CLASS(klass), CustomFilterUrlDialog, form_card_host);
+    gtk_widget_class_bind_template_child(GTK_WIDGET_CLASS(klass), CustomFilterUrlDialog, form_card_content);
+    gtk_widget_class_bind_template_child(GTK_WIDGET_CLASS(klass), CustomFilterUrlDialog, footer_box);
+
+    gtk_widget_class_bind_template_child(GTK_WIDGET_CLASS(klass), CustomFilterUrlDialog, url_entry);
     gtk_widget_class_bind_template_child(GTK_WIDGET_CLASS(klass), CustomFilterUrlDialog, title_entry);
     gtk_widget_class_bind_template_child(GTK_WIDGET_CLASS(klass), CustomFilterUrlDialog, description_text_view);
 }

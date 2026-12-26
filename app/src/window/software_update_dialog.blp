@@ -2,114 +2,112 @@ using Gtk 4.0;
 using Adw 1;
 
 template $SoftwareUpdateDialog: Adw.Dialog {
-  content-width: 700;
-  content-height: 716;
+  content-width: 460;
   title: _("Software Update");
+  name: "software-update-dialog";
+  styles ["cirrus-sheet-host"]
 
-  Adw.ToolbarView {
-    [top]
-    Adw.HeaderBar {}
+  Box sheet_body {
+    orientation: vertical;
+    spacing: 14;
+    halign: fill;
+    hexpand: true;
+    margin-top: 16;
+    margin-start: 18;
+    margin-end: 18;
+    margin-bottom: 18;
 
-    Grid {
-      margin-top: 16;
+    Box {
+      orientation: horizontal;
+      spacing: 14;
+      hexpand: true;
 
-      Box {
-        layout {
-          row: 0;
-          column: 0;
-        }
-
-        Image {
-          name: "orion-logo";
-          icon-name: "orion-logo";
-          pixel-size: 64;
-          margin-start: 16;
-          margin-end: 16;
-        }
+      Image {
+        name: "orion-logo";
+        icon-name: "orion-logo";
+        pixel-size: 52;
+        valign: start;
       }
 
       Box {
-        layout {
-          row: 0;
-          column: 1;
-        }
         orientation: vertical;
+        spacing: 6;
+        hexpand: true;
+        valign: center;
 
-        Box {
-          Label {
-            label: _("A new version of Orion is available!");
-            styles ["bold-text"]
-          }
+        Label {
+          label: _("A new version of Cirrus is available!");
+          halign: start;
+          xalign: 0;
+          wrap: true;
+          styles ["cirrus-row-title", "bold-text"]
         }
-        Box {
-          margin-top: 8;
-          margin-end: 16;
-          Label {
-            label: _("Orion <NEW_VERSION> is now available—you have <OLD_VERSION>. Would you like to download it now?"); // TODO: replace with actual versions
-            styles ["small-text"]
-          }
-        }
-        Box {
-          margin-top: 14;
-          Label {
-            label: _("Release Notes:");
-          }
+
+        Label {
+          label: _("Cirrus <NEW_VERSION> is now available—you have <OLD_VERSION>. Would you like to download it now?"); // TODO: replace with actual versions
+          halign: start;
+          xalign: 0;
+          wrap: true;
+          styles ["cirrus-row-subtitle"]
         }
       }
+    }
 
-      Box {
-        layout {
-          row: 1;
-          column: 1;
+    Box notes_card_host {
+      orientation: vertical;
+      hexpand: true;
+
+      Box notes_card_content {
+        orientation: vertical;
+        spacing: 8;
+        hexpand: true;
+
+        Label {
+          label: _("Release Notes");
+          halign: start;
+          xalign: 0;
+          styles ["cirrus-section-title"]
         }
-        margin-end: 16;
+
         ScrolledWindow {
-          styles ["gray-background"]
           // TODO: load page with actual release notes (WebKit view)
-          min-content-height: 480;
-          min-content-width: 640;
+          hexpand: true;
+          min-content-height: 200;
+          max-content-height: 260;
+
           Label {
             label: _("WebKit web page with release notes");
+            halign: center;
+            valign: center;
+            wrap: true;
+            justify: center;
+            styles ["cirrus-row-subtitle"]
           }
         }
       }
+    }
 
-      Box {
-        layout {
-          row: 2;
-          column: 1;
-        }
+    Box options_card_host {
+      orientation: vertical;
+      hexpand: true;
+
+      Box options_card_content {
+        orientation: vertical;
+        hexpand: true;
+
         CheckButton {
-          styles ["small-text"]
           label: _("Automatically check for updates");
-          margin-top: 8;
-          margin-end: 16;
+          halign: start;
         }
       }
-      Box {
-        layout {
-          row: 3;
-          column: 1;
-        }
-        Button {
-          label: _("Skip This Version");
-          margin-top: 8;
-        }
-      }
-      Box {
-        layout {
-          row: 3;
-          column: 1;
-        }
-        halign: end;
-        margin-end: 16;
-        Button {
-          label: _("Install Update");
-          styles ["suggested-action"]
-          margin-top: 8;
-          clicked => $on_install_update_clicked();
-        }
-      }
+    }
+
+    Box footer_box {
+      orientation: horizontal;
+      spacing: 10;
+      halign: fill;
+      hexpand: true;
+      margin-top: 2;
     }
   }
 }

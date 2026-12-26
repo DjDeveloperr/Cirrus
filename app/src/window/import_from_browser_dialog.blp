@@ -2,104 +2,146 @@ using Gtk 4.0;
 using Adw 1;
 
 template $ImportFromBrowserDialog: Adw.Dialog {
-  content-width: 440;
+  content-width: 480;
   name: "import-from-browser-dialog";
   title: _("Import from Browser");
+  styles ["cirrus-sheet-host"]
 
-  Adw.ToolbarView {
-    [top]
-    Adw.HeaderBar {}
+  Box sheet_body {
+    orientation: vertical;
+    spacing: 14;
+    halign: fill;
+    hexpand: true;
+    margin-top: 16;
+    margin-start: 18;
+    margin-end: 18;
+    margin-bottom: 18;
 
     Box {
-      orientation: vertical;
+      orientation: horizontal;
       spacing: 12;
-      margin-top: 8;
-      margin-end: 16;
-      margin-bottom: 16;
-      margin-start: 16;
+      hexpand: true;
+      valign: center;
 
-      Box {
-        spacing: 10;
-        Image {
-          icon-name: "orion-logo";
-          pixel-size: 32;
-        }
-        Box {
-          orientation: vertical;
-          valign: center;
-
-          Label browser_title_label {
-            label: _("Import Browser Data");
-            halign: start;
-            styles ["title-4"]
-          }
-          Label browser_subtitle_label {
-            label: _("Chrome, Chromium, Brave, and Firefox");
-            halign: start;
-            styles ["dim-label", "caption"]
-          }
-        }
-      }
-
-      Separator {}
-
-      Label {
-        label: _("Select browser profile:");
-        halign: start;
-      }
-
-      DropDown profile_dropdown {
-        hexpand: true;
-        notify::selected => $on_profile_selected();
-      }
-
-      Label {
-        label: _("Select the items to import:");
-        halign: start;
-        margin-top: 4;
+      Image {
+        icon-name: "orion-logo";
+        pixel-size: 40;
+        valign: center;
       }
 
       Box {
         orientation: vertical;
-        spacing: 4;
-
-        CheckButton bookmarks_check {
-          label: _("Bookmarks");
-          active: true;
-          toggled => $on_option_toggled();
-        }
-
-        CheckButton history_check {
-          label: _("History");
-          active: true;
-          toggled => $on_option_toggled();
-        }
-      }
-
-      Label status_label {
-        halign: start;
-        wrap: true;
-        xalign: 0;
-        visible: false;
-        styles ["dim-label", "caption"]
-      }
-
-      Box {
-        halign: end;
+        spacing: 2;
+        valign: center;
         hexpand: true;
-        spacing: 8;
-        margin-top: 8;
 
-        Button cancel_button {
-          label: _("Close");
-          clicked => $on_cancel_clicked();
+        Label browser_title_label {
+          label: _("Import Browser Data");
+          halign: start;
+          xalign: 0;
+          styles ["cirrus-row-title", "bold-text"]
         }
-        Button import_button {
-          label: _("Import");
-          clicked => $on_import_clicked();
-          styles ["suggested-action"]
+
+        Label browser_subtitle_label {
+          label: _("Chrome, Chromium, Brave, and Firefox");
+          halign: start;
+          xalign: 0;
+          ellipsize: middle;
+          styles ["cirrus-row-subtitle"]
         }
       }
+    }
+
+    Box {
+      orientation: vertical;
+      spacing: 6;
+      hexpand: true;
+
+      Label {
+        label: _("Browser Profile");
+        halign: start;
+        margin-start: 6;
+        styles ["cirrus-section-title", "cirrus-section-header"]
+      }
+
+      Box profile_card_host {
+        orientation: vertical;
+        hexpand: true;
+
+        Box profile_card_content {
+          orientation: vertical;
+          spacing: 8;
+          hexpand: true;
+
+          Label {
+            label: _("Select browser profile:");
+            halign: start;
+            xalign: 0;
+            styles ["cirrus-row-subtitle"]
+          }
+
+          DropDown profile_dropdown {
+            hexpand: true;
+            halign: fill;
+            notify::selected => $on_profile_selected();
+          }
+        }
+      }
+    }
+
+    Box {
+      orientation: vertical;
+      spacing: 6;
+      hexpand: true;
+
+      Label {
+        label: _("Items to Import");
+        halign: start;
+        margin-start: 6;
+        styles ["cirrus-section-title", "cirrus-section-header"]
+      }
+
+      Box items_card_host {
+        orientation: vertical;
+        hexpand: true;
+
+        Box items_card_content {
+          orientation: vertical;
+          spacing: 6;
+          hexpand: true;
+
+          CheckButton bookmarks_check {
+            label: _("Bookmarks");
+            active: true;
+            halign: start;
+            toggled => $on_option_toggled();
+          }
+
+          CheckButton history_check {
+            label: _("History");
+            active: true;
+            halign: start;
+            toggled => $on_option_toggled();
+          }
+        }
+      }
+    }
+
+    Label status_label {
+      halign: start;
+      wrap: true;
+      xalign: 0;
+      margin-start: 6;
+      visible: false;
+      styles ["cirrus-row-subtitle"]
+    }
+
+    Box footer_box {
+      orientation: horizontal;
+      spacing: 10;
+      halign: end;
+      hexpand: true;
+      margin-top: 4;
     }
   }
 }

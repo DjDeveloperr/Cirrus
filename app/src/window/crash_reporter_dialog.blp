@@ -2,180 +2,162 @@ using Gtk 4.0;
 using Adw 1;
 
 template $CrashReporterDialog: Adw.Dialog {
-  content-width: 250;
-  content-height: 500;
+  content-width: 460;
   title: _("Crash Reporter");
   name: "crash-reporter-dialog";
+  styles ["cirrus-sheet-host"]
 
-  Adw.ToolbarView {
-    [top]
-    Adw.HeaderBar {}
+  Box sheet_body {
+    orientation: vertical;
+    spacing: 12;
+    halign: fill;
+    hexpand: true;
+    margin-top: 16;
+    margin-start: 18;
+    margin-end: 18;
+    margin-bottom: 18;
+
     Box {
       orientation: vertical;
-      margin-start: 16;
-      margin-end: 16;
-      
-      Box {
+      spacing: 6;
+      halign: fill;
+      hexpand: true;
+
+      Label {
+        label: _("New Crash Log Found");
         halign: start;
-        Label {
-          styles [
-            "bold-text"
-          ]
-          label: _("New Crash Log Found");
-        }
-      }
-      Box {          
-        margin-top: 12;
-        margin-bottom: 5;
-        halign: start;
-        Label {          
-          label: _("To help us diagnose and fix the problem you can send us a crash report. You can see the crash report by clicking on 'Show Details...' button. ");
-          width-chars: 40;
-          wrap: true;
-        }
+        xalign: 0;
+        styles ["cirrus-row-title", "bold-text"]
       }
 
-      Expander {
-        label-widget: Label {
-          label: "Show Details";
-          styles ["bold-text"]
-          margin-start: 2;
-        };
+      Label {
+        label: _("To help us diagnose and fix the problem, you can send us a crash report. Expand “Show Details” below to inspect the report.");
+        halign: start;
+        xalign: 0;
+        wrap: true;
+        styles ["cirrus-row-subtitle"]
+      }
+    }
+
+    Box details_card_host {
+      orientation: vertical;
+      hexpand: true;
+
+      Box details_card_content {
+        orientation: vertical;
+        spacing: 10;
+        hexpand: true;
+
+        Expander {
+          label-widget: Label {
+            label: _("Show Details");
+            styles ["cirrus-row-title", "bold-text"]
+            margin-start: 2;
+          };
+
+          ScrolledWindow {
+            margin-top: 8;
+            hexpand: true;
+            min-content-height: 110;
+            max-content-height: 150;
+
+            TextView details_text_view {
+              hexpand: true;
+              vexpand: true;
+              wrap-mode: word;
+              editable: false;
+              cursor-visible: true;
+              styles ["frame", "monospace-font"]
+            }
+          }
+        }
+
+        Separator {
+          styles ["cirrus-row-divider"]
+        }
+
+        Label {
+          label: _("Describe what led to the crash (optional)");
+          halign: start;
+          xalign: 0;
+          wrap: true;
+          styles ["cirrus-row-subtitle"]
+        }
 
         ScrolledWindow {
-          margin-top: 8;
-          margin-bottom: 5;
           hexpand: true;
-          vexpand: true;        
-          max-content-height: 200;        
-          max-content-width: 400;        
-          min-content-height: 200;        
-          min-content-width: 400;                  
-          TextView details_text_view {
-            margin-top: 5;
-            margin-bottom: 5;
+          min-content-height: 84;
+          max-content-height: 110;
+
+          TextView DescriptionWhatLeadTextView {
             hexpand: true;
-            //halign: fill;
             vexpand: true;
             wrap-mode: word;
-            editable: false;
+            editable: true;
             cursor-visible: true;
-            styles ["frame", "monospace-font"]
-          }  //to add crash log details here
-        }               
+            styles ["frame"]
+          }
+        }
       }
+    }
 
-      Box {          
-        margin-top: 8;
-        margin-bottom: 5;
-        halign: start;
+    Box options_card_host {
+      orientation: vertical;
+      hexpand: true;
+
+      Box options_card_content {
+        orientation: vertical;
+        spacing: 8;
         hexpand: true;
-        Label {      
-          xalign: 0;    
-          label: _("Describe what lead to the crash to help us to find and fix the problem (optional)");
-          width-chars: 40;
-          wrap: true;
-        }
-      } 
-      ScrolledWindow {
-        margin-top: 5;
-        margin-bottom: 5;
-        hexpand: true;
-        vexpand: true;        
-        max-content-height: 200;        
-        max-content-width: 400;        
-        min-content-height: 200;        
-        min-content-width: 400;                   
-        TextView DescriptionWhatLeadTextView {
-          margin-top: 10;
-          margin-bottom: 5;
-          hexpand: true;
-          //halign: fill;
-          vexpand: true;
-          wrap-mode: word;
-          editable: true;
-          cursor-visible: true; 
-          styles ["frame"]       
-        }  
-      }               
-      Box {          
-        margin-top: 8;
-        margin-bottom: 5;
-        halign: start;
+
         CheckButton AllowOrionToContactMeCheckButton {
-          label: _("Allow Orion to contact me about this report");
-          active: false; // Default unchecked
-          hexpand: false;
+          label: _("Allow Cirrus to contact me about this report");
+          active: false;
           halign: start;
-          valign: center;                  
         }
-      }      
-      Box {
-        margin-bottom: 5;
-        halign: start;
 
         Entry InvocationCharacterEntry {
-          hexpand: true; 
-          halign: fill; 
-          width-chars: 60;  
+          hexpand: true;
+          halign: fill;
           activates-default: false;
+          placeholder-text: _("Email address (optional)");
           tooltip-text: _("Enter your email address here");
         }
-      }
-      Separator {
-        margin-top:16;
-        orientation:horizontal;
-      }
-      Box {          
-        margin-top: 16;
-        halign: start;
+
+        Separator {
+          margin-top: 2;
+          margin-bottom: 2;
+          styles ["cirrus-row-divider"]
+        }
+
         CheckButton SendAdditionalDebugInformationCheckButton {
           label: _("Send additional debug information (open tabs, website settings...)");
-          active: true; 
-          hexpand: false;
+          active: true;
           halign: start;
-          valign: center;                  
         }
-      }
-      Box {          
-        margin-top: 8;
-        halign: start;
+
         CheckButton SendCrashReportAutomaticallyCheckButton {
-          label: _("Send crash report automatically");
-          active: false; 
-          hexpand: false;
+          label: _("Send crash reports automatically");
+          active: false;
           halign: start;
-          valign: center;                  
         }
-      }
-      Box {
-        margin-start: 8;
+
         Label {
           label: _("You can skip this alert in the future by automatically sending crash reports. You can change this setting in Preferences.");
           wrap: true;
           xalign: 0;
-          max-width-chars: 40;
-          styles ["dimmed-text"]
-        }
-      }
-      Box {        
-        margin-top: 8;
-        margin-bottom: 16;
-        homogeneous: true;
-        hexpand: true; 
-        halign: end; 
-        Button {
-          label: _("Don't Send");
-          clicked => $on_dont_send_clicked();
-        }                  
-        Button {
-          label: _("Send Crash Log");
-          margin-start: 8;
-          styles ["suggested-action"]
-          clicked => $on_send_crash_log_clicked();
+          halign: start;
+          styles ["cirrus-row-subtitle"]
         }
       }
     }
+
+    Box footer_box {
+      orientation: horizontal;
+      spacing: 10;
+      halign: end;
+      hexpand: true;
+      margin-top: 2;
+    }
   }
 }
-

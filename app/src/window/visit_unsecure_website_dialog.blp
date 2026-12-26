@@ -2,76 +2,57 @@ using Gtk 4.0;
 using Adw 1;
 
 template $VisitUnsecureWebsiteDialog: Adw.Dialog {
-  content-width: 320;
-  content-height: 250;
+  content-width: 420;
   title: _("Visit Unsecure Website");
-  //TODO nastav jmeno
+  name: "visit-unsecure-website-dialog";
+  styles ["cirrus-sheet-host"]
 
-  Adw.ToolbarView {
-    //[top]
-   // Adw.HeaderBar {}
+  Box sheet_body {
+    orientation: vertical;
+    spacing: 16;
+    halign: fill;
+    hexpand: true;
+    margin-top: 18;
+    margin-start: 18;
+    margin-end: 18;
+    margin-bottom: 18;
 
     Box {
       orientation: vertical;
-      Box {
-        margin-top: 20;
+      spacing: 10;
+      halign: center;
+      hexpand: true;
+
+      Image {
+        name: "orion-logo";
+        icon-name: "orion-logo";
+        pixel-size: 56;
         halign: center;
-        Image {
-          name: "orion-logo";
-          icon-name: "orion-logo";
-          pixel-size: 49;
-          margin-start: 40;
-          margin-end: 40;
-        }
       }
 
-      Box {
-        orientation: vertical;
-        margin-top: 20;
-        margin-bottom: 20;
-        margin-end: 20;
-        margin-start: 20;
-        spacing: 10;
+      Label {
+        label: _("Connection Is Not Private");
+        max-width-chars: 36;
+        wrap: true;
+        justify: center;
+        styles ["cirrus-row-title", "bold-text"]
+      }
 
-        Label perm_label{
-          wrap: true;
-          max-width-chars: 60;
-          width-chars:15;
-          justify: center;
-          styles [
-            "bold-text"
-          ]
-          label: _("Are you sure you want to visit this website on a connection that is not private?");
-        }
-
-        Button allow_once_button {
-          label: _("Allow Once");
-          margin-top: 10;
-          hexpand: true;
-          halign: fill;
-          clicked => $on_allow_once_button_clicked();
-        }
-
-        Button allow_always_button {
-          label: _("Always Allow for This Website");
-          hexpand: true;
-          halign: fill;
-          clicked => $on_allow_always_button_clicked();
-        }
-
-        Button dont_allow_button {
-          label: _("Cancel");
-          styles ["suggested-action"]
-          margin-top: 10;
-          hexpand: true;
-          halign: fill;
-          clicked => $on_cancel_button_clicked();
-        }
+      Label perm_label {
+        label: _("Are you sure you want to visit this website on a connection that is not private?");
+        max-width-chars: 44;
+        wrap: true;
+        justify: center;
+        styles ["cirrus-row-subtitle"]
       }
     }
+
+    Box footer_box {
+      orientation: vertical;
+      spacing: 8;
+      halign: fill;
+      hexpand: true;
+      margin-top: 2;
+    }
   }
-}
-SizeGroup {
-  mode: horizontal;
-  widgets [allow_once_button, allow_always_button, dont_allow_button]
 }

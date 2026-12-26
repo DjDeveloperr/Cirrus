@@ -2,56 +2,50 @@ using Gtk 4.0;
 using Adw 1;
 
 template $YesCancelDialog: Adw.Dialog {
-  width-request: 250;
-  height-request: 150;
-  title: _("Yes Cancel");
-    
-  Box {
+  content-width: 380;
+  title: _("Reset Erased Elements");
+  name: "yes-cancel-dialog";
+  styles ["cirrus-sheet-host"]
+
+  Box sheet_body {
     orientation: vertical;
-    margin-start: 16;
-    margin-end: 16;
-    margin-top: 16;
-    margin-bottom: 16;
+    spacing: 16;
+    halign: fill;
+    hexpand: true;
+    margin-top: 18;
+    margin-start: 18;
+    margin-end: 18;
+    margin-bottom: 18;
 
     Box {
+      orientation: vertical;
+      spacing: 10;
       halign: center;
+      hexpand: true;
+
       Image {
         name: "orion-logo";
         icon-name: "orion-logo";
-        pixel-size: 48;
+        pixel-size: 56;
+        halign: center;
+      }
+
+      Label {
+        label: _("Are you sure that you want to reset all erased elements?");
+        wrap: true;
+        max-width-chars: 36;
+        xalign: 0.5;
+        justify: center;
+        styles ["cirrus-row-title", "bold-text"]
       }
     }
-    Box {       
-      margin-top: 16;
-      halign: center;
-        Label {
-          styles ["bold-text"]
-          label: _("Are you sure that you want to reset all erased elements?");
-          wrap: true; 
-          halign: center;
-          xalign: 0.5;
-          max-width-chars: 20;
-          justify: center;
-        }
-    }         
-    Box {        
-      margin-top: 16;
-      homogeneous: true;       
+
+    Box footer_box {
+      orientation: horizontal;
+      spacing: 10;
+      halign: end;
       hexpand: true;
-      halign: center;
-      Button {
-        label: _("Cancel");
-        clicked => $on_cancel_clicked();
-        width-request: 100;
-      }
-      Button {
-        label: _("Yes");
-        margin-start: 8;
-        styles ["suggested-action"]
-        clicked => $on_yes_clicked();     
-      }
+      margin-top: 4;
     }
   }
 }
-
-

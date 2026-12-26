@@ -2,82 +2,78 @@ using Gtk 4.0;
 using Adw 1;
 
 template $AddWebsiteDialog: Adw.Dialog {
-  content-width: 250;
-  content-height: 200;
+  content-width: 440;
   title: _("Add Website");
   name: "add-website-dialog";
+  styles ["cirrus-sheet-host"]
 
-  Adw.ToolbarView {
-    
+  Box sheet_body {
+    orientation: vertical;
+    spacing: 14;
+    halign: fill;
+    hexpand: true;
+    margin-top: 16;
+    margin-start: 18;
+    margin-end: 18;
+    margin-bottom: 18;
+
     Box {
       orientation: vertical;
-      Box {
-        margin-top: 20;
-        halign: center;
-        Image {
-          name: "orion-logo";
-          icon-name: "orion-logo";
-          pixel-size: 49;
-          margin-start: 40;
-          margin-end: 40;
-        }
+      spacing: 6;
+      hexpand: true;
+
+      Label {
+        label: _("Website");
+        halign: start;
+        margin-start: 6;
+        styles ["cirrus-section-title", "cirrus-section-header"]
       }
-      Box {          
-        margin-top: 10;
-        margin-start: 20;
-        margin-end: 20;
-        margin-bottom: 15;
-        halign: center;
-        Label {
-          styles [
-              "bold-text"
-            ]
-          label: _("Add a website");
-        }
-      }
-      Box {
-        margin-start: 20;
-        margin-bottom: 5;
-        margin-end: 20;
-        halign: center;
+
+      Box form_card_host {
+        orientation: vertical;
+        hexpand: true;
+
+        Box form_card_content {
+          orientation: vertical;
+          spacing: 8;
+          hexpand: true;
+
+          Label {
+            label: _("Website address");
+            halign: start;
+            xalign: 0;
+            styles ["cirrus-row-subtitle"]
+          }
+
           Entry website_entry {
-            hexpand: true; 
-            halign: fill; 
-            width-chars: 40;  
+            hexpand: true;
+            halign: fill;
             activates-default: false;
             placeholder-text: _("Enter website (for example www.youtube.com)");
           }
-      }
-      Box {               
-        margin-start:20;
-        margin-top: 5;
-        halign:start;
-        DropDown value_drop_down {
-          hexpand:true;
-        }
-      }        
-      Box {        
-        margin-top: 20;
-        margin-bottom: 20;
-        homogeneous: true;
-        Button cancel_button {
-          label: _("Cancel");
-          margin-start: 30;
-          margin-end: 10;
-          hexpand: true; 
-          halign: fill; 
-          valign: center;
-        }                     
-        Button add_button {
-          label: _("Add");
-          margin-start: 10;
-          margin-end: 30;
-          hexpand: true; 
-          halign: fill; 
-          valign: center;
-          styles ["suggested-action"]
+
+          Label {
+            label: _("Permission");
+            halign: start;
+            xalign: 0;
+            margin-top: 6;
+            styles ["cirrus-row-subtitle"]
+          }
+
+          DropDown value_drop_down {
+            hexpand: true;
+            halign: fill;
+          }
         }
       }
+    }
+
+    Box footer_box {
+      orientation: horizontal;
+      spacing: 10;
+      halign: end;
+      hexpand: true;
+      margin-top: 4;
     }
   }
 }

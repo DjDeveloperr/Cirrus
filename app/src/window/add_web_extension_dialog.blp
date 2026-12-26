@@ -2,103 +2,117 @@ using Gtk 4.0;
 using Adw 1;
 
 template $AddWebExtensionDialog: Adw.Dialog {
-  content-width: 480;
-  content-height: 290;
+  content-width: 500;
+  title: _("Add Extension");
+  name: "add-web-extension-dialog";
+  styles ["cirrus-sheet-host"]
 
-  Adw.ToolbarView {
-    Box {
+  Box sheet_body {
+    orientation: vertical;
+    spacing: 14;
+    halign: fill;
+    hexpand: true;
+    margin-top: 16;
+    margin-start: 18;
+    margin-end: 18;
+    margin-bottom: 18;
+
+    // 1. Extension summary card
+    Box summary_card_host {
       orientation: vertical;
-      valign: start;
-      halign: fill;
       hexpand: true;
-      margin-start: 20;
-      margin-top: 20;
-      margin-end: 20;
 
-      Label add_label {
-        halign: start;
-        xalign: 0;
-        wrap: true;
-        label: _("Would you like to add this web extension?");
-        styles ["bold-text"]
-      }
-
-      Label details_label {
-        halign: start;
-        xalign: 0;
-        wrap: true;
-        margin-top: 6;
-        styles ["dim-label"]
-      }
-
-      Label {
-        halign: start;
-        xalign: 0;
-        margin-top: 18;
-        label: _("This extension would like permission to:");
-      }
-
-      Box permissions_box {
+      Box summary_card_content {
         orientation: vertical;
-        halign: fill;
-        spacing: 4;
-        margin-top: 10;
-      }
-
-      Grid {
+        spacing: 6;
         hexpand: true;
-        row-spacing: 0;
-        column-spacing: 24;
 
-        Box {
-          margin-top: 28;
-          margin-bottom: 20;
-          layout {
-            row: 0;
-            column: 0;
-          }
+        Label add_label {
           halign: start;
-
-          DropDown webExtensionPermissionComboBox {
-            hexpand: true;
-            model: StringList {
-              strings [
-                _("Allow on all websites"),
-                _("Allow for one day"),
-                _("Ask for each website"),
-              ]
-            };
-          }
+          xalign: 0;
+          wrap: true;
+          label: _("Would you like to add this web extension?");
+          styles ["cirrus-row-title"]
         }
 
-        Box {
-          margin-top: 28;
-          margin-start: 20;
-          margin-bottom: 20;
-          layout {
-            row: 0;
-            column: 1;
-          }
-          halign: end;
+        Label details_label {
+          halign: start;
+          xalign: 0;
+          wrap: true;
+          styles ["cirrus-row-subtitle"]
+        }
+      }
+    }
+
+    // 2. Permissions section
+    Box {
+      orientation: vertical;
+      spacing: 6;
+      hexpand: true;
+
+      Label {
+        label: _("Permissions");
+        halign: start;
+        margin-start: 6;
+        styles ["cirrus-section-title", "cirrus-section-header"]
+      }
+
+      Box permissions_card_host {
+        orientation: vertical;
+        hexpand: true;
+
+        Box permissions_card_content {
+          orientation: vertical;
+          spacing: 8;
           hexpand: true;
-          homogeneous: true;
 
-          Button {
-            label: _("Cancel");
-            margin-end: 5;
-            clicked => $on_cancel_clicked();
+          Label {
+            halign: start;
+            xalign: 0;
+            wrap: true;
+            label: _("This extension would like permission to:");
+            styles ["cirrus-row-subtitle"]
           }
 
-          Button {
-            label: _("Add");
-            margin-start: 5;
-            margin-end: 0;
-            styles ["suggested-action"]
-            clicked => $on_add_clicked();
+          Box permissions_box {
+            orientation: vertical;
+            halign: fill;
+            spacing: 6;
           }
         }
       }
     }
+
+    // 3. Footer row: access dropdown (left) + Cancel & Add CirrusButtons (right)
+    Box footer_box {
+      orientation: horizontal;
+      spacing: 10;
+      halign: fill;
+      hexpand: true;
+      margin-top: 4;
+
+      DropDown webExtensionPermissionComboBox {
+        halign: start;
+        valign: center;
+        model: StringList {
+          strings [
+            _("Allow on all websites"),
+            _("Allow for one day"),
+            _("Ask for each website"),
+          ]
+        };
+      }
+
+      Box {
+        hexpand: true;
+      }
+
+      Box footer_actions_box {
+        orientation: horizontal;
+        spacing: 10;
+        halign: end;
+        valign: center;
+      }
+    }
   }
 }
-

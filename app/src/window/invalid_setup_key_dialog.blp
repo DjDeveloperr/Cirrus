@@ -2,59 +2,56 @@ using Gtk 4.0;
 using Adw 1;
 
 template $InvalidSetupKeyDialog: Adw.Dialog {
-  content-width: 250;
-  content-height: 180;
+  content-width: 380;
   title: _("Invalid Setup Key");
   name: "invalid-setup-key-dialog";
+  styles ["cirrus-sheet-host"]
 
-  Adw.ToolbarView {
-    
+  Box sheet_body {
+    orientation: vertical;
+    spacing: 16;
+    halign: fill;
+    hexpand: true;
+    margin-top: 18;
+    margin-start: 18;
+    margin-end: 18;
+    margin-bottom: 18;
+
     Box {
       orientation: vertical;
-      valign: start;
-        
-      Box {    
-        margin-top: 20;
-        margin-bottom: 10;
+      spacing: 10;
+      halign: center;
+      hexpand: true;
+
+      Image {
+        name: "orion-logo";
+        icon-name: "orion-logo";
+        pixel-size: 56;
         halign: center;
-        Image {
-          name: "orion-logo"; 
-          icon-name: "orion-logo";
-          pixel-size: 49;          
-        }
       }
-      Box {
-        margin-top: 10;
-        margin-bottom: 10;
-        margin-start: 20;
-        margin-end: 20;
-        halign: center;
-        Label {
-          styles [
-            "bold-text"
-          ]
-          label: _("Invalid Setup Key");
-        }
-      }      
-                 
-      Box {
-        margin-top: 10;
-        margin-bottom: 10;
-        margin-start: 20;
-        margin-end: 20;
-        hexpand: true;
-        halign: fill; 
-        homogeneous: true;             
-        Button {
-          label: _("OK"); 
-          hexpand: true;
-          halign: fill; 
-          styles ["suggested-action"]
-          clicked => $on_ok_clicked();
-        }
+
+      Label {
+        label: _("Invalid Setup Key");
+        wrap: true;
+        justify: center;
+        styles ["cirrus-row-title", "bold-text"]
       }
+
+      Label {
+        label: _("Please check the verification setup key and try again.");
+        max-width-chars: 40;
+        wrap: true;
+        justify: center;
+        styles ["cirrus-row-subtitle"]
+      }
+    }
+
+    Box footer_box {
+      orientation: horizontal;
+      spacing: 10;
+      halign: end;
+      hexpand: true;
+      margin-top: 4;
     }
   }
 }
-
-

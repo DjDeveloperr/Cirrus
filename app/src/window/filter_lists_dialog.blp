@@ -2,95 +2,129 @@ using Gtk 4.0;
 using Adw 1;
 
 template $FilterListsDialog: Adw.Dialog {
-  name:"filter-lists-dialog";
-  Adw.ToolbarView {
-    margin-start:15;
-    margin-end:15;
-    margin-top:15;
-    margin-bottom:15;
-    content: Box {
-      spacing:8;
-      orientation:vertical;
-      ScrolledWindow {
-        hexpand:true;
-        width-request:450;
-        height-request:300;
-        max-content-width:400;
-        max-content-height:300;
-        child: ListBox list_box {
-          styles [
-            "frame",
-          ]
-          // Items are loaded programmatically
-        };
+  content-width: 560;
+  title: _("Filter Lists");
+  name: "filter-lists-dialog";
+  styles ["cirrus-sheet-host"]
+
+  Box sheet_body {
+    orientation: vertical;
+    spacing: 14;
+    halign: fill;
+    hexpand: true;
+    vexpand: true;
+    margin-top: 16;
+    margin-start: 18;
+    margin-end: 18;
+    margin-bottom: 18;
+
+    // 1. Filter Lists section
+    Box {
+      orientation: vertical;
+      spacing: 6;
+      hexpand: true;
+      vexpand: true;
+
+      Label {
+        label: _("Filter Lists");
+        halign: start;
+        margin-start: 6;
+        styles ["cirrus-section-title", "cirrus-section-header"]
       }
-      Box {
-        orientation:horizontal;
-        spacing:8;
-        Button add_button {
-          icon-name:"plus-large-symbolic";
-        }
-        Button remove_button {
-          icon-name:"minus-large-symbolic";
-          sensitive:false;
-        }
-      }
-      Separator {
-        orientation:horizontal;
-      }
-      Box {
-        orientation:vertical;
-        spacing:5;
-        halign:fill;
-        CheckButton custom_filters_check_button {
-          halign:start;
-          label:_("Custom filters");
-        }
-        Label {
-          wrap:true;
-          halign:start;
-          use-markup:true;
-          label:_("Add custom filters you’ve created, one per line, in the field below. Be sure to use the <a href=\"https://help.kagi.com/orion/features/custom-blocklists.html#blocklist-syntax\">AdBlock filter syntax.</a>");
-        }
-        ScrolledWindow {
-          width-request:450;
-          height-request:200;
-          max-content-width:450;
-          max-content-height:200;
-          TextView {
-            styles [
-              "frame",
-              "monospace-font",
-            ]
+
+      Box lists_card_host {
+        orientation: vertical;
+        hexpand: true;
+        vexpand: true;
+
+        Box lists_card_content {
+          orientation: vertical;
+          spacing: 8;
+          hexpand: true;
+          vexpand: true;
+
+          ScrolledWindow {
             hexpand: true;
             vexpand: true;
-            buffer: TextBuffer custom_filter_buffer {
-              text: _(""); // set programmatically
+            min-content-height: 220;
+            max-content-height: 280;
+            child: ListBox list_box {
+              // Items are loaded programmatically
             };
+          }
+
+          Box list_actions_box {
+            orientation: horizontal;
+            spacing: 8;
+            halign: start;
           }
         }
       }
-    };
-    [bottom]
+    }
+
+    // 2. Custom Filters section
     Box {
-      margin-top:15;
-      orientation:horizontal;
-      spacing:15;
-      halign:end;
-      Button cancel_button {
-        label:_("Cancel");
+      orientation: vertical;
+      spacing: 6;
+      hexpand: true;
+
+      Label {
+        label: _("Custom Filters");
+        halign: start;
+        margin-start: 6;
+        styles ["cirrus-section-title", "cirrus-section-header"]
       }
-      Button done_button {
-        label:_("Done");
-        sensitive:false;
+
+      Box custom_card_host {
+        orientation: vertical;
+        hexpand: true;
+
+        Box custom_card_content {
+          orientation: vertical;
+          spacing: 8;
+          hexpand: true;
+
+          CheckButton custom_filters_check_button {
+            halign: start;
+            label: _("Custom filters");
+          }
+
+          Label {
+            wrap: true;
+            halign: start;
+            xalign: 0;
+            use-markup: true;
+            styles ["cirrus-row-subtitle"]
+            label: _("Add custom filters you’ve created, one per line, in the field below. Be sure to use the <a href=\"https://help.kagi.com/orion/features/custom-blocklists.html#blocklist-syntax\">AdBlock filter syntax.</a>");
+          }
+
+          ScrolledWindow {
+            hexpand: true;
+            min-content-height: 150;
+            max-content-height: 190;
+            TextView {
+              styles [
+                "frame",
+                "monospace-font",
+              ]
+              hexpand: true;
+              vexpand: true;
+              buffer: TextBuffer custom_filter_buffer {
+                text: _(""); // set programmatically
+              };
+            }
+          }
+        }
       }
     }
-  }    
-}
 
-SizeGroup {
-  widgets [
-    cancel_button,
-    done_button
-  ]
+    // 3. Action footer (populated with CirrusButtons in C++)
+    Box footer_box {
+      orientation: horizontal;
+      spacing: 10;
+      halign: end;
+      hexpand: true;
+      margin-top: 4;
+    }
+  }
 }

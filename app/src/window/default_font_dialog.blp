@@ -2,112 +2,171 @@ using Gtk 4.0;
 using Adw 1;
 
 template $DefaultFontDialog: Adw.Dialog {
-  content-width: 300;
-  content-height: 200;
-  name: "import-from-extension-dialog";
-  
-  Box {
+  content-width: 420;
+  title: _("Default Fonts");
+  name: "default-font-dialog";
+  styles ["cirrus-sheet-host"]
+
+  Box sheet_body {
     orientation: vertical;
-    spacing: 8;
+    spacing: 14;
+    halign: fill;
+    hexpand: true;
     margin-top: 16;
-    margin-end: 16;
-    margin-bottom: 16;
-    margin-start: 16;
+    margin-start: 18;
+    margin-end: 18;
+    margin-bottom: 18;
 
-    Label {
-      label: _("Default font:");
-      halign: start;
-    }
-
-    FontDialogButton {
-      level: face;
-      use-size: false;
-      dialog: FontDialog {
-        modal: true;
-      };
-    }
-
-    Label {
-      label: _("Font size:");
-      halign: start;
-    }
-
-    DropDown {
-      halign: start;
-      model: StringList {
-        strings [
-          "9",
-          "10",
-          "11",
-          "12",
-          "13",
-          "14",
-          "16",
-          "18",
-          "24",
-        ]
-      };
-    }
-
-    Separator {
-      margin-top: 8;
-      margin-bottom: 8;
-    }
-
-    Label {
-      label: _("Monospaced font:");
-      halign: start;
-    }
-
-    FontDialogButton {
-      level: face;
-      use-size: false;
-      dialog: FontDialog {
-        modal: true;
-      };
-    }
-
-    Label {
-      label: _("Font size:");
-      halign: start;
-    }
-
-    DropDown {
-      halign: start;
-      model: StringList {
-        strings [
-          "9",
-          "10",
-          "11",
-          "12",
-          "13",
-          "14",
-          "16",
-          "18",
-          "24",
-        ]
-      };
-    }
-    
-    Box {
-      halign: end;
+    Box default_font_card_host {
+      orientation: vertical;
       hexpand: true;
 
-      Button cancel_button {
-        label: _("Cancel");
-        clicked => $on_cancel_clicked();
-      }
-      Button done_button {
-        sensitive: false; // TODO: implement this
-        label: _("Done");
-        clicked => $on_done_clicked();
-        margin-start: 8;
-        styles ["suggested-action"]
+      Box default_font_card_content {
+        orientation: vertical;
+        spacing: 10;
+        hexpand: true;
+
+        Box {
+          orientation: horizontal;
+          spacing: 12;
+          hexpand: true;
+
+          Label {
+            label: _("Default font");
+            halign: start;
+            xalign: 0;
+            hexpand: true;
+            valign: center;
+            styles ["cirrus-row-title"]
+          }
+
+          FontDialogButton {
+            level: face;
+            use-size: false;
+            valign: center;
+            dialog: FontDialog {
+              modal: true;
+            };
+          }
+        }
+
+        Separator {
+          styles ["cirrus-row-divider"]
+        }
+
+        Box {
+          orientation: horizontal;
+          spacing: 12;
+          hexpand: true;
+
+          Label {
+            label: _("Font size");
+            halign: start;
+            xalign: 0;
+            hexpand: true;
+            valign: center;
+            styles ["cirrus-row-title"]
+          }
+
+          DropDown {
+            halign: end;
+            valign: center;
+            model: StringList {
+              strings [
+                "9",
+                "10",
+                "11",
+                "12",
+                "13",
+                "14",
+                "16",
+                "18",
+                "24",
+              ]
+            };
+          }
+        }
       }
     }
-  }
-}
 
-SizeGroup {
-  widgets [cancel_button, done_button]
+    Box mono_font_card_host {
+      orientation: vertical;
+      hexpand: true;
+
+      Box mono_font_card_content {
+        orientation: vertical;
+        spacing: 10;
+        hexpand: true;
+
+        Box {
+          orientation: horizontal;
+          spacing: 12;
+          hexpand: true;
+
+          Label {
+            label: _("Monospaced font");
+            halign: start;
+            xalign: 0;
+            hexpand: true;
+            valign: center;
+            styles ["cirrus-row-title"]
+          }
+
+          FontDialogButton {
+            level: face;
+            use-size: false;
+            valign: center;
+            dialog: FontDialog {
+              modal: true;
+            };
+          }
+        }
+
+        Separator {
+          styles ["cirrus-row-divider"]
+        }
+
+        Box {
+          orientation: horizontal;
+          spacing: 12;
+          hexpand: true;
+
+          Label {
+            label: _("Font size");
+            halign: start;
+            xalign: 0;
+            hexpand: true;
+            valign: center;
+            styles ["cirrus-row-title"]
+          }
+
+          DropDown {
+            halign: end;
+            valign: center;
+            model: StringList {
+              strings [
+                "9",
+                "10",
+                "11",
+                "12",
+                "13",
+                "14",
+                "16",
+                "18",
+                "24",
+              ]
+            };
+          }
+        }
+      }
+    }
+
+    Box footer_box {
+      orientation: horizontal;
+      spacing: 10;
+      halign: end;
+      hexpand: true;
+      margin-top: 2;
+    }
+  }
 }

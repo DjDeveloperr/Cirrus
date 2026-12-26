@@ -3,103 +3,114 @@ using Adw 1;
 using Gio 2.0;
 
 template $ManageWebsiteDataDialog: Adw.Dialog {
-  content-width: 250;
-  content-height: 500;
+  content-width: 560;
   title: _("Manage Website Data");
   name: "manage-website-data-dialog";
+  styles ["cirrus-sheet-host"]
 
-  Adw.ToolbarView {
+  Box sheet_body {
+    orientation: vertical;
+    spacing: 14;
+    halign: fill;
+    hexpand: true;
+    vexpand: true;
+    margin-top: 16;
+    margin-start: 18;
+    margin-end: 18;
+    margin-bottom: 18;
+
+    SearchEntry {
+      placeholder-text: _("Search");
+      halign: fill;
+      hexpand: true;
+      search-changed => $on_entry_search_changed();
+    }
+
+    Label {
+      label: _("These websites have stored data that can be used to track your browsing. Removing the data may reduce tracking, but may also log you out of websites or change website behavior.");
+      halign: start;
+      xalign: 0;
+      wrap: true;
+      styles ["cirrus-row-subtitle"]
+    }
+
     Box {
       orientation: vertical;
-      margin-top: 16;
-      margin-end: 16;
-      margin-bottom: 16;
-      margin-start: 16;
-      
-      SearchEntry {
-        placeholder-text: _("Search");
-        halign: fill;
-        hexpand: true;
-        search-changed => $on_entry_search_changed();
-      }           
-     
-      Box {
-        margin-top: 16;
+      spacing: 6;
+      hexpand: true;
+      vexpand: true;
+
+      Label {
+        label: _("Stored Website Data");
         halign: start;
-        Label {          
-          label: _("These websites have stored data that can be used to track your browsing. Removing the data may reduce tracking, but may also log you out of websites or change website behavior. ");
-          width-chars: 70;
-          wrap: true;
-        }
+        margin-start: 6;
+        styles ["cirrus-section-title", "cirrus-section-header"]
       }
-         
-      ScrolledWindow {
-        margin-top: 16;
+
+      Box data_card_host {
+        orientation: vertical;
         hexpand: true;
         vexpand: true;
-        max-content-height: 200;   
-        max-content-width: 400;
-        min-content-height: 200;
-        min-content-width: 400;
 
-        ListView view {
-          styles ["frame"]
+        Box data_card_content {
+          orientation: vertical;
+          hexpand: true;
+          vexpand: true;
 
-          factory: BuilderListItemFactory {
-            template ListItem { //item is immutable, otherwise, async icon get would cause race conditions
-              child: Box {
-                spacing: 8;
-                margin-start: 8;
-                Image favicon {
-                  //passing the image as an argument to allow async loading, also binding to root to notify when we can query window for a favicon database
-                  gicon: bind $get_uri_favicon(template.item as<$WebsiteDataStorageItem>.name, favicon, favicon.root) as <Gio.Icon>; 
-                  pixel-size: 16;
-                }
-                Box {
-                  orientation: vertical;
-                  Label {
-                    label: bind template.item as <$WebsiteDataStorageItem>.name;
-                    halign: start;
-                  }
-                  Label {
-                    label: bind template.item as <$WebsiteDataStorageItem>.types_string;
-                    styles ["dim-label"]
-                    halign: start;
-                  }
+          ScrolledWindow {
+            hexpand: true;
+            vexpand: true;
+            min-content-height: 240;
+            max-content-height: 340;
+
+            ListView view {
+              hexpand: true;
+              vexpand: true;
+
+              factory: BuilderListItemFactory {
+                template ListItem { //item is immutable, otherwise, async icon get would cause race conditions
+                  child: Box {
+                    spacing: 10;
+                    margin-start: 8;
+                    margin-end: 8;
+                    margin-top: 6;
+                    margin-bottom: 6;
+                    Image favicon {
+                      //passing the image as an argument to allow async loading, also binding to root to notify when we can query window for a favicon database
+                      gicon: bind $get_uri_favicon(template.item as<$WebsiteDataStorageItem>.name, favicon, favicon.root) as <Gio.Icon>;
+                      pixel-size: 16;
+                    }
+                    Box {
+                      orientation: vertical;
+                      spacing: 2;
+                      Label {
+                        label: bind template.item as <$WebsiteDataStorageItem>.name;
+                        halign: start;
+                        xalign: 0;
+                        styles ["cirrus-row-title"]
+                      }
+                      Label {
+                        label: bind template.item as <$WebsiteDataStorageItem>.types_string;
+                        styles ["cirrus-row-subtitle"]
+                        halign: start;
+                        xalign: 0;
+                      }
+                    }
+                  };
                 }
               };
             }
-          };
-        }
-      }
-
-      Box {
-        hexpand: true;
-        margin-top: 16;
-
-        Button remove_button {
-          label: _("Remove");
-          halign: start;
-          clicked => $on_remove_clicked();
-        }                  
-        Button remove_all_button {
-          label: _("Remove all");
-          margin-start: 8;
-          halign: start;
-          clicked => $on_remove_all_clicked();
-        }
-        Button done_button {
-          label: _("Done");
-          hexpand: true;
-          halign: end;
-          styles ["suggested-action"]
-          clicked => $on_done_clicked();
+          }
         }
       }
     }
-  }
-}
 
-SizeGroup {
-  widgets [remove_button, remove_all_button, done_button]
+    Box footer_box {
+      orientation: horizontal;
+      spacing: 8;
+      halign: fill;
+      hexpand: true;
+      margin-top: 4;
+    }
+  }
 }
