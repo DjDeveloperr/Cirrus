@@ -9,6 +9,7 @@
 #include <core/toolbar_item_util.h>
 
 #include "app.h"
+#include "cirruskit/cirrus_controls.h"
 #include "customize_toolbar_dialog.h"
 #include "overflow_menu_popover.h"
 #include "util/dialog_util.h"
@@ -22,7 +23,19 @@ struct _CustomizeToolbarDialog
 {
 	AdwDialog parent;
 
-    GtkButton* done_button;
+    GtkWidget* chrome_card;
+    GtkBox* sheet_body;
+    GtkBox* current_toolbar_card_host;
+    GtkBox* current_toolbar_card_content;
+    GtkBox* available_card_host;
+    GtkBox* available_card_content;
+    GtkBox* overflow_card_host;
+    GtkBox* overflow_card_content;
+    GtkBox* default_set_card_host;
+    GtkBox* default_set_card_content;
+    GtkBox* footer_box;
+
+    GtkWidget* done_button;
     GtkPopover* overflow_menu_popover;
     GtkListView* overflow_menu_listview;
     orion::ObserverId overflow_menu_items_observer_id;
@@ -30,11 +43,26 @@ struct _CustomizeToolbarDialog
     GtkListBox* default_toolbar_listbox;
     GtkBox* default_toolbar_box;
     AdwWrapBox* available_toolbar_items_box;
-    bool is_compact_tab_layout = false;
+    bool is_compact_tab_layout;
     GtkDropDown* toolbar_item_style_dropdown;
 };
 
 G_DEFINE_TYPE(CustomizeToolbarDialog, customize_toolbar_dialog, ADW_TYPE_DIALOG)
+
+static void
+wrap_in_section_card(GtkBox* host, GtkWidget* child, int pad_v, int pad_h, gboolean hexpand, gboolean vexpand)
+{
+    if (!host || !child) return;
+    g_object_ref(child);
+    gtk_box_remove(host, child);
+    GtkWidget* card = cirrus_glass_card_new(CK_CARD_SECTION, 14.0f);
+    cirrus_glass_card_set_padding(CIRRUS_GLASS_CARD(card), pad_v, pad_h, pad_v, pad_h);
+    gtk_widget_set_hexpand(card, hexpand);
+    gtk_widget_set_vexpand(card, vexpand);
+    cirrus_glass_card_set_child(CIRRUS_GLASS_CARD(card), child);
+    gtk_box_append(host, card);
+    g_object_unref(child);
+}
 
 using DragSourcePrepareCb = GdkContentProvider*(*)(GtkDragSource* self, gdouble x, gdouble y, gpointer user_data);
 
@@ -288,7 +316,7 @@ create_drag_source(ToolbarItem* item, DragSourcePrepareCb prepare_cb)
 }
 
 static void
-on_done_button_clicked(GtkButton* button, gpointer user_data)
+on_done_button_clicked(CirrusButton*, gpointer user_data)
 {
     adw_dialog_close(ADW_DIALOG(user_data));
 }
@@ -1442,6 +1470,11 @@ customize_toolbar_dialog_map(GtkWidget* widget, gpointer user_data)
 {
     orion::log_verbose("customize_toolbar_dialog_map");
 
+    CustomizeToolbarDialog* dialog = CUSTOMIZE_TOOLBAR_DIALOG(widget);
+    if (dialog->chrome_card) {
+        cirrus_glass_card_animate_entrance(CIRRUS_GLASS_CARD(dialog->chrome_card));
+    }
+
     GtkRoot* root = gtk_widget_get_root(widget);
 
     if (!MAIN_IS_WINDOW(root)) {
@@ -1451,7 +1484,6 @@ customize_toolbar_dialog_map(GtkWidget* widget, gpointer user_data)
 
     MainWindow* main_window = MAIN_WINDOW(root);
     orion::ProfileId profile_id = main_window_get_current_profile_id(main_window);
-    CustomizeToolbarDialog* dialog = CUSTOMIZE_TOOLBAR_DIALOG(widget);
     orion::gtk::WeakRefWrapper dialog_weak(dialog);
 
     // Ensure that the first (and only) row is selected by default. This is just a cosmetic thing.
@@ -1620,12 +1652,40 @@ static void
 customize_toolbar_dialog_init(CustomizeToolbarDialog* self)
 {
     std::construct_at(&self->overflow_menu_items_observer_id);
+    self->is_compact_tab_layout = false;
 
     g_type_ensure(OVERFLOW_MENU_ITEM_TYPE);
     g_type_ensure(TOOLBAR_ITEM_TYPE);
 
 	gtk_widget_init_template(GTK_WIDGET(self));
-    
+    adw_dialog_set_follows_content_size(ADW_DIALOG(self), TRUE);
+    adw_dialog_set_can_close(ADW_DIALOG(self), TRUE);
+
+    // Wrap the 4 regions in pure-GPU Tahoe section glass cards
+    wrap_in_section_card(self->current_toolbar_card_host, GTK_WIDGET(self->current_toolbar_card_content), 10, 12, TRUE, FALSE);
+    wrap_in_section_card(self->available_card_host, GTK_WIDGET(self->available_card_content), 12, 14, TRUE, TRUE);
+    wrap_in_section_card(self->overflow_card_host, GTK_WIDGET(self->overflow_card_content), 12, 12, FALSE, TRUE);
+    wrap_in_section_card(self->default_set_card_host, GTK_WIDGET(self->default_set_card_content), 10, 12, TRUE, FALSE);
+
+    // Align primary Done CirrusButton to the trailing edge of the footer bar
+    GtkWidget* spacer = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+    gtk_widget_set_hexpand(spacer, TRUE);
+    gtk_box_append(self->footer_box, spacer);
+
+    GtkWidget* done_btn = cirrus_button_new(_("Done"), CK_BUTTON_PRIMARY);
+    gtk_widget_set_size_request(done_btn, 88, -1);
+    g_signal_connect(done_btn, "clicked", G_CALLBACK(on_done_button_clicked), self);
+    gtk_box_append(self->footer_box, done_btn);
+    self->done_button = done_btn;
+
+    // Reparent template sheet_body into pure-GPU Tahoe sheet chrome
+    GtkWidget* body = GTK_WIDGET(self->sheet_body);
+    g_object_ref(body);
+    adw_dialog_set_child(ADW_DIALOG(self), nullptr);
+    self->chrome_card = cirrus_sheet_chrome_new(_("Customize Toolbar"), body, 1080, ADW_DIALOG(self));
+    g_object_unref(body);
+    adw_dialog_set_child(ADW_DIALOG(self), self->chrome_card);
+
     g_signal_connect(self, "destroy", G_CALLBACK(on_destroy), NULL);
 
     overflow_menu_listview_init(self->overflow_menu_listview);
@@ -1640,7 +1700,6 @@ customize_toolbar_dialog_class_init(CustomizeToolbarDialogClass* klass)
 
     GTK_WIDGET_CLASS(klass)->root = customize_toolbar_dialog_root;
 
-    gtk_widget_class_bind_template_callback(GTK_WIDGET_CLASS(klass), on_done_button_clicked);
     gtk_widget_class_bind_template_callback(GTK_WIDGET_CLASS(klass), on_overflow_menu_listview_activate);
     gtk_widget_class_bind_template_callback(GTK_WIDGET_CLASS(klass), on_overflow_menu_listview_map);
     gtk_widget_class_bind_template_callback(GTK_WIDGET_CLASS(klass), on_overflow_menu_toolbar_item_drag_source_prepare);
@@ -1660,7 +1719,17 @@ customize_toolbar_dialog_class_init(CustomizeToolbarDialogClass* klass)
     gtk_widget_class_bind_template_callback(GTK_WIDGET_CLASS(klass), on_toolbar_item_style_dropdown_map);
     gtk_widget_class_bind_template_callback(GTK_WIDGET_CLASS(klass), on_toolbar_item_style_dropdown_notify_selected);
 
-    gtk_widget_class_bind_template_child(GTK_WIDGET_CLASS(klass), CustomizeToolbarDialog, done_button);
+    gtk_widget_class_bind_template_child(GTK_WIDGET_CLASS(klass), CustomizeToolbarDialog, sheet_body);
+    gtk_widget_class_bind_template_child(GTK_WIDGET_CLASS(klass), CustomizeToolbarDialog, current_toolbar_card_host);
+    gtk_widget_class_bind_template_child(GTK_WIDGET_CLASS(klass), CustomizeToolbarDialog, current_toolbar_card_content);
+    gtk_widget_class_bind_template_child(GTK_WIDGET_CLASS(klass), CustomizeToolbarDialog, available_card_host);
+    gtk_widget_class_bind_template_child(GTK_WIDGET_CLASS(klass), CustomizeToolbarDialog, available_card_content);
+    gtk_widget_class_bind_template_child(GTK_WIDGET_CLASS(klass), CustomizeToolbarDialog, overflow_card_host);
+    gtk_widget_class_bind_template_child(GTK_WIDGET_CLASS(klass), CustomizeToolbarDialog, overflow_card_content);
+    gtk_widget_class_bind_template_child(GTK_WIDGET_CLASS(klass), CustomizeToolbarDialog, default_set_card_host);
+    gtk_widget_class_bind_template_child(GTK_WIDGET_CLASS(klass), CustomizeToolbarDialog, default_set_card_content);
+    gtk_widget_class_bind_template_child(GTK_WIDGET_CLASS(klass), CustomizeToolbarDialog, footer_box);
+
     gtk_widget_class_bind_template_child(GTK_WIDGET_CLASS(klass), CustomizeToolbarDialog, overflow_menu_listview);
     gtk_widget_class_bind_template_child(GTK_WIDGET_CLASS(klass), CustomizeToolbarDialog, toolbar_items_box);
     gtk_widget_class_bind_template_child(GTK_WIDGET_CLASS(klass), CustomizeToolbarDialog, default_toolbar_listbox);

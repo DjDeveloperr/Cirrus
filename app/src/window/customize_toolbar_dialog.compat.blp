@@ -2,333 +2,582 @@ using Gtk 4.0;
 using Adw 1;
 
 template $CustomizeToolbarDialog: Adw.Dialog {
+  content-width: 1080;
+  title: _("Customize Toolbar");
   name: "customize-toolbar-dialog";
-  
-  Box all_box {
+  styles ["cirrus-sheet-host"]
+  map => $customize_toolbar_dialog_map();
+  unmap => $customize_toolbar_dialog_unmap();
+
+  Box sheet_body {
     orientation: vertical;
-    margin-top: 16;
-    margin-end: 16;
-    margin-bottom: 16;
-    margin-start: 16;
+    spacing: 14;
+    halign: fill;
     hexpand: true;
+    vexpand: true;
+    margin-top: 14;
+    margin-start: 18;
+    margin-end: 18;
+    margin-bottom: 16;
 
-    Label {
-      label: _("Drag your favorite items into the toolbar…");
-      halign: start;
-      styles ["title-6"]
-    }
-
-    Adw.Clamp {
-      tightening-threshold: 1000;
-      maximum-size: 1000;
+    // 1. Current Toolbar region
+    Box {
+      orientation: vertical;
+      spacing: 6;
+      hexpand: true;
 
       Label {
-        margin-top: 16;
-        label: _("Here belongs AdwWrapBox, removed for compatibility reasons because your libadwaita is older than 1.7");
+        label: _("Current Toolbar");
+        halign: start;
+        margin-start: 6;
+        styles ["cirrus-section-title", "cirrus-section-header"]
+      }
+
+      Box current_toolbar_card_host {
+        orientation: vertical;
+        hexpand: true;
+
+        Box current_toolbar_card_content {
+          orientation: vertical;
+          spacing: 6;
+          hexpand: true;
+
+          DropTarget {
+            drop => $on_current_toolbar_drop_target_drop();
+            accept => $on_current_toolbar_drop_target_accept();
+            formats: "GtkListBox"; // default_toolbar_listbox
+            actions: move;
+          }
+
+          DropTarget {
+            drop => $on_current_toolbar_drop_target_drop();
+            accept => $on_current_toolbar_toolbar_item_drop_target_accept();
+            formats: "ToolbarItem"; // available_toolbar_items_box
+            actions: move;
+          }
+
+          ScrolledWindow {
+            height-request: 80;
+            hexpand: true;
+            vscrollbar-policy: never;
+
+            Box toolbar_items_box {
+              name: "toolbar-items-box";
+              orientation: horizontal;
+              spacing: 0;
+              vexpand: false;
+              valign: center;
+              hexpand: false;
+              halign: start;
+
+              DropTarget {
+                drop => $on_current_toolbar_drop_target_drop();
+                accept => $on_current_toolbar_toolbar_item_drop_target_accept();
+                formats: "ToolbarItem"; // toolbar_items_box
+                actions: move;
+              }
+            }
+          }
+        }
       }
     }
 
-    Label {
-      label: _("…or drag the default set into the toolbar.");
-      halign: start;
-      margin-top: 32;
-      styles ["title-6"]
+    // 2 & 3. Available Items (compat fallback without Adw.WrapBox) + Overflow Menu regions
+    Box {
+      hexpand: true;
+      vexpand: true;
+      orientation: horizontal;
+      spacing: 14;
+
+      // 2. Available Items region (libadwaita < 1.7 compat)
+      Box {
+        hexpand: true;
+        vexpand: true;
+        orientation: vertical;
+        spacing: 6;
+
+        Label {
+          label: _("Available Items");
+          halign: start;
+          margin-start: 6;
+          styles ["cirrus-section-title", "cirrus-section-header"]
+        }
+
+        Box available_card_host {
+          orientation: vertical;
+          hexpand: true;
+          vexpand: true;
+
+          Box available_card_content {
+            orientation: vertical;
+            spacing: 10;
+            hexpand: true;
+            vexpand: true;
+
+            DropTarget {
+              drop => $on_available_box_drop_target_drop();
+              accept => $on_available_box_drop_target_accept();
+              formats: "ToolbarItem";
+              actions: move;
+            }
+
+            Label {
+              label: _("Drag your favorite items into the toolbar…");
+              halign: start;
+              xalign: 0;
+              styles ["cirrus-row-subtitle"]
+            }
+
+            Adw.Clamp {
+              tightening-threshold: 1000;
+              maximum-size: 1000;
+
+              Label {
+                margin-top: 12;
+                wrap: true;
+                xalign: 0;
+                styles ["cirrus-row-subtitle"]
+                label: _("Here belongs AdwWrapBox, removed for compatibility reasons because your libadwaita is older than 1.7");
+              }
+            }
+          }
+        }
+      }
+
+      // 3. Overflow Menu region
+      Box {
+        orientation: vertical;
+        spacing: 6;
+        width-request: 260;
+        hexpand: false;
+        vexpand: true;
+
+        Label {
+          label: _("Overflow Menu");
+          halign: start;
+          margin-start: 6;
+          styles ["cirrus-section-title", "cirrus-section-header"]
+        }
+
+        Box overflow_card_host {
+          orientation: vertical;
+          width-request: 260;
+          hexpand: false;
+          vexpand: true;
+
+          Box overflow_card_content {
+            orientation: vertical;
+            spacing: 8;
+            hexpand: true;
+            vexpand: true;
+
+            Label {
+              label: _("Drag and drop items here to keep them within reach but out of your toolbar…");
+              wrap: true;
+              xalign: 0;
+              max-width-chars: 30;
+              styles ["cirrus-row-subtitle"]
+            }
+
+            ScrolledWindow {
+              hexpand: true;
+              vexpand: true;
+              min-content-height: 180;
+
+              ListView overflow_menu_listview {
+                styles ["frame"]
+                vexpand: true;
+                map => $on_overflow_menu_listview_map();
+                activate => $on_overflow_menu_listview_activate();
+                factory: BuilderListItemFactory {
+                  template ListItem {
+                    child: Box {
+                      vexpand: true;
+                      hexpand: true;
+                      valign: fill;
+                      halign: fill;
+                      spacing: 4;
+                      margin-start: 2;
+                      Image {
+                        icon-name: bind template.item as <$ToolbarItem>.icon-name as <string>;
+                        pixel-size: 14;
+                        visible: bind template.item as <$ToolbarItem>.use-image-icon as <bool>;
+                      }
+                      Label {
+                        label: bind template.item as <$ToolbarItem>.icon-name as <string>;
+                        visible: bind template.item as <$ToolbarItem>.use-image-label as <bool>;
+                      }
+                      Label {
+                        label: bind template.item as <$ToolbarItem>.translated-name as <string>;
+                        margin-top: 2;
+                        margin-bottom: 2;
+                      }
+
+                      DragSource {
+                        prepare => $on_overflow_menu_toolbar_item_drag_source_prepare();
+                        actions: move;
+                      }
+                      DropTarget {
+                        drop => $on_overflow_menu_toolbar_item_drop_target_drop();
+                        motion => $on_overflow_menu_toolbar_item_drop_target_motion();
+                        leave => $on_overflow_menu_toolbar_item_drop_target_leave();
+                        accept => $on_overflow_menu_toolbar_item_drop_target_accept();
+                        formats: "ToolbarItem";
+                        actions: move;
+                      }
+                    };
+                  }
+                };
+                DropTarget {
+                  drop => $on_overflow_menu_toolbar_item_drop_target_drop();
+                  accept => $on_overflow_menu_toolbar_item_drop_target_accept();
+                  formats: "ToolbarItem";
+                  actions: move;
+                }
+              }
+            }
+          }
+        }
+      }
     }
 
-    ListBox {
-      styles ["navigation-sidebar"] // because we want rounded border
+    // 4. Default Set region
+    Box {
+      orientation: vertical;
+      spacing: 6;
+      hexpand: true;
 
-      ListBoxRow {
-        Box {
-          margin-top: 8;
-          margin-bottom: 8;
-          halign: start;
-          name: "toolbar-preview";
-          spacing: 8;
+      Label {
+        label: _("Default Set");
+        halign: start;
+        margin-start: 6;
+        styles ["cirrus-section-title", "cirrus-section-header"]
+      }
 
-          Box {
-            orientation: vertical;
-            Box {
-              halign: center;
+      Box default_set_card_host {
+        orientation: vertical;
+        hexpand: true;
 
-              Button {
-                name: "show-sidebar";
-                icon-name: "dock-left-symbolic";
-                tooltip-text: _("Show Sidebar");
+        Box default_set_card_content {
+          orientation: vertical;
+          spacing: 6;
+          hexpand: true;
+
+          Label {
+            label: _("…or drag the default set into the toolbar.");
+            halign: start;
+            xalign: 0;
+            styles ["cirrus-row-subtitle"]
+          }
+
+          ListBox default_toolbar_listbox {
+            styles ["navigation-sidebar"] // because we want rounded border
+
+            ListBoxRow {
+              DragSource {
+                prepare => $on_default_toolbar_drag_source_prepare();
+                actions: move;
               }
 
-              Button {
-                name: "n-tabs";
-                label: _("1 Tab");
-                margin-start: 2;
+              ScrolledWindow {
+                vscrollbar-policy: never;
+                height-request: 96;
+
+                Box default_toolbar_box {
+                  margin-top: 8;
+                  margin-bottom: 8;
+                  halign: start;
+                  valign: center;
+                  name: "toolbar-preview";
+                  spacing: 8;
+
+                  Box {
+                    orientation: vertical;
+                    Box {
+                      halign: center;
+
+                      Button {
+                        name: "show-sidebar";
+                        icon-name: "dock-left-symbolic";
+                        tooltip-text: _("Show Sidebar");
+                      }
+
+                      Button {
+                        name: "n-tabs";
+                        label: _("1 Tab");
+                        margin-start: 2;
+                      }
+                    }
+
+                    Label {
+                      margin-top: 4;
+                      label: _("Sidebar");
+                      wrap: true;
+                      xalign: 0.5;
+                      max-width-chars: 8;
+                      justify: center;
+                    }
+                  }
+
+                  Box {
+                    orientation: vertical;
+
+                    Box {
+                      halign: center;
+                      Button {
+                        icon-name: "left-symbolic";
+                      }
+                      Button {
+                        margin-start: 2;
+                        icon-name: "right-symbolic";
+                      }
+                    }
+
+                    Label {
+                      margin-top: 4;
+                      label: _("Back/Forward");
+                      wrap: true;
+                      xalign: 0.5;
+                      max-width-chars: 8;
+                      justify: center;
+                    }
+                  }
+
+                  Box {
+                    orientation: vertical;
+                    Button {
+                      icon-name: "size-horizontally-symbolic";
+                      hexpand: false;
+                      halign: center;
+                    }
+
+                    Label {
+                      margin-top: 4;
+                      label: _("Flexible Space");
+                      wrap: true;
+                      xalign: 0.5;
+                      max-width-chars: 8;
+                      justify: center;
+                    }
+                  }
+
+                  Box {
+                    orientation: vertical;
+                    Button {
+                      icon-name: "shield-half-symbolic";
+                      hexpand: false;
+                      halign: center;
+                    }
+
+                    Label {
+                      margin-top: 4;
+                      label: _("Privacy");
+                      wrap: true;
+                      xalign: 0.5;
+                      max-width-chars: 8;
+                      justify: center;
+                    }
+                  }
+
+                  Box {
+                    orientation: vertical;
+                    Button {
+                      icon-name: "brush-symbolic";
+                      hexpand: false;
+                      halign: center;
+                    }
+
+                    Label {
+                      margin-top: 4;
+                      label: _("Page Tweaks");
+                      wrap: true;
+                      xalign: 0.5;
+                      max-width-chars: 8;
+                      justify: center;
+                    }
+                  }
+
+                  Box {
+                    orientation: vertical;
+                    Button {
+                      icon-name: "cogged-wheel-symbolic";
+                      hexpand: false;
+                      halign: center;
+                    }
+
+                    Label {
+                      margin-top: 4;
+                      label: _("Website Settings");
+                      wrap: true;
+                      xalign: 0.5;
+                      max-width-chars: 8;
+                      justify: center;
+                    }
+                  }
+
+                  Box {
+                    orientation: vertical;
+                    Button {
+                      icon-name: "big-dot-symbolic";
+                      hexpand: false;
+                      halign: center;
+                    }
+
+                    Label {
+                      margin-top: 4;
+                      label: _("Profile");
+                      wrap: true;
+                      xalign: 0.5;
+                      max-width-chars: 8;
+                      justify: center;
+                    }
+                  }
+
+                  Box {
+                    orientation: vertical;
+                    Entry {
+                      sensitive: false;
+                      hexpand: false;
+                      halign: center;
+                    }
+
+                    Label {
+                      margin-top: 4;
+                      label: _("Address Input");
+                      wrap: true;
+                      xalign: 0.5;
+                      max-width-chars: 8;
+                      justify: center;
+                    }
+                  }
+
+                  Box {
+                    orientation: vertical;
+                    Button {
+                      icon-name: "star-outline-thick-symbolic";
+                      hexpand: false;
+                      halign: center;
+                    }
+
+                    Label {
+                      margin-top: 4;
+                      label: _("Bookmark");
+                      wrap: true;
+                      xalign: 0.5;
+                      max-width-chars: 8;
+                      justify: center;
+                    }
+                  }
+
+                  Box {
+                    orientation: vertical;
+                    Button {
+                      icon-name: "plus-large-symbolic";
+                      hexpand: false;
+                      halign: center;
+                    }
+
+                    Label {
+                      margin-top: 4;
+                      label: _("New Tab");
+                      wrap: true;
+                      xalign: 0.5;
+                      max-width-chars: 8;
+                      justify: center;
+                    }
+                  }
+
+                  Box {
+                    orientation: vertical;
+                    Button {
+                      icon-name: "size-horizontally-symbolic";
+                      hexpand: false;
+                      halign: center;
+                    }
+
+                    Label {
+                      margin-top: 4;
+                      label: _("Flexible Space");
+                      wrap: true;
+                      xalign: 0.5;
+                      max-width-chars: 8;
+                      justify: center;
+                    }
+                  }
+
+                  Box {
+                    orientation: vertical;
+                    Button {
+                      icon-name: "arrow3-down-symbolic";
+                      hexpand: false;
+                      halign: center;
+                    }
+
+                    Label {
+                      margin-top: 4;
+                      label: _("Downloads");
+                      wrap: true;
+                      xalign: 0.5;
+                      max-width-chars: 8;
+                      justify: center;
+                    }
+                  }
+
+                  Box {
+                    orientation: vertical;
+                    Button {
+                      icon-name: "share-symbolic";
+                      hexpand: false;
+                      halign: center;
+                    }
+
+                    Label {
+                      margin-top: 4;
+                      label: _("Share");
+                      wrap: true;
+                      xalign: 0.5;
+                      max-width-chars: 8;
+                      justify: center;
+                    }
+                  }
+
+                  Box {
+                    orientation: vertical;
+                    Button {
+                      icon-name: "grid-symbolic";
+                      hexpand: false;
+                      halign: center;
+                    }
+
+                    Label {
+                      margin-top: 4;
+                      label: _("Tab Overview");
+                      wrap: true;
+                      xalign: 0.5;
+                      max-width-chars: 8;
+                      justify: center;
+                    }
+                  }
+
+                  Box {
+                    orientation: vertical;
+                    Button {
+                      icon-name: "more-small-symbolic";
+                      hexpand: false;
+                      halign: center;
+                    }
+
+                    Label {
+                      margin-top: 4;
+                      label: _("Overflow Menu");
+                      wrap: true;
+                      xalign: 0.5;
+                      max-width-chars: 8;
+                      justify: center;
+                    }
+                  }
+                }
               }
-            }
-
-            Label {
-              margin-top: 4;
-              label: _("Sidebar");
-              wrap: true;
-              xalign: 0.5;
-              max-width-chars: 8;
-              justify: center;
-            }
-          }
-
-          Box {
-            orientation: vertical;
-
-            Box {
-              halign: center;
-              Button {
-                icon-name: "left-symbolic";
-              }
-              Button {
-                margin-start: 2;
-                icon-name: "right-symbolic";
-              }
-            }
-
-            Label {
-              margin-top: 4;
-              label: _("Back/Forward");
-              wrap: true;
-              xalign: 0.5;
-              max-width-chars: 8;
-              justify: center;
-            }
-          }
-
-          Box {
-            orientation: vertical;
-            Button {
-              icon-name: "size-horizontally-symbolic";
-              hexpand: false;
-              halign: center;
-            }
-
-            Label {
-              margin-top: 4;
-              label: _("Flexible Space");
-              wrap: true;
-              xalign: 0.5;
-              max-width-chars: 8;
-              justify: center;
-            }
-          }
-          
-          Box {
-            orientation: vertical;
-            Button {
-              icon-name: "shield-half-symbolic";
-              hexpand: false;
-              halign: center;
-            }
-
-            Label {
-              margin-top: 4;
-              label: _("Privacy");
-              wrap: true;
-              xalign: 0.5;
-              max-width-chars: 8;
-              justify: center;
-            }
-          }
-
-          Box {
-            orientation: vertical;
-            Button {
-              icon-name: "brush-symbolic";
-              hexpand: false;
-              halign: center;
-            }
-
-            Label {
-              margin-top: 4;
-              label: _("Page Tweaks");
-              wrap: true;
-              xalign: 0.5;
-              max-width-chars: 8;
-              justify: center;
-            }
-          }
-
-          Box {
-            orientation: vertical;
-            Button {
-              icon-name: "cogged-wheel-symbolic";
-              hexpand: false;
-              halign: center;
-            }
-
-            Label {
-              margin-top: 4;
-              label: _("Website Settings");
-              wrap: true;
-              xalign: 0.5;
-              max-width-chars: 8;
-              justify: center;
-            }
-          }
-
-          Box {
-            orientation: vertical;
-            Button {
-              icon-name: "big-dot-symbolic";
-              hexpand: false;
-              halign: center;
-            }
-
-            Label {
-              margin-top: 4;
-              label: _("Profile");
-              wrap: true;
-              xalign: 0.5;
-              max-width-chars: 8;
-              justify: center;
-            }
-          }
-
-          Box {
-            orientation: vertical;
-            Entry {
-              sensitive: false;
-              hexpand: false;
-              halign: center;
-            }
-
-            Label {
-              margin-top: 4;
-              label: _("Address Input");
-              wrap: true;
-              xalign: 0.5;
-              max-width-chars: 8;
-              justify: center;
-            }
-          }
-
-          Box {
-            orientation: vertical;
-            Button {
-              icon-name: "star-outline-thick-symbolic";
-              hexpand: false;
-              halign: center;
-            }
-
-            Label {
-              margin-top: 4;
-              label: _("Bookmark");
-              wrap: true;
-              xalign: 0.5;
-              max-width-chars: 8;
-              justify: center;
-            }
-          }
-
-          Box {
-            orientation: vertical;
-            Button {
-              icon-name: "plus-large-symbolic";
-              hexpand: false;
-              halign: center;
-            }
-
-            Label {
-              margin-top: 4;
-              label: _("New Tab");
-              wrap: true;
-              xalign: 0.5;
-              max-width-chars: 8;
-              justify: center;
-            }
-          }
-
-          Box {
-            orientation: vertical;
-            Button {
-              icon-name: "size-horizontally-symbolic";
-              hexpand: false;
-              halign: center;
-            }
-
-            Label {
-              margin-top: 4;
-              label: _("Flexible Space");
-              wrap: true;
-              xalign: 0.5;
-              max-width-chars: 8;
-              justify: center;
-            }
-          }
-
-          Box {
-            orientation: vertical;
-            Button {
-              icon-name: "arrow3-down-symbolic";
-              hexpand: false;
-              halign: center;
-            }
-
-            Label {
-              margin-top: 4;
-              label: _("Downloads");
-              wrap: true;
-              xalign: 0.5;
-              max-width-chars: 8;
-              justify: center;
-            }
-          }
-
-          Box {
-            orientation: vertical;
-            Button {
-              icon-name: "share-symbolic";
-              hexpand: false;
-              halign: center;
-            }
-
-            Label {
-              margin-top: 4;
-              label: _("Share");
-              wrap: true;
-              xalign: 0.5;
-              max-width-chars: 8;
-              justify: center;
-            }
-          }
-
-          Box {
-            orientation: vertical;
-            Button {
-              icon-name: "grid-symbolic";
-              hexpand: false;
-              halign: center;
-            }
-
-            Label {
-              margin-top: 4;
-              label: _("Tab Overview");
-              wrap: true;
-              xalign: 0.5;
-              max-width-chars: 8;
-              justify: center;
-            }
-          }
-
-          Box {
-            orientation: vertical;
-            Button {
-              icon-name: "more-small-symbolic";
-              hexpand: false;
-              halign: center;
-            }
-
-            Label {
-              margin-top: 4;
-              label: _("Overflow Menu");
-              wrap: true;
-              xalign: 0.5;
-              max-width-chars: 8;
-              justify: center;
             }
           }
         }
@@ -339,42 +588,36 @@ template $CustomizeToolbarDialog: Adw.Dialog {
       orientation: horizontal;
       hexpand: true;
       halign: fill;
-      margin-top: 8;
+      styles ["cirrus-row-divider"]
     }
 
-    Box {
-      margin-top: 8;
+    // Action footer (Done CirrusButton appended in C++)
+    Box footer_box {
+      orientation: horizontal;
       hexpand: true;
       vexpand: false;
+      halign: fill;
+      spacing: 10;
 
       Label {
         label: _("Show");
+        valign: center;
+        styles ["cirrus-row-title"]
       }
 
       Box {
         vexpand: false;
         valign: center;
 
-        DropDown {
-          margin-start: 8;
+        DropDown toolbar_item_style_dropdown {
           model: StringList {
             strings [
               "Icon and Text",
               "Icon Only",
             ]
           };
-        }
-      }
-      
-      Box {
-        hexpand: true;
-        halign: end;
-
-        Button done_button {
-          label: _("Done");
-          styles ["suggested-action"]
-          clicked => $on_done_button_clicked();
-          margin-top: 16;
+          map => $on_toolbar_item_style_dropdown_map();
+          notify::selected => $on_toolbar_item_style_dropdown_notify_selected();
         }
       }
     }

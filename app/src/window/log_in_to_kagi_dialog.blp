@@ -2,38 +2,65 @@ using Gtk 4.0;
 using Adw 1;
 
 template $LogInToKagiDialog: Adw.Dialog {
-  content-width: 800;
-  content-height: 640;
+  content-width: 560;
   title: _("Log in to Kagi");
   name: "log-in-to-kagi-dialog";
+  styles ["cirrus-sheet-host"]
 
-  Adw.ToolbarView {
-    [top]
-    Adw.HeaderBar {}
+  Box sheet_body {
+    orientation: vertical;
+    spacing: 16;
+    halign: fill;
+    hexpand: true;
+    margin-top: 18;
+    margin-start: 18;
+    margin-end: 18;
+    margin-bottom: 18;
 
-    Box {
+    Box card_host {
       orientation: vertical;
-    
-      ScrolledWindow {
-        min-content-width: 800;
-        min-content-height: 600;
-        styles ["gray-background"]
+      hexpand: true;
+
+      Box card_content {
+        orientation: vertical;
+        spacing: 10;
+        halign: center;
+        valign: center;
+        hexpand: true;
+        height-request: 260;
+
+        Image {
+          name: "orion-logo";
+          icon-name: "orion-logo";
+          pixel-size: 56;
+          halign: center;
+        }
+
+        Label {
+          label: _("Log in to Kagi");
+          max-width-chars: 42;
+          wrap: true;
+          justify: center;
+          styles ["cirrus-row-title", "bold-text"]
+        }
+
         // TODO: load web page with "Log in to Kagi" options (WebKit view)
         Label {
           label: _("WebKit web page with \"Log in to Kagi\" options");
+          max-width-chars: 48;
+          wrap: true;
+          justify: center;
+          styles ["cirrus-row-subtitle"]
         }
       }
-      Box {
-        orientation: vertical;
-        halign: end;
-        margin-end: 16;
-        margin-top: 16;
-        margin-bottom: 16;
-        Button {
-          label: _("Close");
-          clicked => $on_close_button_clicked();
-        }
-      }
+    }
+
+    Box footer_box {
+      orientation: horizontal;
+      spacing: 10;
+      halign: end;
+      hexpand: true;
+      margin-top: 2;
     }
   }
 }

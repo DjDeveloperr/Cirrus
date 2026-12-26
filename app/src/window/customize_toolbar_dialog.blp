@@ -2,277 +2,346 @@ using Gtk 4.0;
 using Adw 1;
 
 template $CustomizeToolbarDialog: Adw.Dialog {
+  content-width: 1080;
+  title: _("Customize Toolbar");
   name: "customize-toolbar-dialog";
+  styles ["cirrus-sheet-host"]
   map => $customize_toolbar_dialog_map();
   unmap => $customize_toolbar_dialog_unmap();
-  
-  Box {
-    orientation: horizontal;
-    spacing: 8;
 
+  Box sheet_body {
+    orientation: vertical;
+    spacing: 14;
+    halign: fill;
+    hexpand: true;
+    vexpand: true;
+    margin-top: 14;
+    margin-start: 18;
+    margin-end: 18;
+    margin-bottom: 16;
+
+    // 1. Current Toolbar region
     Box {
       orientation: vertical;
-      margin-top: 16;
-      margin-end: 16;
-      margin-bottom: 16;
-      margin-start: 16;
+      spacing: 6;
       hexpand: true;
-      spacing: 8;
 
-      Box {
-        hexpand: true;
-        orientation: vertical;
-        width-request: 1024;
-        spacing: 8;
-
-        DropTarget {
-          drop => $on_current_toolbar_drop_target_drop();
-          accept => $on_current_toolbar_drop_target_accept();
-          formats: "GtkListBox"; // default_toolbar_listbox
-          actions: move;
-        }
-
-        DropTarget {
-          drop => $on_current_toolbar_drop_target_drop();
-          accept => $on_current_toolbar_toolbar_item_drop_target_accept();
-          formats: "ToolbarItem"; // available_toolbar_items_box
-          actions: move;
-        }
-
-        Label {
-          label: _("Current toolbar items:");
-          halign: start;
-          styles ["title-6"]
-        }
-
-        ScrolledWindow {
-          height-request: 80;
-
-          Box toolbar_items_box {
-            name: "toolbar-items-box";
-            orientation: horizontal;
-            // No space between items to avoid confusing highlighting when drag and dropping,
-            // use padding on individual items instead
-            spacing: 0;
-            vexpand: false;
-            valign: center;
-            hexpand: false;
-            halign: start;
-
-            DropTarget {
-              drop => $on_current_toolbar_drop_target_drop();
-              accept => $on_current_toolbar_toolbar_item_drop_target_accept();
-              formats: "ToolbarItem"; // toolbar_items_box
-              actions: move;
-            }
-        
-            // Items are filled dynamically
-          }
-        }
-
-        Separator {
-          orientation: horizontal;
-          hexpand: true;
-          halign: fill;
-        }
+      Label {
+        label: _("Current Toolbar");
+        halign: start;
+        margin-start: 6;
+        styles ["cirrus-section-title", "cirrus-section-header"]
       }
 
-      Box {
+      Box current_toolbar_card_host {
+        orientation: vertical;
         hexpand: true;
-        vexpand: true;
-        orientation: horizontal;
-        spacing: 12;
 
-        Box {
-          hexpand: true;
+        Box current_toolbar_card_content {
           orientation: vertical;
-          spacing: 8;
-
-          Label {
-            label: _("Drag your favorite items into the toolbar above…");
-            halign: start;
-            styles ["title-6"]
-          }
+          spacing: 6;
+          hexpand: true;
 
           DropTarget {
-            drop => $on_available_box_drop_target_drop();
-            accept => $on_available_box_drop_target_accept();
-            formats: "ToolbarItem";
+            drop => $on_current_toolbar_drop_target_drop();
+            accept => $on_current_toolbar_drop_target_accept();
+            formats: "GtkListBox"; // default_toolbar_listbox
             actions: move;
           }
 
-          Adw.Clamp {
-            tightening-threshold: 1000;
-            maximum-size: 1000;
+          DropTarget {
+            drop => $on_current_toolbar_drop_target_drop();
+            accept => $on_current_toolbar_toolbar_item_drop_target_accept();
+            formats: "ToolbarItem"; // available_toolbar_items_box
+            actions: move;
+          }
 
-            Adw.WrapBox available_toolbar_items_box {
-              child-spacing: 16;
-              line-spacing: 16;
+          ScrolledWindow {
+            height-request: 80;
+            hexpand: true;
+            vscrollbar-policy: never;
+
+            Box toolbar_items_box {
+              name: "toolbar-items-box";
+              orientation: horizontal;
+              // No space between items to avoid confusing highlighting when drag and dropping,
+              // use padding on individual items instead
+              spacing: 0;
+              vexpand: false;
+              valign: center;
+              hexpand: false;
               halign: start;
+
+              DropTarget {
+                drop => $on_current_toolbar_drop_target_drop();
+                accept => $on_current_toolbar_toolbar_item_drop_target_accept();
+                formats: "ToolbarItem"; // toolbar_items_box
+                actions: move;
+              }
 
               // Items are filled dynamically
             }
           }
         }
-
-        Box {
-          orientation: vertical;
-          spacing: 8;
-
-          Label {
-            label: _("Overflow Menu");
-            styles ["title-6"]
-            wrap: true;
-            xalign: 0;
-            max-width-chars: 30;
-          }
-
-          Label {
-            label: _("Drag and drop items here to keep them within reach but out of your toolbar…");
-            wrap: true;
-            xalign: 0;
-            max-width-chars: 30;
-          }
-
-          ScrolledWindow {
-            width-request: 160;
-
-            ListView overflow_menu_listview {
-              styles ["frame"]
-              vexpand: true;
-              //single-click-activate: true;
-              map => $on_overflow_menu_listview_map();
-              activate => $on_overflow_menu_listview_activate();
-              factory: BuilderListItemFactory {
-                template ListItem {
-                  child: Box {
-                    vexpand: true;
-                    hexpand: true;
-                    valign: fill;
-                    halign: fill;
-                    spacing: 4;
-                    margin-start: 2;
-                    Image {
-                      icon-name: bind template.item as <$ToolbarItem>.icon-name as <string>;
-                      pixel-size: 14;
-                      visible: bind template.item as <$ToolbarItem>.use-image-icon as <bool>;
-                    }
-                    Label {
-                      label: bind template.item as <$ToolbarItem>.icon-name as <string>;
-                      visible: bind template.item as <$ToolbarItem>.use-image-label as <bool>;
-                    }
-                    Label {
-                      label: bind template.item as <$ToolbarItem>.translated-name as <string>;
-                      margin-top: 2;
-                      margin-bottom: 2;
-                    }
-                    //item: bind template.item;
-                    //context-menu-closed => $on_context_menu_closed();
-
-                    DragSource {
-                      prepare => $on_overflow_menu_toolbar_item_drag_source_prepare();
-                      actions: move;
-                    }
-                    DropTarget {
-                      drop => $on_overflow_menu_toolbar_item_drop_target_drop();
-                      motion => $on_overflow_menu_toolbar_item_drop_target_motion();
-                      leave => $on_overflow_menu_toolbar_item_drop_target_leave();
-                      accept => $on_overflow_menu_toolbar_item_drop_target_accept();
-                      formats: "ToolbarItem";
-                      actions: move;
-                    }
-                  };
-                }
-              };
-              DropTarget {
-                drop => $on_overflow_menu_toolbar_item_drop_target_drop();
-                accept => $on_overflow_menu_toolbar_item_drop_target_accept();
-                formats: "ToolbarItem";
-                actions: move;
-              }
-            }
-          }
-        }
       }
+    }
 
+    // 2 & 3. Available Items + Overflow Menu regions
+    Box {
+      hexpand: true;
+      vexpand: true;
+      orientation: horizontal;
+      spacing: 14;
+
+      // 2. Available Items region
       Box {
+        hexpand: true;
+        vexpand: true;
         orientation: vertical;
+        spacing: 6;
 
         Label {
-          label: _("… or drag the default set into the toolbar.");
+          label: _("Available Items");
           halign: start;
-          styles ["title-6"]
+          margin-start: 6;
+          styles ["cirrus-section-title", "cirrus-section-header"]
         }
 
-        ListBox default_toolbar_listbox {
-          styles ["navigation-sidebar"] // because we want rounded border
+        Box available_card_host {
+          orientation: vertical;
+          hexpand: true;
+          vexpand: true;
 
-          ListBoxRow {
-            DragSource {
-              prepare => $on_default_toolbar_drag_source_prepare();
+          Box available_card_content {
+            orientation: vertical;
+            spacing: 10;
+            hexpand: true;
+            vexpand: true;
+
+            DropTarget {
+              drop => $on_available_box_drop_target_drop();
+              accept => $on_available_box_drop_target_accept();
+              formats: "ToolbarItem";
               actions: move;
             }
 
-            ScrolledWindow {
-              vscrollbar-policy: never;
-              height-request: 100;
+            Label {
+              label: _("Drag your favorite items into the toolbar above…");
+              halign: start;
+              xalign: 0;
+              styles ["cirrus-row-subtitle"]
+            }
 
-              Box default_toolbar_box {
-                orientation: horizontal;
-                spacing: 8;
-                vexpand: false;
-                valign: center;
-                hexpand: false;
+            Adw.Clamp {
+              tightening-threshold: 1000;
+              maximum-size: 1000;
+
+              Adw.WrapBox available_toolbar_items_box {
+                child-spacing: 16;
+                line-spacing: 16;
                 halign: start;
-                name: "toolbar-preview";
 
-                // Default items are filled dynamically
+                // Items are filled dynamically
               }
             }
           }
         }
       }
 
-      Separator {
-        orientation: horizontal;
+      // 3. Overflow Menu region
+      Box {
+        orientation: vertical;
+        spacing: 6;
+        width-request: 260;
+        hexpand: false;
+        vexpand: true;
+
+        Label {
+          label: _("Overflow Menu");
+          halign: start;
+          margin-start: 6;
+          styles ["cirrus-section-title", "cirrus-section-header"]
+        }
+
+        Box overflow_card_host {
+          orientation: vertical;
+          width-request: 260;
+          hexpand: false;
+          vexpand: true;
+
+          Box overflow_card_content {
+            orientation: vertical;
+            spacing: 8;
+            hexpand: true;
+            vexpand: true;
+
+            Label {
+              label: _("Drag and drop items here to keep them within reach but out of your toolbar…");
+              wrap: true;
+              xalign: 0;
+              max-width-chars: 30;
+              styles ["cirrus-row-subtitle"]
+            }
+
+            ScrolledWindow {
+              hexpand: true;
+              vexpand: true;
+              min-content-height: 180;
+
+              ListView overflow_menu_listview {
+                styles ["frame"]
+                vexpand: true;
+                //single-click-activate: true;
+                map => $on_overflow_menu_listview_map();
+                activate => $on_overflow_menu_listview_activate();
+                factory: BuilderListItemFactory {
+                  template ListItem {
+                    child: Box {
+                      vexpand: true;
+                      hexpand: true;
+                      valign: fill;
+                      halign: fill;
+                      spacing: 4;
+                      margin-start: 2;
+                      Image {
+                        icon-name: bind template.item as <$ToolbarItem>.icon-name as <string>;
+                        pixel-size: 14;
+                        visible: bind template.item as <$ToolbarItem>.use-image-icon as <bool>;
+                      }
+                      Label {
+                        label: bind template.item as <$ToolbarItem>.icon-name as <string>;
+                        visible: bind template.item as <$ToolbarItem>.use-image-label as <bool>;
+                      }
+                      Label {
+                        label: bind template.item as <$ToolbarItem>.translated-name as <string>;
+                        margin-top: 2;
+                        margin-bottom: 2;
+                      }
+                      //item: bind template.item;
+                      //context-menu-closed => $on_context_menu_closed();
+
+                      DragSource {
+                        prepare => $on_overflow_menu_toolbar_item_drag_source_prepare();
+                        actions: move;
+                      }
+                      DropTarget {
+                        drop => $on_overflow_menu_toolbar_item_drop_target_drop();
+                        motion => $on_overflow_menu_toolbar_item_drop_target_motion();
+                        leave => $on_overflow_menu_toolbar_item_drop_target_leave();
+                        accept => $on_overflow_menu_toolbar_item_drop_target_accept();
+                        formats: "ToolbarItem";
+                        actions: move;
+                      }
+                    };
+                  }
+                };
+                DropTarget {
+                  drop => $on_overflow_menu_toolbar_item_drop_target_drop();
+                  accept => $on_overflow_menu_toolbar_item_drop_target_accept();
+                  formats: "ToolbarItem";
+                  actions: move;
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+
+    // 4. Default Set region
+    Box {
+      orientation: vertical;
+      spacing: 6;
+      hexpand: true;
+
+      Label {
+        label: _("Default Set");
+        halign: start;
+        margin-start: 6;
+        styles ["cirrus-section-title", "cirrus-section-header"]
+      }
+
+      Box default_set_card_host {
+        orientation: vertical;
         hexpand: true;
-        halign: fill;
+
+        Box default_set_card_content {
+          orientation: vertical;
+          spacing: 6;
+          hexpand: true;
+
+          Label {
+            label: _("… or drag the default set into the toolbar.");
+            halign: start;
+            xalign: 0;
+            styles ["cirrus-row-subtitle"]
+          }
+
+          ListBox default_toolbar_listbox {
+            styles ["navigation-sidebar"] // because we want rounded border
+
+            ListBoxRow {
+              DragSource {
+                prepare => $on_default_toolbar_drag_source_prepare();
+                actions: move;
+              }
+
+              ScrolledWindow {
+                vscrollbar-policy: never;
+                height-request: 96;
+
+                Box default_toolbar_box {
+                  orientation: horizontal;
+                  spacing: 8;
+                  vexpand: false;
+                  valign: center;
+                  hexpand: false;
+                  halign: start;
+                  name: "toolbar-preview";
+
+                  // Default items are filled dynamically
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+
+    Separator {
+      orientation: horizontal;
+      hexpand: true;
+      halign: fill;
+      styles ["cirrus-row-divider"]
+    }
+
+    // Action footer (Done CirrusButton appended in C++)
+    Box footer_box {
+      orientation: horizontal;
+      hexpand: true;
+      vexpand: false;
+      halign: fill;
+      spacing: 10;
+
+      Label {
+        label: _("Show");
+        valign: center;
+        styles ["cirrus-row-title"]
       }
 
       Box {
-        hexpand: true;
         vexpand: false;
-        spacing: 8;
+        valign: center;
 
-        Label {
-          label: _("Show");
-        }
-
-        Box {
-          vexpand: false;
-          valign: center;
-
-          DropDown toolbar_item_style_dropdown {
-            model: StringList {
-              strings [
-                "Icon and Text",
-                "Icon Only",
-              ]
-            };
-            map => $on_toolbar_item_style_dropdown_map();
-            notify::selected => $on_toolbar_item_style_dropdown_notify_selected();
-          }
-        }
-        
-        Box {
-          hexpand: true;
-          halign: end;
-
-          Button done_button {
-            label: _("Done");
-            styles ["suggested-action"]
-            clicked => $on_done_button_clicked();
-          }
+        DropDown toolbar_item_style_dropdown {
+          model: StringList {
+            strings [
+              "Icon and Text",
+              "Icon Only",
+            ]
+          };
+          map => $on_toolbar_item_style_dropdown_map();
+          notify::selected => $on_toolbar_item_style_dropdown_notify_selected();
         }
       }
     }

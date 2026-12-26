@@ -6,6 +6,6 @@
 
 #define EXTENSIONS_KEYBOARD_SHORTCUTS_DIALOG_TYPE (extensions_keyboard_shortcuts_dialog_get_type())
 
-G_DECLARE_FINAL_TYPE(ExtensionsKeyboardShortcutsDialog, extensions_keyboard_shortcuts_dialog, EXTENSIONS_KEYBOARD_SHORTCUTS, DIALOG, AdwPreferencesDialog)
+G_DECLARE_FINAL_TYPE(ExtensionsKeyboardShortcutsDialog, extensions_keyboard_shortcuts_dialog, EXTENSIONS_KEYBOARD_SHORTCUTS, DIALOG, AdwDialog)
 
 AdwDialog* extensions_keyboard_shortcuts_dialog_new(orion::ExtensionId id);

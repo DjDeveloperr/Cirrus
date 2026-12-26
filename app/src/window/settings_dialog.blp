@@ -11,52 +11,80 @@ using Gio 2.0;
 //and that measurement subsequently being used as the for_size later on
 
 template $SettingsDialog: Adw.Dialog {
-  //width-request:500;
-  height-request:-1;
+  content-width: 880;
+  content-height: 680;
   title: _("Settings");
   name: "settings-dialog";
   styles [
+    "cirrus-sheet-host",
     "cirrus-settings-dialog",
   ]
   hexpand:true;
   halign:fill;
 
-  Adw.ToolbarView {
-    top-bar-style: flat;
+  Box sheet_body {
+    orientation: vertical;
+    spacing: 12;
+    halign: fill;
+    hexpand: true;
+    vexpand: true;
+    margin-top: 12;
+    margin-start: 18;
+    margin-end: 18;
+    margin-bottom: 18;
 
-    [top]
-    Adw.HeaderBar {
-      
-    }
-    [top]
-    ScrolledWindow {
-      propagate-natural-width: true;
-      propagate-natural-height: true;
-      vscrollbar-policy: never;
-      hscrollbar-policy: automatic;
-      hexpand:true;
-      halign:fill;
-      valign:center;
-      StackSwitcher {
-        margin-start:5;
-        margin-end:5;
-        halign:center;
-        valign:center;
-        styles [
-          "flat-compact-switcher"
-        ]
-        stack: stack;
+    Box nav_card_host {
+      orientation: vertical;
+      hexpand: true;
+      halign: fill;
+
+      Box nav_card_content {
+        orientation: vertical;
+        hexpand: true;
+        halign: fill;
+
+        ScrolledWindow {
+          propagate-natural-height: true;
+          vscrollbar-policy: never;
+          hscrollbar-policy: automatic;
+          hexpand: true;
+          halign: fill;
+          valign: center;
+
+          StackSwitcher {
+            margin-start: 4;
+            margin-end: 4;
+            halign: center;
+            valign: center;
+            styles [
+              "flat-compact-switcher",
+            ]
+            stack: stack;
+          }
+        }
       }
     }
-    //setting labels named settingLabel$$# where $$ are the first 2 letters of category name, # is numeric index
-    
-    //width of left column in grid comes from the first row
-    hexpand:true;
-    halign:fill;
 
-    content:Stack stack{
-      hexpand:true;
-      halign:fill;
+    //setting labels named settingLabel$$# where $$ are the first 2 letters of category name, # is numeric index
+
+    //width of left column in grid comes from the first row
+    Box content_card_host {
+      orientation: vertical;
+      hexpand: true;
+      vexpand: true;
+      halign: fill;
+
+      Box content_card_content {
+        orientation: vertical;
+        hexpand: true;
+        vexpand: true;
+        halign: fill;
+
+        Stack stack {
+          hexpand: true;
+          vexpand: true;
+          halign: fill;
+          valign: fill;
       
       //switch-page => $on_notebook_switch_page();
       //we bind to the pages selection model from settings_dialog.cpp instead
@@ -3302,6 +3330,8 @@ template $SettingsDialog: Adw.Dialog {
       // Label advancedTab{
       //   label: _("Advanced");
       // } //End of Advanced tab
-    };
+        }
+      }
+    }
   }
 }

@@ -35,10 +35,26 @@ struct _SettingsForWebsitePopover
 {
 	AdwDialog parent;
 
+	GtkWidget* chrome_card;
+	GtkBox* sheet_body;
+	GtkBox* header_card_host;
+	GtkBox* header_card_content;
+	GtkBox* reset_button_host;
+	GtkBox* compat_card_host;
+	GtkBox* compat_card_content;
+	GtkBox* privacy_card_host;
+	GtkBox* privacy_card_content;
+	GtkBox* extensions_card_host;
+	GtkBox* extensions_card_content;
+	GtkBox* permissions_card_host;
+	GtkBox* permissions_card_content;
+	GtkBox* footer_box;
+
 	GtkPopover* compatibility_help_popover;
+	CirrusGlassCard* compatibility_help_glass_card;
     CppWrapper wrapper;
     GtkLabel* website_label;
-    GtkButton* reset_button;
+    GtkWidget* reset_button;
     GtkCheckButton* enable_content_blockers_button;
     GtkCheckButton* enable_intelligent_tracking_prevention_button;
     GtkCheckButton* block_web_fonts_button;
@@ -63,6 +79,20 @@ struct _SettingsForWebsitePopover
 };
 
 G_DEFINE_TYPE(SettingsForWebsitePopover, settings_for_website_popover, ADW_TYPE_DIALOG)
+
+static void
+wrap_in_section_card(GtkBox* host, GtkWidget* child, int pad_v, int pad_h)
+{
+    if (!host || !child) return;
+    g_object_ref(child);
+    gtk_box_remove(host, child);
+    GtkWidget* card = cirrus_glass_card_new(CK_CARD_SECTION, 14.0f);
+    cirrus_glass_card_set_padding(CIRRUS_GLASS_CARD(card), pad_v, pad_h, pad_v, pad_h);
+    gtk_widget_set_hexpand(card, TRUE);
+    cirrus_glass_card_set_child(CIRRUS_GLASS_CARD(card), child);
+    gtk_box_append(host, card);
+    g_object_unref(child);
+}
 
 namespace {
     constexpr const char* programmatic_setting_change_key = "orion-programmatic-setting-change";
@@ -135,8 +165,11 @@ on_compatibility_help_clicked(GtkButton* button, gpointer user_data)
 	};
 
 	gtk_popover_set_pointing_to(win->compatibility_help_popover, &rect);
-	gtk_popover_set_has_arrow(win->compatibility_help_popover, TRUE);
+	gtk_popover_set_has_arrow(win->compatibility_help_popover, FALSE);
 	gtk_popover_popup(win->compatibility_help_popover);
+	if (win->compatibility_help_glass_card) {
+		cirrus_glass_card_animate_entrance(win->compatibility_help_glass_card);
+	}
 }
 
 template <typename DefaultSetting, typename SpecificSetting>
@@ -777,7 +810,7 @@ on_compatibility_mode_switch_state_set(GtkSwitch* self, gboolean state, gpointer
 }
 
 static void
-on_reset_button_clicked(GtkButton* button, gpointer user_data)
+on_reset_button_clicked(CirrusButton* button, gpointer user_data)
 {
     SettingsForWebsitePopover* self = SETTINGS_FOR_WEBSITE_POPOVER(user_data);
     MainWindow* win = MAIN_WINDOW(gtk_widget_get_root(GTK_WIDGET(button)));
@@ -877,13 +910,76 @@ on_website_label_map_sync_compatibility_switch(GtkWidget*, gpointer user_data)
 }
 
 static void
+on_settings_for_website_popover_map(SettingsForWebsitePopover* self)
+{
+    if (self->chrome_card) {
+        cirrus_glass_card_animate_entrance(CIRRUS_GLASS_CARD(self->chrome_card));
+    }
+}
+
+static void
 settings_for_website_popover_init(SettingsForWebsitePopover* self)
 {
     std::construct_at(&self->wrapper);
 
 	gtk_widget_init_template(GTK_WIDGET(self));
-	
-	gtk_widget_set_parent(GTK_WIDGET(self->compatibility_help_popover), GTK_WIDGET(self));
+	adw_dialog_set_can_close(ADW_DIALOG(self), TRUE);
+
+	// Wrap each settings group in a pure-GPU Tahoe section glass card
+	wrap_in_section_card(self->header_card_host, GTK_WIDGET(self->header_card_content), 10, 14);
+	wrap_in_section_card(self->compat_card_host, GTK_WIDGET(self->compat_card_content), 12, 14);
+	wrap_in_section_card(self->privacy_card_host, GTK_WIDGET(self->privacy_card_content), 12, 14);
+	wrap_in_section_card(self->extensions_card_host, GTK_WIDGET(self->extensions_card_content), 12, 14);
+	wrap_in_section_card(self->permissions_card_host, GTK_WIDGET(self->permissions_card_content), 12, 14);
+
+	// Secondary Reset CirrusButton in header row
+	GtkWidget* reset_btn = cirrus_button_new(_("Reset"), CK_BUTTON_SECONDARY);
+	g_signal_connect(reset_btn, "clicked", G_CALLBACK(on_reset_button_clicked), self);
+	gtk_box_append(self->reset_button_host, reset_btn);
+	self->reset_button = reset_btn;
+
+	// Primary Done CirrusButton in footer bar
+	GtkWidget* spacer = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+	gtk_widget_set_hexpand(spacer, TRUE);
+	gtk_box_append(self->footer_box, spacer);
+
+	GtkWidget* done_btn = cirrus_button_new(_("Done"), CK_BUTTON_PRIMARY);
+	gtk_widget_set_size_request(done_btn, 88, -1);
+	g_signal_connect_swapped(done_btn, "clicked", G_CALLBACK(adw_dialog_close), self);
+	gtk_box_append(self->footer_box, done_btn);
+
+	// Reparent template sheet_body into pure-GPU Tahoe sheet chrome
+	GtkWidget* body = GTK_WIDGET(self->sheet_body);
+	g_object_ref(body);
+	adw_dialog_set_child(ADW_DIALOG(self), nullptr);
+	self->chrome_card = cirrus_sheet_chrome_new(_("Website Settings"), body, 540, ADW_DIALOG(self));
+	g_object_unref(body);
+	adw_dialog_set_child(ADW_DIALOG(self), self->chrome_card);
+
+	// Close dialog when clicking outside the Tahoe sheet chrome
+	GtkGesture* outside_click = gtk_gesture_click_new();
+	gtk_gesture_single_set_button(GTK_GESTURE_SINGLE(outside_click), 1);
+	gtk_event_controller_set_propagation_phase(GTK_EVENT_CONTROLLER(outside_click), GTK_PHASE_BUBBLE);
+	g_signal_connect_swapped(outside_click, "pressed", G_CALLBACK(on_dialog_clicked), self->chrome_card);
+	gtk_widget_add_controller(GTK_WIDGET(self), GTK_EVENT_CONTROLLER(outside_click));
+
+	// Wrap compatibility_help_popover in a pure-GPU Tahoe popover glass card
+	if (self->compatibility_help_popover) {
+		gtk_widget_add_css_class(GTK_WIDGET(self->compatibility_help_popover), "cirrus-popover");
+		gtk_popover_set_has_arrow(self->compatibility_help_popover, FALSE);
+		GtkWidget* help_child = gtk_popover_get_child(self->compatibility_help_popover);
+		if (help_child) {
+			g_object_ref(help_child);
+			gtk_popover_set_child(self->compatibility_help_popover, nullptr);
+			GtkWidget* help_card = cirrus_glass_card_new(CK_CARD_POPOVER, 14.0f);
+			cirrus_glass_card_set_padding(CIRRUS_GLASS_CARD(help_card), 12, 14, 12, 14);
+			cirrus_glass_card_set_child(CIRRUS_GLASS_CARD(help_card), help_child);
+			gtk_popover_set_child(self->compatibility_help_popover, help_card);
+			g_object_unref(help_child);
+			self->compatibility_help_glass_card = CIRRUS_GLASS_CARD(help_card);
+		}
+		gtk_widget_set_parent(GTK_WIDGET(self->compatibility_help_popover), GTK_WIDGET(self));
+	}
 
 	// Upgrade native GtkSwitch controls to kinetic CirrusSwitch widgets; since the
 	// underlying compatibility_mode_switch is hidden, trigger its initial load when
@@ -892,6 +988,7 @@ settings_for_website_popover_init(SettingsForWebsitePopover* self)
 	g_signal_connect(
 	    self->website_label, "map",
 	    G_CALLBACK(on_website_label_map_sync_compatibility_switch), self);
+	g_signal_connect(self, "map", G_CALLBACK(on_settings_for_website_popover_map), NULL);
 
 	g_signal_connect(self, "destroy", G_CALLBACK(on_destroy), NULL);
 }
@@ -904,9 +1001,22 @@ settings_for_website_popover_class_init(SettingsForWebsitePopoverClass* klass)
     GtkWidgetClass* widget_class = GTK_WIDGET_CLASS(klass);
 	gtk_widget_class_set_template_from_resource(widget_class, GRESOURCE_PREFIX "/src/window/settings_for_website_dialog.ui");
 
+	gtk_widget_class_bind_template_child(widget_class, SettingsForWebsitePopover, sheet_body);
+	gtk_widget_class_bind_template_child(widget_class, SettingsForWebsitePopover, header_card_host);
+	gtk_widget_class_bind_template_child(widget_class, SettingsForWebsitePopover, header_card_content);
+	gtk_widget_class_bind_template_child(widget_class, SettingsForWebsitePopover, reset_button_host);
+	gtk_widget_class_bind_template_child(widget_class, SettingsForWebsitePopover, compat_card_host);
+	gtk_widget_class_bind_template_child(widget_class, SettingsForWebsitePopover, compat_card_content);
+	gtk_widget_class_bind_template_child(widget_class, SettingsForWebsitePopover, privacy_card_host);
+	gtk_widget_class_bind_template_child(widget_class, SettingsForWebsitePopover, privacy_card_content);
+	gtk_widget_class_bind_template_child(widget_class, SettingsForWebsitePopover, extensions_card_host);
+	gtk_widget_class_bind_template_child(widget_class, SettingsForWebsitePopover, extensions_card_content);
+	gtk_widget_class_bind_template_child(widget_class, SettingsForWebsitePopover, permissions_card_host);
+	gtk_widget_class_bind_template_child(widget_class, SettingsForWebsitePopover, permissions_card_content);
+	gtk_widget_class_bind_template_child(widget_class, SettingsForWebsitePopover, footer_box);
+
 	gtk_widget_class_bind_template_child(widget_class, SettingsForWebsitePopover, compatibility_help_popover);
     gtk_widget_class_bind_template_child(widget_class, SettingsForWebsitePopover, website_label);
-    gtk_widget_class_bind_template_child(widget_class, SettingsForWebsitePopover, reset_button);
     gtk_widget_class_bind_template_child(widget_class, SettingsForWebsitePopover, enable_content_blockers_button);
     gtk_widget_class_bind_template_child(widget_class, SettingsForWebsitePopover, enable_intelligent_tracking_prevention_button);
     gtk_widget_class_bind_template_child(widget_class, SettingsForWebsitePopover, block_web_fonts_button);
@@ -970,8 +1080,6 @@ settings_for_website_popover_class_init(SettingsForWebsitePopoverClass* klass)
     gtk_widget_class_bind_template_callback(widget_class, on_enable_reader_mode_button_toggled);
     gtk_widget_class_bind_template_callback(widget_class, on_enable_page_tweaks_button_map);
     gtk_widget_class_bind_template_callback(widget_class, on_enable_page_tweaks_button_toggled);
-    gtk_widget_class_bind_template_callback(widget_class, on_dialog_clicked);
-    gtk_widget_class_bind_template_callback(widget_class, on_reset_button_clicked);
     gtk_widget_class_bind_template_callback(widget_class, on_compatibility_mode_switch_map);
     gtk_widget_class_bind_template_callback(widget_class, on_compatibility_mode_switch_state_set);
 }

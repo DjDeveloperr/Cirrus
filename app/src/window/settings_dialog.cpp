@@ -45,6 +45,13 @@ struct _SettingsDialog
 {
 	AdwDialog parent;
 
+    GtkWidget* chrome_card;
+    GtkBox* sheet_body;
+    GtkBox* nav_card_host;
+    GtkBox* nav_card_content;
+    GtkBox* content_card_host;
+    GtkBox* content_card_content;
+
     GtkStack* stack;
     GtkBox* tab_layout_preview_box;
     CirrusLayoutPreview* tab_layout_preview_standard;
@@ -81,6 +88,28 @@ struct _SettingsDialog
 };
 
 G_DEFINE_TYPE(SettingsDialog, settings_dialog, ADW_TYPE_DIALOG)
+
+static void
+wrap_in_section_card(GtkBox* host, GtkWidget* child, int pad_v, int pad_h, gboolean vexpand, float corner_radius)
+{
+    g_object_ref(child);
+    gtk_box_remove(host, child);
+    GtkWidget* card = cirrus_glass_card_new(CK_CARD_SECTION, corner_radius);
+    cirrus_glass_card_set_padding(CIRRUS_GLASS_CARD(card), pad_v, pad_h, pad_v, pad_h);
+    gtk_widget_set_hexpand(card, TRUE);
+    gtk_widget_set_vexpand(card, vexpand);
+    cirrus_glass_card_set_child(CIRRUS_GLASS_CARD(card), child);
+    gtk_box_append(host, card);
+    g_object_unref(child);
+}
+
+static void
+on_settings_dialog_map(SettingsDialog* self)
+{
+    if (self->chrome_card) {
+        cirrus_glass_card_animate_entrance(CIRRUS_GLASS_CARD(self->chrome_card));
+    }
+}
 
 namespace {
 static void settings_dialog_present_add_website_dialog(SettingsDialog* self, GtkWidget* parent);
@@ -432,6 +461,7 @@ on_password_provider_help_clicked(GtkButton* button, gpointer user_data)
 
     if (!dialog->password_provider_help_popover) {
         dialog->password_provider_help_popover = GTK_POPOVER(gtk_popover_new());
+        gtk_widget_add_css_class(GTK_WIDGET(dialog->password_provider_help_popover), "cirrus-popover");
         gtk_widget_set_parent(GTK_WIDGET(dialog->password_provider_help_popover), GTK_WIDGET(button));
     }
 
@@ -441,11 +471,16 @@ on_password_provider_help_clicked(GtkButton* button, gpointer user_data)
     gtk_label_set_max_width_chars(label, 40);
     gtk_label_set_xalign(label, 0);
 
-    gtk_popover_set_child(dialog->password_provider_help_popover, GTK_WIDGET(label));
-    gtk_popover_set_has_arrow(dialog->password_provider_help_popover, TRUE);
+    GtkWidget* card = cirrus_glass_card_new(CK_CARD_POPOVER, 14.0f);
+    cirrus_glass_card_set_padding(CIRRUS_GLASS_CARD(card), 12, 14, 12, 14);
+    cirrus_glass_card_set_child(CIRRUS_GLASS_CARD(card), GTK_WIDGET(label));
+
+    gtk_popover_set_child(dialog->password_provider_help_popover, card);
+    gtk_popover_set_has_arrow(dialog->password_provider_help_popover, FALSE);
     gtk_popover_set_position(dialog->password_provider_help_popover, GTK_POS_RIGHT);
     gtk_popover_set_pointing_to(dialog->password_provider_help_popover, NULL);
     gtk_popover_popup(dialog->password_provider_help_popover);
+    cirrus_glass_card_animate_entrance(CIRRUS_GLASS_CARD(card));
 }
 
 static void
@@ -1709,6 +1744,23 @@ settings_dialog_init(SettingsDialog* win)
     win->icloud_sync_pending = false;
     
 	gtk_widget_init_template(GTK_WIDGET(win));
+    adw_dialog_set_follows_content_size(ADW_DIALOG(win), FALSE);
+    adw_dialog_set_can_close(ADW_DIALOG(win), TRUE);
+
+    wrap_in_section_card(win->nav_card_host, GTK_WIDGET(win->nav_card_content), 4, 6, FALSE, 14.0f);
+    wrap_in_section_card(win->content_card_host, GTK_WIDGET(win->content_card_content), 10, 12, TRUE, 14.0f);
+
+    // Reparent template sheet_body into pure-GPU Tahoe sheet chrome
+    GtkWidget* body = GTK_WIDGET(win->sheet_body);
+    g_object_ref(body);
+    adw_dialog_set_child(ADW_DIALOG(win), nullptr);
+    win->chrome_card = cirrus_sheet_chrome_new(_("Settings"), body, 880, ADW_DIALOG(win));
+    gtk_widget_set_hexpand(win->chrome_card, TRUE);
+    gtk_widget_set_vexpand(win->chrome_card, TRUE);
+    g_object_unref(body);
+    adw_dialog_set_child(ADW_DIALOG(win), win->chrome_card);
+
+    g_signal_connect(win, "map", G_CALLBACK(on_settings_dialog_map), NULL);
 
     if (win->tab_layout_preview_box) {
         GtkWidget* std_card = cirrus_layout_preview_new(CK_LAYOUT_STANDARD, _("Standard"));
@@ -1764,6 +1816,12 @@ settings_dialog_class_init(SettingsDialogClass* klass)
 	gtk_widget_class_set_template_from_resource(widget_class, GRESOURCE_PREFIX "/src/window/settings_dialog.ui");
 
     G_OBJECT_CLASS(klass)->finalize = settings_dialog_finalize;
+
+    gtk_widget_class_bind_template_child(widget_class, SettingsDialog, sheet_body);
+    gtk_widget_class_bind_template_child(widget_class, SettingsDialog, nav_card_host);
+    gtk_widget_class_bind_template_child(widget_class, SettingsDialog, nav_card_content);
+    gtk_widget_class_bind_template_child(widget_class, SettingsDialog, content_card_host);
+    gtk_widget_class_bind_template_child(widget_class, SettingsDialog, content_card_content);
 
 	gtk_widget_class_bind_template_child(widget_class, SettingsDialog, manage_filter_lists_button);
     gtk_widget_class_bind_template_child(widget_class, SettingsDialog, stack);

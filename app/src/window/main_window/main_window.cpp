@@ -88,6 +88,7 @@
 #include "window/scaled_container/scaled_container.h"
 #include "window/main_window/header/tab_bar.h"
 #include "window/tab_switcher.h"
+#include "cirruskit/cirrus_controls.h"
 #include "window/set_default_search_engine_dialog.h"
 #include "content_block/embedded_filter_lists.h"
 #include "util/design_util.h"
@@ -3171,6 +3172,20 @@ main_window_get_reader_unavailable_popover(MainWindow* win)
     if (win->reader_mode_unavailable_popover == NULL) {
         GtkBuilder* builder = gtk_builder_new_from_resource(GRESOURCE_PREFIX "/src/window/reader_mode_unavailable_popover.ui");
         win->reader_mode_unavailable_popover = GTK_POPOVER(gtk_builder_get_object(builder, "reader_mode_unavailable_popover"));
+        gtk_widget_add_css_class(GTK_WIDGET(win->reader_mode_unavailable_popover), "cirrus-popover");
+        gtk_popover_set_has_arrow(win->reader_mode_unavailable_popover, FALSE);
+        GtkWidget* child = gtk_popover_get_child(win->reader_mode_unavailable_popover);
+        if (child) {
+            g_object_ref(child);
+            gtk_popover_set_child(win->reader_mode_unavailable_popover, nullptr);
+            GtkWidget* card = cirrus_glass_card_new(CK_CARD_POPOVER, 14.0f);
+            cirrus_glass_card_set_padding(CIRRUS_GLASS_CARD(card), 16, 18, 16, 18);
+            cirrus_glass_card_set_child(CIRRUS_GLASS_CARD(card), child);
+            gtk_popover_set_child(win->reader_mode_unavailable_popover, card);
+            g_object_unref(child);
+            g_signal_connect_swapped(win->reader_mode_unavailable_popover, "map",
+                                     G_CALLBACK(cirrus_glass_card_animate_entrance), card);
+        }
         gtk_widget_set_parent(GTK_WIDGET(win->reader_mode_unavailable_popover), GTK_WIDGET(win));
         g_object_unref(builder);
     }
