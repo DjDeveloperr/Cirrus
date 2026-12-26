@@ -1460,7 +1460,7 @@ orion_webkit_webview_decide_policy_response(WebKitWebView* self, WebKitPolicyDec
                             g_free(heading);
                         }
                         adw_alert_dialog_set_body(ADW_ALERT_DIALOG(alert),
-                            _("You can change which websites can download files in Orion Websites preferences."));
+                            _("You can change which websites can download files in Cirrus Websites preferences."));
                         adw_alert_dialog_add_responses(ADW_ALERT_DIALOG(alert),
                             "deny", _("Don't Allow"),
                             "allow", _("Allow"),
