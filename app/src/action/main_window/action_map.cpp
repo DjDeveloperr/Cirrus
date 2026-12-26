@@ -153,8 +153,11 @@ static std::vector<ActionCallback> action_callbacks
     ACTION(manage_profiles),
 
 	// Main Menu: Edit
+	ACTION(undo),
+	ACTION(redo),
 	ACTION(undo_tab_close),
 	ACTION(redo_tab_close),
+	ACTION(autofill_passwords),
 	ACTION(cut),
 	ACTION(copy),
 	ACTION(copy_page_url),
@@ -173,7 +176,7 @@ static std::vector<ActionCallback> action_callbacks
 	ACTION(jump_to_selection),
 	// TODO: ACTION(show_spelling_and_grammar),
 	// TODO: ACTION(check_document_now),
-    // TODO: STATEFUL_ACTION(check_spelling_while_typing),
+    STATEFUL_ACTION(check_spelling_while_typing, true),
     // TODO: STATEFUL_ACTION(check_grammar_with_spelling),
     // TODO: STATEFUL_ACTION(correct_spelling_automatically),
     // TODO: STATEFUL_ACTION(smart_copy_paste),
@@ -248,6 +251,7 @@ static std::vector<ActionCallback> action_callbacks
 
 	// Main Menu: Develop
     ACTION(toggle_web_inspector),
+    ACTION(inspect_element),
 	// TODO: ACTION(show_design_tools),
 	// TODO: ACTION(enter_responsive_design_mode),
 	ACTION(open_console),
@@ -258,9 +262,13 @@ static std::vector<ActionCallback> action_callbacks
 	ACTION(open_graphics),
 	ACTION(start_performance_profile),
 	ACTION(edit_cookies),
+	ACTION(empty_cookies_and_storage),
 	ACTION(empty_cache),
+    STATEFUL_ACTION(disable_javascript, false),
+    STATEFUL_ACTION(disable_images, false),
 	ACTION(view_source),
     STATEFUL_RADIO_ACTION(user_agent, "automatic"),
+    ACTION(copy_debug_info_to_clipboard),
 
 	// Main Menu: Window
 	ACTION(minimize),

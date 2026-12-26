@@ -6,12 +6,19 @@
 #include <fstream>
 #include <iostream>
 #include <filesystem>
+#include <sys/utsname.h>
 #include <unistd.h>
 #include <adwaita.h>
 #include <gtk/gtkunixprint.h>
 #include <glib/gi18n.h>
 #if defined(ENABLE_WEBKIT) && ENABLE_WEBKIT
 #include <webkit/webkit.h>
+#endif
+#ifndef WEBKIT_EDITING_COMMAND_UNDO
+#define WEBKIT_EDITING_COMMAND_UNDO "Undo"
+#endif
+#ifndef WEBKIT_EDITING_COMMAND_REDO
+#define WEBKIT_EDITING_COMMAND_REDO "Redo"
 #endif
 #ifndef WEBKIT_EDITING_COMMAND_CUT
 #define WEBKIT_EDITING_COMMAND_CUT "Cut"
@@ -53,6 +60,7 @@
 #include "util/text_util.h"
 #include "util/compatibility_mode.h"
 #include "util/profile_manager.h"
+#include "util/apple_silicon.h"
 
 #include "window/main_window/main_window.h"
 #include "window/main_window/tab_anim_box.h"
@@ -2205,6 +2213,24 @@ execute_editing_action(MainWindow* win, const char* webkit_cmd, const char* widg
 }
 
 void
+undo(GSimpleAction* self, GVariant* parameter, gpointer user_data)
+{
+    execute_editing_action(MAIN_WINDOW(user_data), WEBKIT_EDITING_COMMAND_UNDO, "text.undo");
+}
+
+void
+redo(GSimpleAction* self, GVariant* parameter, gpointer user_data)
+{
+    execute_editing_action(MAIN_WINDOW(user_data), WEBKIT_EDITING_COMMAND_REDO, "text.redo");
+}
+
+void
+autofill_passwords(GSimpleAction* self, GVariant* parameter, gpointer user_data)
+{
+    passwords(self, parameter, user_data);
+}
+
+void
 cut(GSimpleAction* self, GVariant* parameter, gpointer user_data)
 {
     execute_editing_action(MAIN_WINDOW(user_data), WEBKIT_EDITING_COMMAND_CUT, "clipboard.cut");
@@ -2416,6 +2442,20 @@ check_document_now(GSimpleAction* self, GVariant* parameter, gpointer user_data)
 void
 check_spelling_while_typing(GSimpleAction* action, GVariant* parameter, gpointer user_data)
 {
+    GVariant* state = g_action_get_state(G_ACTION(action));
+    bool new_state = !g_variant_get_boolean(state);
+    g_variant_unref(state);
+    g_simple_action_set_state(action, g_variant_new_boolean(new_state));
+
+    MainWindow* win = MAIN_WINDOW(user_data);
+    orion::ProfileId profile_id = main_window_get_current_profile_id(win);
+    global_core_api->set_setting(
+        profile_id,
+        orion::settings::browsing::check_spelling_while_typing,
+        new_state,
+        [](orion::SetSettingReply<bool> reply) {
+            VERIFY_LOG(reply.err);
+        });
 }
 
 void
@@ -4080,6 +4120,24 @@ toggle_web_inspector(GSimpleAction* self, GVariant* parameter, gpointer user_dat
 }
 
 void
+inspect_element(GSimpleAction* self, GVariant* parameter, gpointer user_data)
+{
+#if defined(ENABLE_WEBKIT) && ENABLE_WEBKIT
+    MainWindow* win = MAIN_WINDOW(user_data);
+    if (WebKitWebView* web_view = current_web_view(win)) {
+        if (WebKitSettings* settings = webkit_web_view_get_settings(web_view)) {
+            webkit_settings_set_enable_developer_extras(settings, TRUE);
+        }
+        if (WebKitWebInspector* inspector = webkit_web_view_get_inspector(web_view)) {
+            webkit_web_inspector_show(inspector);
+            return;
+        }
+    }
+    show_web_inspector(self, parameter, user_data);
+#endif
+}
+
+void
 show_design_tools(GSimpleAction* self, GVariant* parameter, gpointer user_data) {}
 
 void
@@ -4151,6 +4209,184 @@ void
 edit_cookies(GSimpleAction* self, GVariant* parameter, gpointer user_data)
 {
     open_web_inspector_for_window(MAIN_WINDOW(user_data));
+}
+
+void
+empty_cookies_and_storage(GSimpleAction* self, GVariant* parameter, gpointer user_data)
+{
+#if defined(ENABLE_WEBKIT) && ENABLE_WEBKIT
+    MainWindow* win = MAIN_WINDOW(user_data);
+    orion::Uri uri = get_current_page_uri(win);
+    if (uri.uri().empty()) return;
+
+    GUri* parsed = g_uri_parse(uri.uri().c_str(), G_URI_FLAGS_NONE, nullptr);
+    if (!parsed) return;
+    const char* raw_host = g_uri_get_host(parsed);
+    std::string host = raw_host ? raw_host : "";
+    g_uri_unref(parsed);
+    if (host.empty()) return;
+
+    WebExtensionWebViewFactory& factory = main_window_get_current_webview_factory(win);
+    WebKitNetworkSession* session = reinterpret_cast<WebKitNetworkSession*>(factory.network_session());
+    if (!session) return;
+    WebKitWebsiteDataManager* mgr = webkit_network_session_get_website_data_manager(session);
+    if (!mgr) return;
+
+    const auto types = static_cast<WebKitWebsiteDataTypes>(
+        WEBKIT_WEBSITE_DATA_COOKIES |
+        WEBKIT_WEBSITE_DATA_LOCAL_STORAGE |
+        WEBKIT_WEBSITE_DATA_SESSION_STORAGE |
+        WEBKIT_WEBSITE_DATA_INDEXEDDB_DATABASES |
+        WEBKIT_WEBSITE_DATA_DOM_CACHE |
+        WEBKIT_WEBSITE_DATA_SERVICE_WORKER_REGISTRATIONS);
+
+    struct ClearSiteCtx {
+        std::string host;
+        WebKitWebsiteDataTypes types;
+    };
+    auto* ctx = new ClearSiteCtx{host, types};
+
+    webkit_website_data_manager_fetch(
+        mgr,
+        types,
+        nullptr,
+        [](GObject* source, GAsyncResult* res, gpointer data_ptr) {
+            std::unique_ptr<ClearSiteCtx> ctx(static_cast<ClearSiteCtx*>(data_ptr));
+            WebKitWebsiteDataManager* manager = WEBKIT_WEBSITE_DATA_MANAGER(source);
+            GError* err = nullptr;
+            GList* all_data = webkit_website_data_manager_fetch_finish(manager, res, &err);
+            if (err) {
+                orion::log_error("empty_cookies_and_storage: fetch failed: %s", err->message);
+                g_error_free(err);
+                return;
+            }
+            GList* matching = nullptr;
+            for (GList* l = all_data; l != nullptr; l = l->next) {
+                auto* entry = static_cast<WebKitWebsiteData*>(l->data);
+                const char* dom = webkit_website_data_get_name(entry);
+                if (!dom || !*dom) continue;
+                std::string domain(dom);
+                if (ctx->host == domain ||
+                    (ctx->host.size() > domain.size() &&
+                     ctx->host[ctx->host.size() - domain.size() - 1] == '.' &&
+                     ctx->host.ends_with(domain))) {
+                    matching = g_list_prepend(matching, webkit_website_data_ref(entry));
+                }
+            }
+            g_list_free_full(all_data, reinterpret_cast<GDestroyNotify>(webkit_website_data_unref));
+
+            if (!matching) {
+                orion::log_info("empty_cookies_and_storage: no stored data for %s", ctx->host.c_str());
+                return;
+            }
+
+            struct RemoveCtx {
+                std::string host;
+                GList* matching;
+            };
+            auto* rctx = new RemoveCtx{ctx->host, matching};
+            webkit_website_data_manager_remove(
+                manager,
+                ctx->types,
+                matching,
+                nullptr,
+                [](GObject* src, GAsyncResult* rres, gpointer rptr) {
+                    std::unique_ptr<RemoveCtx> rctx(static_cast<RemoveCtx*>(rptr));
+                    GError* rerr = nullptr;
+                    webkit_website_data_manager_remove_finish(WEBKIT_WEBSITE_DATA_MANAGER(src), rres, &rerr);
+                    if (rerr) {
+                        orion::log_error("empty_cookies_and_storage: remove failed: %s", rerr->message);
+                        g_error_free(rerr);
+                    } else {
+                        orion::log_info("empty_cookies_and_storage: cleared cookies/storage for %s", rctx->host.c_str());
+                    }
+                    g_list_free_full(rctx->matching, reinterpret_cast<GDestroyNotify>(webkit_website_data_unref));
+                },
+                rctx);
+        },
+        ctx);
+#endif
+}
+
+void
+disable_javascript(GSimpleAction* self, GVariant* parameter, gpointer user_data)
+{
+    GVariant* state = g_action_get_state(G_ACTION(self));
+    bool disabled = !g_variant_get_boolean(state);
+    g_variant_unref(state);
+    g_simple_action_set_state(self, g_variant_new_boolean(disabled));
+
+#if defined(ENABLE_WEBKIT) && ENABLE_WEBKIT
+    MainWindow* win = MAIN_WINDOW(user_data);
+    if (WebKitWebView* web_view = current_web_view(win)) {
+        if (WebKitSettings* settings = webkit_web_view_get_settings(web_view)) {
+            webkit_settings_set_enable_javascript(settings, disabled ? FALSE : TRUE);
+        }
+        webkit_web_view_reload(web_view);
+    }
+#endif
+}
+
+void
+disable_images(GSimpleAction* self, GVariant* parameter, gpointer user_data)
+{
+    GVariant* state = g_action_get_state(G_ACTION(self));
+    bool disabled = !g_variant_get_boolean(state);
+    g_variant_unref(state);
+    g_simple_action_set_state(self, g_variant_new_boolean(disabled));
+
+#if defined(ENABLE_WEBKIT) && ENABLE_WEBKIT
+    MainWindow* win = MAIN_WINDOW(user_data);
+    if (WebKitWebView* web_view = current_web_view(win)) {
+        if (WebKitSettings* settings = webkit_web_view_get_settings(web_view)) {
+            webkit_settings_set_auto_load_images(settings, disabled ? FALSE : TRUE);
+        }
+        webkit_web_view_reload(web_view);
+    }
+#endif
+}
+
+void
+copy_debug_info_to_clipboard(GSimpleAction* self, GVariant* parameter, gpointer user_data)
+{
+    struct utsname uts{};
+    const bool has_uts = (uname(&uts) == 0);
+    const char* gsk = std::getenv("GSK_RENDERER");
+    const char* desktop = std::getenv("XDG_CURRENT_DESKTOP");
+    const char* wayland = std::getenv("WAYLAND_DISPLAY");
+    const auto& hw_profile = cirrus::apple_silicon::detect_profile();
+
+    std::string info = std::format(
+        "Cirrus {} ({})\n"
+        "OS: {} {} ({})\n"
+        "GTK: {}.{}.{} | Libadwaita: {}.{}.{}\n",
+        APPLICATION_VERSION,
+        APPLICATION_ID,
+        has_uts ? uts.sysname : "Linux",
+        has_uts ? uts.release : "unknown",
+        has_uts ? uts.machine : "unknown",
+        gtk_get_major_version(), gtk_get_minor_version(), gtk_get_micro_version(),
+        adw_get_major_version(), adw_get_minor_version(), adw_get_micro_version());
+
+#if defined(ENABLE_WEBKIT) && ENABLE_WEBKIT
+    info += std::format(
+        "WebKitGTK: {}.{}.{}\n",
+        webkit_get_major_version(), webkit_get_minor_version(), webkit_get_micro_version());
+#endif
+
+    info += std::format(
+        "Desktop: {} | Wayland: {} | GSK_RENDERER: {}\n"
+        "Hardware: {}\n",
+        desktop && *desktop ? desktop : "(unset)",
+        wayland && *wayland ? wayland : "(unset)",
+        gsk && *gsk ? gsk : "auto",
+        cirrus::apple_silicon::format_summary(hw_profile));
+
+    if (GdkDisplay* display = gdk_display_get_default()) {
+        GdkClipboard* clipboard = gdk_display_get_clipboard(display);
+        gdk_clipboard_set_text(clipboard, info.c_str());
+    }
+    orion::log_info("copy_debug_info_to_clipboard: copied debug info (%zu bytes)", info.size());
 }
 
 void

@@ -82,8 +82,11 @@ void manage_profiles(GSimpleAction* self, GVariant* parameter, gpointer user_dat
 // Main Menu: Edit
 //-------------------------------------------------------------------------
 
+void undo(GSimpleAction* self, GVariant* parameter, gpointer user_data);
+void redo(GSimpleAction* self, GVariant* parameter, gpointer user_data);
 void undo_tab_close(GSimpleAction* self, GVariant* parameter, gpointer user_data);
 void redo_tab_close(GSimpleAction* self, GVariant* parameter, gpointer user_data);
+void autofill_passwords(GSimpleAction* self, GVariant* parameter, gpointer user_data);
 void cut(GSimpleAction* self, GVariant* parameter, gpointer user_data);
 void copy(GSimpleAction* self, GVariant* parameter, gpointer user_data);
 void copy_page_url(GSimpleAction* self, GVariant* parameter, gpointer user_data);
@@ -193,6 +196,7 @@ void open_page_in_internet_archive(GSimpleAction* self, GVariant* parameter, gpo
 
 void show_web_inspector(GSimpleAction* self, GVariant* parameter, gpointer user_data);
 void toggle_web_inspector(GSimpleAction* self, GVariant* parameter, gpointer user_data);
+void inspect_element(GSimpleAction* self, GVariant* parameter, gpointer user_data);
 void show_design_tools(GSimpleAction* self, GVariant* parameter, gpointer user_data);
 void enter_responsive_design_mode(GSimpleAction* self, GVariant* parameter, gpointer user_data);
 void open_console(GSimpleAction* self, GVariant* parameter, gpointer user_data);
@@ -203,9 +207,13 @@ void open_layers(GSimpleAction* self, GVariant* parameter, gpointer user_data);
 void open_graphics(GSimpleAction* self, GVariant* parameter, gpointer user_data);
 void start_performance_profile(GSimpleAction* self, GVariant* parameter, gpointer user_data);
 void edit_cookies(GSimpleAction* self, GVariant* parameter, gpointer user_data);
+void empty_cookies_and_storage(GSimpleAction* self, GVariant* parameter, gpointer user_data);
 void empty_cache(GSimpleAction* self, GVariant* parameter, gpointer user_data);
+void disable_javascript(GSimpleAction* self, GVariant* parameter, gpointer user_data);
+void disable_images(GSimpleAction* self, GVariant* parameter, gpointer user_data);
 void view_source(GSimpleAction* self, GVariant* parameter, gpointer user_data);
 void user_agent(GSimpleAction* action, GVariant* parameter, gpointer user_data);
+void copy_debug_info_to_clipboard(GSimpleAction* self, GVariant* parameter, gpointer user_data);
 
 //-------------------------------------------------------------------------
 // Main Menu: Window
