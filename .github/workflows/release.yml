@@ -227,6 +227,7 @@ jobs:
       - name: Create or update GitHub Pre-Release
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
             tag="${GITHUB_REF_NAME}"
@@ -257,9 +258,9 @@ jobs:
           - Adaptive VRR refresh pacing, MPRIS2 media controls, sleeping tabs, WebAuthn FIDO2 / iCloud Passkeys, and Wayland content-type hints
           EOF
 
-          if gh release view "$tag" >/dev/null 2>&1; then
-            gh release edit "$tag" --prerelease --title "Cirrus ${version} (Pre-Release)" --notes-file release-notes.md
+          if gh release view "$tag" --repo "$GH_REPO" >/dev/null 2>&1; then
+            gh release edit "$tag" --repo "$GH_REPO" --prerelease --title "Cirrus ${version} (Pre-Release)" --notes-file release-notes.md
           else
-            gh release create "$tag" --prerelease --title "Cirrus ${version} (Pre-Release)" --notes-file release-notes.md
+            gh release create "$tag" --repo "$GH_REPO" --prerelease --title "Cirrus ${version} (Pre-Release)" --notes-file release-notes.md
           fi
-          gh release upload "$tag" release-assets/* --clobber
+          gh release upload "$tag" release-assets/* --repo "$GH_REPO" --clobber
