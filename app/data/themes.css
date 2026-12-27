@@ -445,8 +445,7 @@ dimming {
 #main-window .orion-address-host #address-entry {
   min-width: var(--address-entry-min-width);
   padding: 0 38px 0 36px; /* clean clearance for padlock (left) and reload (right) */
-  margin-left: 0;
-  margin-right: 0;
+  margin: 0;
 }
 
 #main-window #header-bar-box #address-entry text,
@@ -2729,6 +2728,9 @@ list.orion-omnibox-list > row.orion-omnibox-row:selected .orion-omnibox-badge {
 #main-window #header-bar,
 #main-window.orion-sidebar-layout .window-bg-color-background,
 #main-window.orion-sidebar-layout #header-bar {
+  min-height: 0;
+  padding: 0;
+  margin: 0;
   background-color: transparent;
   background-image: none;
   border: none;
@@ -2945,6 +2947,8 @@ list.orion-omnibox-list > row.orion-omnibox-row:selected .orion-omnibox-badge {
 }
 
 #main-window.orion-sidebar-layout #header-bar-box .address-entry-container {
+  margin-top: 0;
+  margin-bottom: 0;
   margin-left: 14px;
   margin-right: 14px;
 }
@@ -2953,6 +2957,8 @@ list.orion-omnibox-list > row.orion-omnibox-row:selected .orion-omnibox-badge {
 #main-window #header-bar-box #address-entry,
 #main-window #header-bar-box #address-entry.mini-toolbar-entry {
   min-height: 34px;
+  margin-top: 0;
+  margin-bottom: 0;
   padding: 0 38px;
   border-radius: 9999px;
   font-size: 13.5px;
