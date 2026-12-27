@@ -60,7 +60,7 @@ G_DECLARE_FINAL_TYPE(OrionApp, orion_app, ORION, APP, AdwApplication)
 
 typedef struct _MainWindow MainWindow;
 
-OrionApp* orion_app_new();
+OrionApp* orion_app_new(bool non_unique = false);
 void orion_app_quit();
 void orion_app_startup(OrionApp* self);
 void orion_app_set_startup_args(OrionApp* self, std::vector<std::string> args);

@@ -15,6 +15,9 @@
 #include <core/downloader.h>
 
 #include <filesystem>
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
 
 #include "util/ref_util.h"
 #include "util/file_util.h"
@@ -501,6 +504,9 @@ namespace {
         finish_one()
         {
             if (remaining == 0 || --remaining != 0) return;
+#if defined(__GLIBC__)
+            malloc_trim(0);
+#endif
             if (completion) completion();
         }
 
@@ -509,6 +515,9 @@ namespace {
         {
             if (remaining == 0) return;
             remaining = 0;
+#if defined(__GLIBC__)
+            malloc_trim(0);
+#endif
             if (completion) completion();
         }
     };
@@ -1261,12 +1270,16 @@ filter_list_process_metadata(const ProcessMetadataQuery& query)
         }
 
         std::string json;
+        const size_t items_count = reply.items.size();
         if (metadata.json_data.empty()) {
             // Can also take some time
             json = rfl::json::write(reply.items);
         } else {
             json = metadata.json_data;
         }
+        // Release the large parsed AST vector immediately before compiling in WebKit
+        reply.items.clear();
+        reply.items.shrink_to_fit();
 
         auto load_took_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now() - started_at
@@ -1277,7 +1290,7 @@ filter_list_process_metadata(const ProcessMetadataQuery& query)
             "filter_lists: filter list parsed: name='%s' parsed_rule_count=%d items=%zu json_size=%zu content_version='%s' private=%d took=%lldms",
             metadata.name.c_str(),
             reply.parsed_rule_count,
-            reply.items.size(),
+            items_count,
             json.size(),
             content_version.c_str(),
             webview_factory->private_mode() == orion::PrivateMode::yes,
@@ -1305,6 +1318,8 @@ filter_list_process_metadata(const ProcessMetadataQuery& query)
 
         GBytes* bytes = g_bytes_new(json.c_str(), json.size());
         defer([bytes]{ g_bytes_unref(bytes); });
+        json.clear();
+        json.shrink_to_fit();
 
         // Cache the parsed JSON to a file for later use to profile cache directory in the future if needed
         // // The same file is used for main and private worlds

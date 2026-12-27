@@ -457,8 +457,15 @@ init(int argc, char** argv, char** envp, int* exit_status)
     }
 #endif
 
+    bool non_unique = false;
+    for (int i = 1; i < argc; ++i) {
+        if (argv[i] && (std::string_view(argv[i]) == "--no-remote" || std::string_view(argv[i]) == "-no-remote")) {
+            non_unique = true;
+        }
+    }
+
     // Sets the ref count to 1
-	GApplication* app = G_APPLICATION(orion_app_new());
+	GApplication* app = G_APPLICATION(orion_app_new(non_unique));
     orion::log_verbose("main: app_ref_count=%u", G_OBJECT(app)->ref_count);
 
     // We have to replace GLib's g_application_run(app, argc, argv) call with

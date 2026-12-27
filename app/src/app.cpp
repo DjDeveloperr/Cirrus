@@ -33,6 +33,8 @@
 #include "window/main_window/main_window.h"
 #include "window/main_window/orion_window_iface.h"
 #include "window/orion_webview_tabview_widgets/orion_webview_tab_view.h"
+#include "window/orion_webview_tabview_widgets/orion_webview_tab_container.h"
+#include "util/ref_util.h"
 #include "data_item/history_columnview_item.h"
 
 #include "util/profile_manager.h"
@@ -1866,7 +1868,7 @@ parse_cli_args(const std::vector<std::string>& args)
                 parsed.new_window = true;
                 continue;
             }
-            if (arg == "--new-tab" || arg == "-t" || arg == "--debug") {
+            if (arg == "--new-tab" || arg == "-t" || arg == "--debug" || arg == "--no-remote" || arg == "-no-remote") {
                 continue;
             }
             if (arg[0] == '-') {
@@ -1913,7 +1915,12 @@ find_target_main_window(OrionApp* self, bool prefer_private)
 }
 
 static void
-open_uris_in_main_window(MainWindow* win, const std::vector<std::string>& uris, const std::string& activation_token)
+open_uris_in_main_window(
+    MainWindow* win,
+    const std::vector<std::string>& uris,
+    const std::string& activation_token,
+    bool reuse_empty_initial_tab = false,
+    bool allow_async_hydration_wait = true)
 {
     if (!win || uris.empty()) {
         return;
@@ -1924,7 +1931,45 @@ open_uris_in_main_window(MainWindow* win, const std::vector<std::string>& uris, 
         return;
     }
 
-    for (size_t i = 0; i < uris.size(); ++i) {
+    size_t start_idx = 0;
+    if (reuse_empty_initial_tab && orion_webview_tab_view_get_n_pages(tab_view) == 1) {
+        OrionWebviewTabContent* current = orion_webview_tab_view_get_current_tab_content(tab_view);
+        if (!current && allow_async_hydration_wait && global_core_api) {
+            AdwTabView* adw_view = orion_webview_tab_view_get_actual_view(tab_view);
+            AdwTabPage* page0 = adw_view ? adw_tab_view_get_nth_page(adw_view, 0) : nullptr;
+            GtkWidget* child = page0 ? adw_tab_page_get_child(page0) : nullptr;
+            if (child && ORION_IS_WEBVIEW_TAB_CONTAINER(child)) {
+                const orion::TabId initial_tab_id =
+                    orion_webview_tab_container_get_id(ORION_WEBVIEW_TAB_CONTAINER(child));
+                orion::gtk::WeakRefWrapper win_weak(win);
+                global_core_api->get_tab_back_forward_list_entries(
+                    initial_tab_id,
+                    [win_weak, uris, activation_token](orion::GetTabBackForwardListReply) {
+                        if (auto win_strong = win_weak.lock()) {
+                            open_uris_in_main_window(
+                                MAIN_WINDOW(win_strong.get()),
+                                uris,
+                                activation_token,
+                                /*reuse_empty_initial_tab=*/true,
+                                /*allow_async_hydration_wait=*/false);
+                        }
+                    });
+                return;
+            }
+        }
+        if (current && !orion_webview_tab_content_can_go_forward(current)) {
+            const std::string cur_uri = orion_webview_tab_content_get_uri(current).uri();
+            if (cur_uri.empty()
+                || cur_uri == "about:blank"
+                || cur_uri == "orion://newtab/"
+                || cur_uri == "orion://newtab") {
+                orion_webview_tab_content_load_uri(current, orion::Uri::parse_strict(uris[0].c_str()));
+                start_idx = 1;
+            }
+        }
+    }
+
+    for (size_t i = start_idx; i < uris.size(); ++i) {
         OrionWebviewTabViewNewTabOptions opts{
             .focus_address_entry = false,
             .autoselect = (i + 1 == uris.size()),
@@ -1940,12 +1985,16 @@ open_uris_in_main_window(MainWindow* win, const std::vector<std::string>& uris, 
 }
 
 static void
-open_parsed_cli_args(OrionApp* self, const ParsedCliArgs& parsed, MainWindow* loaded_window_override = nullptr)
+open_parsed_cli_args(
+    OrionApp* self,
+    const ParsedCliArgs& parsed,
+    MainWindow* loaded_window_override = nullptr,
+    bool reuse_empty_initial_tab = false)
 {
     if (!parsed.uris.empty() && !parsed.new_window && !parsed.private_mode) {
         MainWindow* target = loaded_window_override ? loaded_window_override : find_target_main_window(self, false);
         if (target && main_window_get_webview_tab_view(target)) {
-            open_uris_in_main_window(target, parsed.uris, parsed.activation_token);
+            open_uris_in_main_window(target, parsed.uris, parsed.activation_token, reuse_empty_initial_tab);
             return;
         }
     }
@@ -2027,7 +2076,7 @@ orion_app_handle_window_loaded(OrionApp* self, MainWindow* win)
         return;
     }
 
-    open_parsed_cli_args(self, parsed, win);
+    open_parsed_cli_args(self, parsed, win, /*reuse_empty_initial_tab=*/true);
 }
 
 static void
@@ -2116,7 +2165,9 @@ orion_app_cleanup(OrionApp* self)
     g_clear_object(&self->default_fonts_string_list);
 
     GApplication* app = G_APPLICATION(self);
-    G_APPLICATION_CLASS(orion_app_parent_class)->dbus_unregister(app, g_application_get_dbus_connection(app), g_application_get_dbus_object_path(app));
+    if (GDBusConnection* conn = g_application_get_dbus_connection(app)) {
+        G_APPLICATION_CLASS(orion_app_parent_class)->dbus_unregister(app, conn, g_application_get_dbus_object_path(app));
+    }
 }
 
 // note: do not use this, it will never be called, see main.cpp for details
@@ -2135,14 +2186,15 @@ orion_app_finalize(GObject* object)
 }
 
 OrionApp*
-orion_app_new()
+orion_app_new(bool non_unique)
 {
-	GApplicationFlags flags{};
+	GApplicationFlags flags = non_unique ? G_APPLICATION_NON_UNIQUE : G_APPLICATION_DEFAULT_FLAGS;
 
 	// gresource prefix: /com/kagi/Orion
     OrionApp* app = ORION_APP(g_object_new(ORION_APP_TYPE,
         "application-id", APPLICATION_ID,
-        flags
+        "flags", flags,
+        NULL
     ));
     
 	g_signal_connect(app, "activate", G_CALLBACK(on_app_activate), NULL);
