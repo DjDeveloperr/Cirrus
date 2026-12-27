@@ -286,7 +286,9 @@ spawn_native_host(
         ::close(out_pipe[0]);
         ::close(out_pipe[1]);
         if(!work_dir.empty()) {
-            (void)::chdir(work_dir.c_str());
+            if(::chdir(work_dir.c_str()) != 0) {
+                // Best-effort working directory change before execv.
+            }
         }
         std::vector<char*> argv;
         argv.push_back(const_cast<char*>(manifest.executable_path.c_str()));
