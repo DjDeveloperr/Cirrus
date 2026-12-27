@@ -720,7 +720,7 @@ orion_liquid_glass_view_snapshot(GtkWidget* widget, GtkSnapshot* snapshot)
     GtkRoot* root = gtk_widget_get_root(widget);
     const bool high_contrast =
         (root && GTK_IS_WIDGET(root) && gtk_widget_has_css_class(GTK_WIDGET(root), "orion-hc"));
-    const bool save_power = cirrus::power::should_save_power();
+    const bool save_power = cirrus::power::is_aggressive();
 
     // 1. Capture live webpage content cleanly and build backdrop_node for per-control Liquid Glass
     GskRenderNode* backdrop_node = nullptr;
@@ -1313,6 +1313,15 @@ namespace {
 LibGlassClient*
 get_libglass_client()
 {
+    // Inside a Flatpak sandbox, --share=ipc exposes host /dev/shm/libglass-<euid>
+    // while PID namespaces isolate getpid() from Hyprland's host pWindow->getPID().
+    // Disable compositor SHM glass in Flatpak so the sidebar gracefully uses Cirrus's
+    // built-in GPU Liquid Glass instead of turning transparent with an unmatched PID.
+    static const bool s_in_flatpak = g_file_test("/.flatpak-info", G_FILE_TEST_EXISTS);
+    if (s_in_flatpak) {
+        return nullptr;
+    }
+
     static LibGlassClient s_client{-1, nullptr};
     static bool s_attempted = false;
     if (!s_attempted) {
@@ -1690,7 +1699,7 @@ on_content_reflection_tick(gpointer user_data)
 {
     OrionWallpaperGlass* self = ORION_WALLPAPER_GLASS(user_data);
     if (self->material != ORION_SIDEBAR_MATERIAL_CONTENT_GLASS ||
-        cirrus::power::should_save_power() ||
+        cirrus::power::is_aggressive() ||
         !is_wallpaper_glass_window_active_and_visible(self)) {
         self->content_refresh_id = 0;
         return G_SOURCE_REMOVE;
@@ -1707,7 +1716,7 @@ sync_content_refresh_timer(OrionWallpaperGlass* self)
 {
     const bool need = (self->material == ORION_SIDEBAR_MATERIAL_CONTENT_GLASS) &&
                       gtk_widget_get_mapped(GTK_WIDGET(self)) &&
-                      !cirrus::power::should_save_power() &&
+                      !cirrus::power::is_aggressive() &&
                       is_wallpaper_glass_window_active_and_visible(self);
     if (need && self->content_refresh_id == 0) {
         self->content_refresh_id = g_timeout_add_seconds(1, on_content_reflection_tick, self);
@@ -1770,7 +1779,7 @@ connect_window_watchers(OrionWallpaperGlass* self)
 void
 refresh_content_reflection_texture(OrionWallpaperGlass* self, float w, float h, bool dark)
 {
-    if (self->snapshotting_content || cirrus::power::should_save_power()) return;
+    if (self->snapshotting_content || cirrus::power::is_aggressive()) return;
     GtkWidget* src = GTK_WIDGET(g_weak_ref_get(&self->content_source_ref));
     if (!src) return;
 
