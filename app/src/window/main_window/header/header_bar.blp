@@ -45,13 +45,21 @@ template $HeaderBar : Box {
       Box toolbar_box {
         hexpand: true;
         halign: fill;
-        Box {
+        CenterBox {
           hexpand: true;
           halign: fill;
-          Box start_box { // the original HeaderBarStart
+          shrink-center-last: false;
+
+          [start]
+          Box {
             hexpand: false;
-            halign: fill;
+            halign: start;
             valign: center;
+
+            Box start_box { // the original HeaderBarStart
+              hexpand: false;
+              halign: fill;
+              valign: center;
 
               // Sidebar Button with label
               Box sidebar_button_box {
@@ -191,17 +199,19 @@ template $HeaderBar : Box {
               max-width-chars: 1;
               styles ["orion-page-title"]
             }
+          } // end of CenterBox [start]
 
-            // Address widget and related buttons, clamped cleanly like macOS Tahoe Safari.
-            Adw.Clamp {
-              maximum-size: 640;
-              tightening-threshold: 460;
+          [center]
+          // Address widget centered cleanly across the full title bar width like macOS Tahoe Safari.
+          Adw.Clamp {
+            maximum-size: 580;
+            tightening-threshold: 420;
+            hexpand: true;
+            halign: fill;
+
+            child: Box middle_box { // the original HeaderBarCenter
               hexpand: true;
               halign: fill;
-
-              child: Box middle_box { // the original HeaderBarCenter
-                hexpand: true;
-                halign: fill;
 
               // When AdwClamp is used instead of AdwBin here, then maximum-size in combination with
               // tightening-threshold will clamp the Address widget's width which is needed because
@@ -327,6 +337,13 @@ template $HeaderBar : Box {
               };
             } // end of center-widget
 
+          [end]
+          Box {
+            hexpand: false;
+            halign: end;
+            valign: center;
+            spacing: 8;
+
             Button manage_bookmarks_button {
               visible: false;
               valign: center;
@@ -337,7 +354,8 @@ template $HeaderBar : Box {
             }
 
             Box end_box { // the original HeaderBarEnd
-              hexpand: true;
+              hexpand: false;
+              halign: end;
               valign: center;
               spacing: 0;
               styles ["orion-toolbar-actions"]
@@ -491,43 +509,44 @@ template $HeaderBar : Box {
                   styles ["toolbar-item-label"]
                 }
               }
-            } // end of end-widget
-        } // direct toolbar items box
+            } // end of end_box
 
-        // Static box with Main Menu button and window controls (minimize, maximize, close)
-        Box static_box {
-          valign: center;
-          spacing: 0;
-          styles ["orion-toolbar-actions", "orion-menu-pill"]
-          // Settings, always in view (0.6 design). Hidden while the sidebar layout shows its own Settings button.
-          Button settings_button {
-            name: "header-settings-button";
-            icon-name: "ph-gear-symbolic";
-            tooltip-text: _("Settings");
-            action-name: "win.settings";
-            valign: center;
-            styles ["toolbar-button"]
-          }
+            // Static box with Main Menu button and window controls (minimize, maximize, close)
+            Box static_box {
+              valign: center;
+              spacing: 0;
+              styles ["orion-toolbar-actions", "orion-menu-pill"]
+              // Settings, always in view (0.6 design). Hidden while the sidebar layout shows its own Settings button.
+              Button settings_button {
+                name: "header-settings-button";
+                icon-name: "ph-gear-symbolic";
+                tooltip-text: _("Settings");
+                action-name: "win.settings";
+                valign: center;
+                styles ["toolbar-button"]
+              }
 
-          // Main Menu button
-          MenuButton menu_button {
-            name: "header-menu-button";
-            // 'menu-model' is defined programmatically in the C code
-            icon-name: "sf-ellipsis-symbolic";
-            primary: true;
-            valign: center;
-            styles ["toolbar-button"]
-          }
+              // Main Menu button
+              MenuButton menu_button {
+                name: "header-menu-button";
+                // 'menu-model' is defined programmatically in the C code
+                icon-name: "sf-ellipsis-symbolic";
+                primary: true;
+                valign: center;
+                styles ["toolbar-button"]
+              }
 
-          WindowControls window_controls_end {
-            name: "window-controls";
-            halign:end;
-            side: end;
-            valign: center;
-            vexpand: false;
-          }
-        }
-      }
+              WindowControls window_controls_end {
+                name: "window-controls";
+                halign: end;
+                side: end;
+                valign: center;
+                vexpand: false;
+              }
+            }
+          } // end of CenterBox [end]
+        } // end of CenterBox
+      } // end of toolbar_box
       
       // This bin is not strictly necessary and can be removed from the hierarchy (leaving available_box as
       // direct child of toolbar_box). It is kept here just to be able to conveniently move widgets from

@@ -71,8 +71,8 @@ template $SearchRecommendations: Gtk.Box {
         styles ["sp-outer"]
 
         Adw.Clamp sp_content_clamp {
-          maximum-size: 920;
-          tightening-threshold: 640;
+          maximum-size: 740;
+          tightening-threshold: 580;
           hexpand: true;
           halign: fill;
           focusable: false;
@@ -139,9 +139,9 @@ template $SearchRecommendations: Gtk.Box {
               }
             }
 
-            // Quick Search Bar section
+            // Quick Search Bar section (matches centered URL bar width)
             Adw.Clamp search_section {
-              maximum-size: 600;
+              maximum-size: 580;
               tightening-threshold: 420;
               hexpand: true;
               halign: fill;

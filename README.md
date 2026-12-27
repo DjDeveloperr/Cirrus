@@ -6,8 +6,8 @@
 
 *(built on DoublOne Orion for Linux)*
 
-A native macOS Tahoe Liquid Glass WebKit browser for Linux with GTK4, libadwaita, unified `libglass` 240 Hz compositor glass, and native iCloud Keychain & Passkeys.<br>
-*Fast, monochrome OLED, keyboard- and trackpad-first browsing.*
+A native macOS Tahoe Liquid Glass WebKit browser for Linux with GTK4, libadwaita, unified `libglass` 240 Hz compositor glass, and hardware-backed iCloud Keychain & Passkeys.<br>
+*Fast, adaptive Light & Dark, keyboard- and trackpad-first browsing.*
 
 </div>
 <br>

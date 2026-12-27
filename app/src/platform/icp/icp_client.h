@@ -34,6 +34,11 @@ struct Status {
     int32_t auto_sync_minutes = 15;
     int32_t idle_lock_minutes = 30;
     std::string login_state;
+    std::string security_backend;
+    std::string security_detail;
+    bool hardware_backed = false;
+    bool tpm_available = false;
+    bool sep_available = false;
 };
 
 struct QueryReply {
@@ -74,6 +79,16 @@ std::string default_socket_path();
 
 // Fast check whether the daemon socket exists and accepts a connection.
 bool is_daemon_available(const std::string& socket_path = {});
+
+// Ensures the bundled/managed iCloud Keychain sidecar daemon is running.
+// Returns true if an existing or newly launched daemon is reachable.
+bool ensure_daemon_running(const std::string& socket_path = {});
+
+// Cleanly terminates only the daemon child process spawned by this Cirrus instance (if any).
+void shutdown_managed_daemon();
+
+// Formats a concise human-readable hardware security label for Settings UI.
+std::string format_security_summary(const Status& status);
 
 Status get_status(const std::string& socket_path = {});
 QueryReply query(const std::string& authority, const std::string& socket_path = {});

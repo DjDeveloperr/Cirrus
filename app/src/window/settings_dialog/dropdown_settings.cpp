@@ -56,6 +56,7 @@ drop_down_funcs_define(remove_downloads_drop_down, orion::settings::RemoveDownlo
 drop_down_funcs_define(open_external_links_drop_down, orion::settings::OpenExternalLinksIn, orion::settings::general::open_external_links_in)
 drop_down_funcs_define(bookmarks_bar_style_drop_down, orion::settings::BookmarksBarStyle, orion::settings::appearance::bookmarks_bar_style)
 drop_down_funcs_define(theme_drop_down, orion::settings::Theme, orion::settings::appearance::theme)
+drop_down_funcs_define(sidebar_material_drop_down, orion::settings::SidebarMaterial, orion::settings::appearance::sidebar_material)
 drop_down_funcs_define(tab_switch_order_drop_down, orion::settings::TabSwitchOrder, orion::settings::tabs::tab_switch_order)
 drop_down_funcs_define(remove_trackers_mode_drop_down, orion::settings::RemoveTrackersFromUrlsMode, orion::settings::privacy::remove_trackers_from_urls_mode)
 drop_down_funcs_define(remove_history_mode_drop_down, orion::settings::RemoveHistoryItemsMode, orion::settings::privacy::remove_history_items_mode)

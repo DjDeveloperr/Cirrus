@@ -135,6 +135,7 @@ namespace //force internal linkage to avoid potential ODR violations
         orion::ObserverId show_sidebar_observer;
         orion::ObserverId auto_show_sidebar_observer;
         orion::ObserverId auto_show_sidebar_in_fullscreen_observer;
+        orion::ObserverId sidebar_material_observer;
         orion::ObserverId always_show_toolbar_in_fullscreen_observer;
         orion::ObserverId show_status_bar_on_link_hover_observer;
         orion::ObserverId web_views_observer;
@@ -177,6 +178,7 @@ struct _MainWindow
     BookmarksBar* bookmarks_bar;
     FindBar* find_bar;
     AdwOverlaySplitView* overlay_split_view;
+    OrionWallpaperGlass* sidebar_glass;
     Sidebar* sidebar;
     GtkWidget* sidebar_resize_handle;
     double sidebar_width;
@@ -2553,6 +2555,45 @@ main_window_setup_settings(MainWindow* self)
         }
     );
 
+    auto apply_sidebar_material = [self_weak](orion::settings::SidebarMaterial mat) {
+        auto self_strong = self_weak.lock();
+        if (!self_strong) return;
+        MainWindow* self = MAIN_WINDOW(self_strong.get());
+        if (!self->sidebar_glass) return;
+        OrionSidebarMaterial mode = ORION_SIDEBAR_MATERIAL_DESKTOP_GLASS;
+        switch (mat) {
+            case orion::settings::SidebarMaterial::content_glass:
+                mode = ORION_SIDEBAR_MATERIAL_CONTENT_GLASS;
+                break;
+            case orion::settings::SidebarMaterial::solid:
+                mode = ORION_SIDEBAR_MATERIAL_SOLID;
+                break;
+            case orion::settings::SidebarMaterial::desktop_glass:
+            case orion::settings::SidebarMaterial::not_set:
+            default:
+                mode = ORION_SIDEBAR_MATERIAL_DESKTOP_GLASS;
+                break;
+        }
+        orion_wallpaper_glass_set_material(self->sidebar_glass, mode);
+        set_css_class(GTK_WIDGET(self), "orion-sidebar-solid", mode == ORION_SIDEBAR_MATERIAL_SOLID);
+        set_css_class(GTK_WIDGET(self), "orion-sidebar-content-glass", mode == ORION_SIDEBAR_MATERIAL_CONTENT_GLASS);
+    };
+
+    global_core_api->get_setting(profile_id, orion::settings::appearance::sidebar_material,
+        [apply_sidebar_material](orion::GetSettingReply<orion::settings::SidebarMaterial> reply){
+            VERIFY_LOG(reply.err);
+            apply_sidebar_material(reply.value);
+        }
+    );
+
+    self->wrapper.sidebar_material_observer = global_core_api->add_single_setting_change_observer(
+        orion::settings::appearance::sidebar_material,
+        [apply_sidebar_material, profile_id](orion::SingleSettingChange<orion::settings::SidebarMaterial> change){
+            if (change.profile_id != profile_id) return;
+            apply_sidebar_material(change.new_value);
+        }
+    );
+
     global_core_api->get_setting(profile_id, orion::settings::appearance::always_show_toolbar_in_fullscreen,
         [self_weak](orion::GetSettingReply<bool> reply){
             VERIFY_LOG(reply.err);
@@ -2934,6 +2975,7 @@ main_window_unrealize(GtkWidget* widget, gpointer user_data)
     global_core_api->single_setting_change().clear_observer(&self->wrapper.show_sidebar_observer);
     global_core_api->single_setting_change().clear_observer(&self->wrapper.auto_show_sidebar_observer);
     global_core_api->single_setting_change().clear_observer(&self->wrapper.auto_show_sidebar_in_fullscreen_observer);
+    global_core_api->single_setting_change().clear_observer(&self->wrapper.sidebar_material_observer);
     global_core_api->single_setting_change().clear_observer(&self->wrapper.always_show_toolbar_in_fullscreen_observer);
     global_core_api->single_setting_change().clear_observer(&self->wrapper.show_status_bar_on_link_hover_observer);
     global_core_api->single_setting_change().clear_observer(&self->wrapper.when_opening_link_in_new_tab_make_it_active_observer);
@@ -5349,6 +5391,9 @@ main_window_constructed(GObject* object)
         G_CALLBACK(on_overlay_split_view_sidebar_state_changed), self);
     g_signal_connect(self->overlay_split_view, "notify::collapsed",
         G_CALLBACK(on_overlay_split_view_sidebar_state_changed), self);
+    if (self->sidebar_glass && self->page_content_box) {
+        orion_wallpaper_glass_set_content_source(self->sidebar_glass, GTK_WIDGET(self->page_content_box));
+    }
     main_window_setup_sidebar_resize(self);
 
     GtkEventController* motion_controller = gtk_event_controller_motion_new();
@@ -5940,6 +5985,7 @@ main_window_class_init(MainWindowClass* klass)
 	gtk_widget_class_bind_template_child(widget_class, MainWindow, tab_overview);
 	// TODO: bind right-click context menu dynamically to Previous and Next page toolbar buttons
     gtk_widget_class_bind_template_child(widget_class, MainWindow, overlay_split_view);
+    gtk_widget_class_bind_template_child(widget_class, MainWindow, sidebar_glass);
     gtk_widget_class_bind_template_child(widget_class, MainWindow, sidebar);
     gtk_widget_class_bind_template_child(widget_class, MainWindow, sidebar_resize_handle);
     gtk_widget_class_bind_template_child(widget_class, MainWindow, main_ui_revealer);

@@ -2674,7 +2674,7 @@ list.orion-omnibox-list > row.orion-omnibox-row:selected .orion-omnibox-badge {
    Arc × Safari × Helium Unified Chrome, Vertical Tabs & Minimal Start Page
    ========================================================================== */
 
-/* 1. True OLED Pitch-Black Chrome + Translucent Liquid Glass Floating Titlebar & Live Sidebar */
+/* 1. Monochrome Chrome + Translucent Liquid Glass Floating Titlebar & Live Sidebar */
 #main-window.orion-sidebar-layout {
   background-color: var(--orion-window-tint);
   background-image: none;
@@ -2747,7 +2747,7 @@ list.orion-omnibox-list > row.orion-omnibox-row:selected .orion-omnibox-badge {
 
 #main-window.orion-sidebar-layout #header-bar-box,
 #main-window.orion-sidebar-layout #header-bar-box.mini-toolbar-header-bar-box {
-  padding: 7px 12px;
+  padding: 10px 12px;
   min-height: 34px;
 }
 
@@ -3305,13 +3305,13 @@ list.orion-omnibox-list > row.orion-omnibox-row:selected .orion-omnibox-badge {
 }
 
 #main-window.orion-sidebar-layout #sidebar > stack {
-  padding: 0 8px;
+  padding: 4px 10px 0 10px;
 }
 
 #main-window.orion-sidebar-layout .orion-sidebar-topbar {
   min-height: 34px;
-  padding: 7px 10px;
-  margin-bottom: 2px;
+  padding: 10px 12px;
+  margin-bottom: 0;
 }
 
 #main-window.orion-dark.orion-sidebar-layout .orion-sidebar-topbar .orion-chrome-icon-button {
@@ -3536,9 +3536,9 @@ list.orion-omnibox-list > row.orion-omnibox-row:selected .orion-omnibox-badge {
   color: var(--orion-text-primary);
 }
 
-/* 6. Plain OLED Black Start Page (orion://newtab/) */
+/* 6. Start Page (orion://newtab/) */
 .orion-blank-start-page {
-  background-color: #000000;
+  background-color: var(--orion-page-surface);
   background-image: none;
 }
 
@@ -3553,6 +3553,60 @@ list.orion-omnibox-list > row.orion-omnibox-row:selected .orion-omnibox-badge {
 #main-window.orion-dark #search-recommendations.sp-bg-solid {
   background-color: var(--orion-page-surface);
   background-image: none;
+}
+
+/* Photographic Start Page Wallpapers — crisp legibility over real imagery */
+#search-recommendations.sp-bg-image .sp-clock {
+  text-shadow: 0 2px 16px rgba(255, 255, 255, 0.45);
+}
+
+#search-recommendations.sp-bg-image .sp-greeting {
+  color: rgba(20, 20, 24, 0.72);
+  text-shadow: 0 1px 8px rgba(255, 255, 255, 0.45);
+}
+
+#main-window.orion-dark #search-recommendations.sp-bg-image .sp-clock {
+  color: #ffffff;
+  text-shadow: 0 2px 20px rgba(0, 0, 0, 0.55);
+}
+
+#main-window.orion-dark #search-recommendations.sp-bg-image .sp-greeting {
+  color: rgba(255, 255, 255, 0.78);
+  text-shadow: 0 1px 12px rgba(0, 0, 0, 0.55);
+}
+
+#main-window.orion-dark #search-recommendations.sp-bg-image .sp-section-title,
+#main-window.orion-dark #search-recommendations.sp-bg-image .sp-tile-label {
+  color: rgba(255, 255, 255, 0.86);
+  text-shadow: 0 1px 8px rgba(0, 0, 0, 0.55);
+}
+
+/* Photographic Wallpaper Thumbnail Swatches inside Customize Start Page Popover */
+button.sp-wallpaper-swatch {
+  min-height: 54px;
+  padding: 0;
+  border-radius: 9px;
+  border: 1.5px solid rgba(0, 0, 0, 0.14);
+  background-color: transparent;
+  background-image: none;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.10);
+  transition: border-color 110ms ease-out, box-shadow 110ms ease-out;
+}
+button.sp-wallpaper-swatch:hover {
+  border-color: rgba(0, 0, 0, 0.36);
+}
+#main-window.orion-dark button.sp-wallpaper-swatch,
+.orion-dark button.sp-wallpaper-swatch {
+  border-color: rgba(255, 255, 255, 0.16);
+}
+button.sp-wallpaper-swatch.sp-swatch-selected {
+  border: 2px solid #007aff;
+  box-shadow: 0 0 0 2px rgba(0, 122, 255, 0.26);
+}
+#main-window.orion-dark button.sp-wallpaper-swatch.sp-swatch-selected,
+.orion-dark button.sp-wallpaper-swatch.sp-swatch-selected {
+  border: 2px solid #0a84ff;
+  box-shadow: 0 0 0 2px rgba(10, 132, 255, 0.32);
 }
 
 #search-recommendations.sp-comfortable .sp-outer {
@@ -3581,26 +3635,72 @@ list.orion-omnibox-list > row.orion-omnibox-row:selected .orion-omnibox-badge {
   color: var(--orion-text-tertiary);
 }
 
-/* Optional Quick Search Field (flat, minimal, zero glow) */
+/* Optional Quick Search Field (frosted translucent glass pill over Start Page & wallpapers) */
 #search-recommendations .sp-search-bar {
-  min-height: 42px;
-  padding: 0 14px;
-  border-radius: 10px;
-  background-color: var(--orion-tile-fill);
-  border: 1px solid var(--orion-chrome-stroke);
-  box-shadow: none;
-  transition: background-color 100ms ease-out, border-color 100ms ease-out;
+  min-height: 44px;
+  padding: 0 16px;
+  border-radius: 12px;
+  background-color: rgba(255, 255, 255, 0.80);
+  border: 1px solid rgba(0, 0, 0, 0.10);
+  box-shadow: 0 4px 18px rgba(0, 0, 0, 0.08), inset 0 1px 0 rgba(255, 255, 255, 0.88);
+  transition: background-color 110ms ease-out, border-color 110ms ease-out, box-shadow 110ms ease-out;
+}
+
+#main-window.orion-dark #search-recommendations .sp-search-bar {
+  background-color: rgba(18, 20, 26, 0.56);
+  border-color: rgba(255, 255, 255, 0.18);
+  box-shadow: 0 6px 22px rgba(0, 0, 0, 0.36), inset 0 1px 0 rgba(255, 255, 255, 0.14);
 }
 
 #search-recommendations .sp-search-bar:hover {
-  background-color: var(--orion-tile-open-fill);
-  border-color: var(--orion-tile-open-stroke);
+  background-color: rgba(255, 255, 255, 0.86);
+  border-color: rgba(0, 0, 0, 0.14);
+}
+
+#main-window.orion-dark #search-recommendations .sp-search-bar:hover {
+  background-color: rgba(255, 255, 255, 0.11);
+  border-color: rgba(255, 255, 255, 0.22);
 }
 
 #search-recommendations .sp-search-bar:focus-within {
-  background-color: var(--orion-tile-open-fill);
-  border-color: var(--orion-chrome-stroke-focus);
-  box-shadow: none;
+  background-color: rgba(255, 255, 255, 0.96);
+  border-color: rgba(0, 0, 0, 0.24);
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.08);
+}
+
+#main-window.orion-dark #search-recommendations .sp-search-bar:focus-within {
+  background-color: rgba(255, 255, 255, 0.13);
+  border-color: rgba(255, 255, 255, 0.34);
+  box-shadow: 0 4px 20px rgba(0, 0, 0, 0.34);
+}
+
+#search-recommendations .sp-customize-btn {
+  min-width: 36px;
+  min-height: 36px;
+  padding: 0;
+  border-radius: 9999px;
+  background-color: rgba(255, 255, 255, 0.68);
+  border: 1px solid rgba(0, 0, 0, 0.09);
+  color: rgba(20, 20, 24, 0.80);
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.08);
+  transition: background-color 110ms ease-out, border-color 110ms ease-out, color 110ms ease-out;
+}
+
+#search-recommendations .sp-customize-btn:hover {
+  background-color: rgba(255, 255, 255, 0.92);
+  color: #141418;
+}
+
+#main-window.orion-dark #search-recommendations .sp-customize-btn {
+  background-color: rgba(255, 255, 255, 0.09);
+  border-color: rgba(255, 255, 255, 0.14);
+  color: rgba(245, 245, 247, 0.82);
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.28);
+}
+
+#main-window.orion-dark #search-recommendations .sp-customize-btn:hover {
+  background-color: rgba(255, 255, 255, 0.16);
+  color: #ffffff;
 }
 
 #search-recommendations .sp-search-icon {
@@ -4402,7 +4502,7 @@ popover.menu > contents .view,
 }
 
 /* =========================================================================
-   macOS Tahoe Safari Tab Overview — Pure OLED Black Grid & Crisp Live Cards
+   macOS Tahoe Safari Tab Overview — Clean Dark/Light Grid & Crisp Live Cards
    (Libadwaita CSS element name is `taboverview` with NO hyphen!)
    ========================================================================= */
 
@@ -4619,10 +4719,24 @@ popover.menu > contents .view,
 #main-window.orion-sidebar-layout #sidebar .orion-pinned-grid > child:selected .orion-pinned-tab-inner {
   background-color: rgba(255, 255, 255, 0.78);
   box-shadow:
-    inset 0 1px 0 0 rgba(255, 255, 255, 0.92),
-    0 1px 3px rgba(0, 0, 0, 0.07);
+    inset 0 1px 0 0 rgba(255, 255, 255, 0.94),
+    0 1px 3px rgba(0, 0, 0, 0.08);
   color: var(--orion-text-primary);
   font-weight: 500;
+}
+
+/* Light Solid sidebar: crisp pure white background with tasteful cool-gray selected tab */
+#main-window.orion-sidebar-solid:not(.orion-dark) #sidebar #tabs-list-view.orion-animated-tab-list > row:selected .orion-tab-row-inner,
+#main-window.orion-sidebar-solid:not(.orion-dark) #sidebar .orion-pinned-grid > child:selected .orion-pinned-tab-inner {
+  background-color: rgba(0, 0, 0, 0.068);
+  box-shadow: none;
+  color: #141418;
+  font-weight: 500;
+}
+
+#main-window.orion-sidebar-solid:not(.orion-dark) #sidebar #tabs-list-view.orion-animated-tab-list > row:hover:not(:selected) .orion-tab-row-inner,
+#main-window.orion-sidebar-solid:not(.orion-dark) #sidebar .orion-pinned-grid > child:hover:not(:selected) .orion-pinned-tab-inner {
+  background-color: rgba(0, 0, 0, 0.038);
 }
 
 #main-window.orion-dark.orion-sidebar-layout #sidebar #tabs-list-view.orion-animated-tab-list > row:selected .orion-tab-row-inner,
@@ -4631,6 +4745,29 @@ popover.menu > contents .view,
   box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.08);
   color: #ffffff;
   font-weight: 500;
+}
+
+/* Never draw a harsh blue GTK focus outline box around tab close buttons or sidebar rows */
+#sidebar button.show-on-hover,
+#sidebar button.small-padding,
+#sidebar .tab-close-button,
+#tab-bar .tab-close-button {
+  border-radius: 999px;
+  outline: none;
+  box-shadow: none;
+  border: none;
+}
+
+#sidebar button.show-on-hover:focus,
+#sidebar button.show-on-hover:focus-visible,
+#sidebar button.small-padding:focus,
+#sidebar button.small-padding:focus-visible,
+#sidebar .tab-close-button:focus,
+#sidebar .tab-close-button:focus-visible,
+#tab-bar .tab-close-button:focus,
+#tab-bar .tab-close-button:focus-visible {
+  outline: none;
+  box-shadow: none;
 }
 
 /* Transitions above are skipped automatically when GTK animations are disabled. */
@@ -4757,8 +4894,8 @@ dialog.cirrus-sheet-host.bottom-sheet bottom-sheet > sheet {
 }
 
 /* ============================================================================
- * Cirrus Settings & Library — Apple macOS Tahoe OLED Dark / Crisp Light Styling
- * (Replaces GNOME blue #3584e4 accents with Tahoe silver-white & emerald glass)
+ * Cirrus Settings & Library — Apple macOS Tahoe Dark / Crisp Light Styling
+ * (Two-pane System Settings sheet with frosted navigation rail & clean spacing)
  * ============================================================================ */
 
 .cirrus-settings-dialog,
@@ -4766,7 +4903,7 @@ dialog.cirrus-sheet-host.bottom-sheet bottom-sheet > sheet {
   --accent-bg-color: #141418;
   --accent-color: #141418;
   --accent-fg-color: #ffffff;
-  background-color: #f5f5f7;
+  background-color: transparent;
   color: #141418;
 }
 
@@ -4777,7 +4914,7 @@ dialog.cirrus-sheet-host.bottom-sheet bottom-sheet > sheet {
   --accent-bg-color: rgba(255, 255, 255, 0.90);
   --accent-color: #f5f5f7;
   --accent-fg-color: #0b0b0e;
-  background-color: #111115;
+  background-color: transparent;
   color: #f5f5f7;
 }
 
@@ -4796,66 +4933,168 @@ dialog.cirrus-sheet-host.bottom-sheet bottom-sheet > sheet {
   border-bottom-color: rgba(255, 255, 255, 0.08);
 }
 
-/* macOS Tahoe frosted pill tab bar in Settings */
-.cirrus-settings-dialog .flat-compact-switcher {
-  padding: 4px;
-  margin-top: 4px;
-  margin-bottom: 6px;
-  border-radius: 12px;
-  background-color: rgba(0, 0, 0, 0.045);
-  border: 1px solid rgba(0, 0, 0, 0.06);
+/* Two-pane macOS Tahoe Settings navigation sidebar */
+.cirrus-settings-sidebar {
+  background-color: rgba(0, 0, 0, 0.032);
+  border-right: 1px solid rgba(0, 0, 0, 0.075);
+  border-top-left-radius: 20px;
+  border-bottom-left-radius: 20px;
+  padding: 0;
 }
 
-#main-window.orion-dark .cirrus-settings-dialog .flat-compact-switcher,
-.orion-dark .cirrus-settings-dialog .flat-compact-switcher {
-  background-color: rgba(255, 255, 255, 0.055);
-  border-color: rgba(255, 255, 255, 0.08);
+#main-window.orion-dark .cirrus-settings-sidebar,
+.orion-dark .cirrus-settings-sidebar {
+  background-color: rgba(255, 255, 255, 0.028);
+  border-right-color: rgba(255, 255, 255, 0.08);
 }
 
-#settings-dialog .flat-compact-switcher > button,
-.cirrus-settings-dialog .flat-compact-switcher > button {
-  padding: 6px 13px;
-  min-width: 0;
-  min-height: 28px;
-  border-radius: 9px;
-  font-size: 12.5px;
-  font-weight: 500;
-  color: rgba(20, 20, 24, 0.68);
+.cirrus-settings-rail-title {
+  padding: 20px 18px 10px 18px;
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.4px;
+  text-transform: uppercase;
+  color: rgba(20, 20, 24, 0.48);
+}
+
+#main-window.orion-dark .cirrus-settings-rail-title,
+.orion-dark .cirrus-settings-rail-title {
+  color: rgba(245, 245, 247, 0.45);
+}
+
+.cirrus-settings-nav-list {
   background-color: transparent;
-  box-shadow: none;
-  border: none;
-  transition: background-color 120ms ease-out, color 120ms ease-out, box-shadow 120ms ease-out;
+  padding: 4px 10px 14px 10px;
 }
 
-.cirrus-settings-dialog .flat-compact-switcher > button:hover:not(:checked) {
-  background-color: rgba(0, 0, 0, 0.045);
+.cirrus-settings-nav-list > row.cirrus-settings-nav-row {
+  min-height: 36px;
+  padding: 0 12px;
+  margin-bottom: 3px;
+  border-radius: 9px;
+  background-color: transparent;
+  background-image: none;
+  box-shadow: none;
+  color: rgba(20, 20, 24, 0.78);
+  outline: none;
+  transition: background-color 110ms ease-out, color 110ms ease-out;
+}
+
+.cirrus-settings-nav-list > row.cirrus-settings-nav-row:not(:selected):not(:hover) {
+  background-color: transparent;
+  background-image: none;
+  box-shadow: none;
+}
+
+.cirrus-settings-nav-list > row.cirrus-settings-nav-row:hover:not(:selected) {
+  background-color: rgba(0, 0, 0, 0.05);
   color: #141418;
 }
 
-.cirrus-settings-dialog .flat-compact-switcher > button:checked {
+.cirrus-settings-nav-list > row.cirrus-settings-nav-row:selected {
   background-color: #ffffff;
   color: #141418;
   font-weight: 600;
-  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.10), inset 0 0 0 1px rgba(0, 0, 0, 0.06);
+  outline: none;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.09), inset 0 0 0 1px rgba(0, 0, 0, 0.06);
 }
 
-#main-window.orion-dark .cirrus-settings-dialog .flat-compact-switcher > button,
-.orion-dark .cirrus-settings-dialog .flat-compact-switcher > button {
-  color: rgba(245, 245, 247, 0.62);
+.cirrus-settings-nav-list > row.cirrus-settings-nav-row:focus,
+.cirrus-settings-nav-list > row.cirrus-settings-nav-row:focus-visible {
+  outline: none;
 }
 
-#main-window.orion-dark .cirrus-settings-dialog .flat-compact-switcher > button:hover:not(:checked),
-.orion-dark .cirrus-settings-dialog .flat-compact-switcher > button:hover:not(:checked) {
-  background-color: rgba(255, 255, 255, 0.07);
+#main-window.orion-dark .cirrus-settings-nav-list > row.cirrus-settings-nav-row,
+.orion-dark .cirrus-settings-nav-list > row.cirrus-settings-nav-row {
+  color: rgba(245, 245, 247, 0.72);
+}
+
+#main-window.orion-dark .cirrus-settings-nav-list > row.cirrus-settings-nav-row:hover:not(:selected),
+.orion-dark .cirrus-settings-nav-list > row.cirrus-settings-nav-row:hover:not(:selected) {
+  background-color: rgba(255, 255, 255, 0.065);
   color: #ffffff;
 }
 
-#main-window.orion-dark .cirrus-settings-dialog .flat-compact-switcher > button:checked,
-.orion-dark .cirrus-settings-dialog .flat-compact-switcher > button:checked {
-  background-color: rgba(255, 255, 255, 0.14);
+#main-window.orion-dark .cirrus-settings-nav-list > row.cirrus-settings-nav-row:selected,
+.orion-dark .cirrus-settings-nav-list > row.cirrus-settings-nav-row:selected {
+  background-color: rgba(255, 255, 255, 0.13);
   color: #ffffff;
   font-weight: 600;
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.16), 0 1px 4px rgba(0, 0, 0, 0.35);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.14), 0 1px 4px rgba(0, 0, 0, 0.32);
+}
+
+.cirrus-settings-nav-icon {
+  opacity: 0.78;
+}
+
+.cirrus-settings-nav-row:selected .cirrus-settings-nav-icon {
+  opacity: 1.0;
+}
+
+.cirrus-settings-nav-label {
+  font-size: 13.5px;
+}
+
+/* Right detail pane & header */
+.cirrus-settings-detail {
+  background-color: transparent;
+}
+
+.cirrus-settings-detail-header {
+  padding: 16px 18px 14px 28px;
+  border-bottom: 1px solid rgba(0, 0, 0, 0.065);
+}
+
+#main-window.orion-dark .cirrus-settings-detail-header,
+.orion-dark .cirrus-settings-detail-header {
+  border-bottom-color: rgba(255, 255, 255, 0.075);
+}
+
+.cirrus-settings-detail-title {
+  font-size: 18px;
+  font-weight: 700;
+  letter-spacing: -0.35px;
+  color: #141418;
+}
+
+#main-window.orion-dark .cirrus-settings-detail-title,
+.orion-dark .cirrus-settings-detail-title {
+  color: #f5f5f7;
+}
+
+.cirrus-settings-stack > scrolledwindow {
+  padding: 4px 20px 18px 20px;
+}
+
+.cirrus-settings-stack grid > box > label {
+  color: rgba(20, 20, 24, 0.86);
+}
+
+#main-window.orion-dark .cirrus-settings-stack grid > box > label,
+.orion-dark .cirrus-settings-stack grid > box > label {
+  color: rgba(245, 245, 247, 0.86);
+}
+
+/* Generous padding & clean cards for Adw.PreferencesGroup inside Settings */
+.cirrus-settings-stack preferencesgroup list.boxed-list {
+  border-radius: 12px;
+  border: 1px solid rgba(0, 0, 0, 0.08);
+  background-color: rgba(255, 255, 255, 0.72);
+}
+
+#main-window.orion-dark .cirrus-settings-stack preferencesgroup list.boxed-list,
+.orion-dark .cirrus-settings-stack preferencesgroup list.boxed-list {
+  border-color: rgba(255, 255, 255, 0.09);
+  background-color: rgba(255, 255, 255, 0.035);
+}
+
+.cirrus-settings-stack preferencesgroup list.boxed-list > row {
+  padding: 8px 14px;
+  min-height: 54px;
+}
+
+.cirrus-settings-stack preferencesgroup > box > box.header {
+  margin-bottom: 10px;
 }
 
 /* Tahoe switches (emerald green active, clean glass off) */
@@ -4887,88 +5126,175 @@ dialog.cirrus-sheet-host.bottom-sheet bottom-sheet > sheet {
   box-shadow: 0 1px 3px rgba(0, 0, 0, 0.28);
 }
 
-/* Tahoe checkboxes & radio controls (no GNOME blue) */
-.cirrus-settings-dialog checkbutton check,
-.cirrus-library-dialog checkbutton check,
-.cirrus-settings-dialog checkbutton radio,
-.cirrus-library-dialog checkbutton radio {
-  border-radius: 5px;
-  border: 1px solid rgba(0, 0, 0, 0.24);
-  background-color: rgba(255, 255, 255, 0.85);
+/* Refined macOS Tahoe checkboxes & radios (crisp 16px squircle, unified geometry) */
+.cirrus-settings-dialog checkbutton,
+.cirrus-library-dialog checkbutton {
+  border-spacing: 9px;
 }
 
-.cirrus-settings-dialog checkbutton radio,
-.cirrus-library-dialog checkbutton radio {
+.cirrus-settings-dialog checkbutton > check,
+.cirrus-library-dialog checkbutton > check,
+.cirrus-settings-dialog checkbutton > radio,
+.cirrus-library-dialog checkbutton > radio {
+  min-width: 16px;
+  min-height: 16px;
+  padding: 0;
+  margin: 1px 0;
+  -gtk-icon-size: 11px;
+  border-radius: 5px;
+  border: 1px solid rgba(0, 0, 0, 0.22);
+  background-color: #ffffff;
+  background-image: none;
+  box-shadow: 0 1px 1px rgba(0, 0, 0, 0.05);
+  transition: background-color 110ms ease-out, border-color 110ms ease-out, box-shadow 110ms ease-out;
+}
+
+.cirrus-settings-dialog checkbutton > radio,
+.cirrus-library-dialog checkbutton > radio {
   border-radius: 999px;
 }
 
-.cirrus-settings-dialog checkbutton check:checked,
-.cirrus-library-dialog checkbutton check:checked,
-.cirrus-settings-dialog checkbutton radio:checked,
-.cirrus-library-dialog checkbutton radio:checked {
-  background-color: #141418;
-  border-color: #141418;
+.cirrus-settings-dialog checkbutton:hover > check:not(:checked),
+.cirrus-library-dialog checkbutton:hover > check:not(:checked),
+.cirrus-settings-dialog checkbutton:hover > radio:not(:checked),
+.cirrus-library-dialog checkbutton:hover > radio:not(:checked) {
+  border-color: rgba(0, 0, 0, 0.34);
+  background-color: #fafafa;
+}
+
+.cirrus-settings-dialog checkbutton > check:checked,
+.cirrus-library-dialog checkbutton > check:checked,
+.cirrus-settings-dialog checkbutton > radio:checked,
+.cirrus-library-dialog checkbutton > radio:checked {
+  background-color: #007aff;
+  background-image: linear-gradient(180deg, rgba(255, 255, 255, 0.16), rgba(255, 255, 255, 0.0));
+  border-color: rgba(0, 92, 204, 0.45);
   color: #ffffff;
+  box-shadow: 0 1px 2px rgba(0, 122, 255, 0.28), inset 0 1px 0 rgba(255, 255, 255, 0.24);
 }
 
-#main-window.orion-dark .cirrus-settings-dialog checkbutton check,
-#main-window.orion-dark .cirrus-library-dialog checkbutton check,
-#main-window.orion-dark .cirrus-settings-dialog checkbutton radio,
-#main-window.orion-dark .cirrus-library-dialog checkbutton radio,
-.orion-dark .cirrus-settings-dialog checkbutton check,
-.orion-dark .cirrus-library-dialog checkbutton check,
-.orion-dark .cirrus-settings-dialog checkbutton radio,
-.orion-dark .cirrus-library-dialog checkbutton radio {
+#main-window.orion-dark .cirrus-settings-dialog checkbutton > check,
+#main-window.orion-dark .cirrus-library-dialog checkbutton > check,
+#main-window.orion-dark .cirrus-settings-dialog checkbutton > radio,
+#main-window.orion-dark .cirrus-library-dialog checkbutton > radio,
+.orion-dark .cirrus-settings-dialog checkbutton > check,
+.orion-dark .cirrus-library-dialog checkbutton > check,
+.orion-dark .cirrus-settings-dialog checkbutton > radio,
+.orion-dark .cirrus-library-dialog checkbutton > radio {
   border-color: rgba(255, 255, 255, 0.22);
-  background-color: rgba(255, 255, 255, 0.06);
+  background-color: rgba(255, 255, 255, 0.07);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.05);
 }
 
-#main-window.orion-dark .cirrus-settings-dialog checkbutton check:checked,
-#main-window.orion-dark .cirrus-library-dialog checkbutton check:checked,
-#main-window.orion-dark .cirrus-settings-dialog checkbutton radio:checked,
-#main-window.orion-dark .cirrus-library-dialog checkbutton radio:checked,
-.orion-dark .cirrus-settings-dialog checkbutton check:checked,
-.orion-dark .cirrus-library-dialog checkbutton check:checked,
-.orion-dark .cirrus-settings-dialog checkbutton radio:checked,
-.orion-dark .cirrus-library-dialog checkbutton radio:checked {
-  background-color: #f5f5f7;
-  border-color: #f5f5f7;
-  color: #0b0b0e;
+#main-window.orion-dark .cirrus-settings-dialog checkbutton:hover > check:not(:checked),
+#main-window.orion-dark .cirrus-library-dialog checkbutton:hover > check:not(:checked),
+.orion-dark .cirrus-settings-dialog checkbutton:hover > check:not(:checked),
+.orion-dark .cirrus-library-dialog checkbutton:hover > check:not(:checked) {
+  border-color: rgba(255, 255, 255, 0.34);
+  background-color: rgba(255, 255, 255, 0.11);
 }
 
-/* Tahoe focus rings, entries, dropdowns, buttons & progress bars */
+#main-window.orion-dark .cirrus-settings-dialog checkbutton > check:checked,
+#main-window.orion-dark .cirrus-library-dialog checkbutton > check:checked,
+#main-window.orion-dark .cirrus-settings-dialog checkbutton > radio:checked,
+#main-window.orion-dark .cirrus-library-dialog checkbutton > radio:checked,
+.orion-dark .cirrus-settings-dialog checkbutton > check:checked,
+.orion-dark .cirrus-library-dialog checkbutton > check:checked,
+.orion-dark .cirrus-settings-dialog checkbutton > radio:checked,
+.orion-dark .cirrus-library-dialog checkbutton > radio:checked {
+  background-color: #0a84ff;
+  background-image: linear-gradient(180deg, rgba(255, 255, 255, 0.18), rgba(255, 255, 255, 0.0));
+  border-color: rgba(10, 132, 255, 0.75);
+  color: #ffffff;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.36), inset 0 1px 0 rgba(255, 255, 255, 0.24);
+}
+
+.cirrus-settings-dialog checkbutton:disabled > check,
+.cirrus-library-dialog checkbutton:disabled > check,
+.cirrus-settings-dialog checkbutton:disabled > radio,
+.cirrus-library-dialog checkbutton:disabled > radio {
+  opacity: 0.42;
+}
+
+/* Unified 8px rounded geometry across entries, select menus, buttons & popovers */
 .cirrus-settings-dialog *:focus-visible,
 .cirrus-library-dialog *:focus-visible {
-  outline-color: rgba(20, 20, 24, 0.42);
+  outline-color: rgba(0, 122, 255, 0.48);
 }
 
 #main-window.orion-dark .cirrus-settings-dialog *:focus-visible,
 #main-window.orion-dark .cirrus-library-dialog *:focus-visible,
 .orion-dark .cirrus-settings-dialog *:focus-visible,
 .orion-dark .cirrus-library-dialog *:focus-visible {
-  outline-color: rgba(255, 255, 255, 0.45);
+  outline-color: rgba(10, 132, 255, 0.55);
 }
 
 .cirrus-settings-dialog entry,
 .cirrus-library-dialog entry,
 .cirrus-settings-dialog dropdown > button,
-.cirrus-library-dialog dropdown > button {
-  border-radius: 9px;
+.cirrus-library-dialog dropdown > button,
+.cirrus-settings-dialog combobox button,
+.cirrus-library-dialog combobox button,
+.cirrus-settings-dialog button:not(.circular):not(.flat):not(.image-button):not(.orion-pill-button),
+.cirrus-library-dialog button:not(.circular):not(.flat):not(.image-button):not(.orion-pill-button) {
+  border-radius: 8px;
+  min-height: 32px;
   border: 1px solid rgba(0, 0, 0, 0.11);
-  background-color: rgba(255, 255, 255, 0.82);
+  background-color: rgba(255, 255, 255, 0.90);
+  background-image: none;
+  color: #141418;
+  box-shadow: 0 1px 1px rgba(0, 0, 0, 0.04);
+  transition: background-color 110ms ease-out, border-color 110ms ease-out;
+}
+
+.cirrus-settings-dialog button:not(.circular):not(.flat):not(.image-button):not(.orion-pill-button):hover,
+.cirrus-settings-dialog dropdown > button:hover,
+.cirrus-library-dialog button:not(.circular):not(.flat):not(.image-button):not(.orion-pill-button):hover,
+.cirrus-library-dialog dropdown > button:hover {
+  background-color: #ffffff;
+  border-color: rgba(0, 0, 0, 0.18);
 }
 
 #main-window.orion-dark .cirrus-settings-dialog entry,
 #main-window.orion-dark .cirrus-library-dialog entry,
 #main-window.orion-dark .cirrus-settings-dialog dropdown > button,
 #main-window.orion-dark .cirrus-library-dialog dropdown > button,
+#main-window.orion-dark .cirrus-settings-dialog combobox button,
+#main-window.orion-dark .cirrus-library-dialog combobox button,
+#main-window.orion-dark .cirrus-settings-dialog button:not(.circular):not(.flat):not(.image-button):not(.orion-pill-button),
+#main-window.orion-dark .cirrus-library-dialog button:not(.circular):not(.flat):not(.image-button):not(.orion-pill-button),
 .orion-dark .cirrus-settings-dialog entry,
 .orion-dark .cirrus-library-dialog entry,
 .orion-dark .cirrus-settings-dialog dropdown > button,
-.orion-dark .cirrus-library-dialog dropdown > button {
+.orion-dark .cirrus-library-dialog dropdown > button,
+.orion-dark .cirrus-settings-dialog combobox button,
+.orion-dark .cirrus-library-dialog combobox button,
+.orion-dark .cirrus-settings-dialog button:not(.circular):not(.flat):not(.image-button):not(.orion-pill-button),
+.orion-dark .cirrus-library-dialog button:not(.circular):not(.flat):not(.image-button):not(.orion-pill-button) {
   border-color: rgba(255, 255, 255, 0.11);
-  background-color: rgba(255, 255, 255, 0.065);
+  background-color: rgba(255, 255, 255, 0.075);
   color: #f5f5f7;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.05);
+}
+
+#main-window.orion-dark .cirrus-settings-dialog button:not(.circular):not(.flat):not(.image-button):not(.orion-pill-button):hover,
+#main-window.orion-dark .cirrus-settings-dialog dropdown > button:hover,
+.orion-dark .cirrus-settings-dialog button:not(.circular):not(.flat):not(.image-button):not(.orion-pill-button):hover,
+.orion-dark .cirrus-settings-dialog dropdown > button:hover {
+  background-color: rgba(255, 255, 255, 0.12);
+  border-color: rgba(255, 255, 255, 0.17);
+}
+
+.cirrus-settings-dialog dropdown popover > contents,
+.cirrus-library-dialog dropdown popover > contents {
+  border-radius: 12px;
+  padding: 5px;
+}
+
+.cirrus-settings-dialog dropdown popover listview > row,
+.cirrus-library-dialog dropdown popover listview > row {
+  border-radius: 7px;
+  min-height: 30px;
 }
 
 .cirrus-settings-dialog entry:focus-within,

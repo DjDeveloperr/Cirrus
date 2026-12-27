@@ -143,7 +143,7 @@ static inline LibGlassRegion libglass_region_preset(LibGlassMaterial material, b
         r.tint[1] = 0.97f;
         r.tint[2] = 0.99f;
     } else {
-        /* Pure optical smoked crystal: absorbs bright light without gray haze on OLED black */
+        /* Pure optical smoked crystal: absorbs bright light without gray haze on deep dark */
         r.tint[0] = 0.0f;
         r.tint[1] = 0.0f;
         r.tint[2] = 0.0f;

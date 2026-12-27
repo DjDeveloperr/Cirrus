@@ -31,6 +31,7 @@ SETTING_VALUE(settings::general, low_power_mode, bool, false);
 
 SETTING_REALM(settings::appearance);
 SETTING_VALUE(settings::appearance, theme, Theme, Theme::system);
+SETTING_VALUE(settings::appearance, sidebar_material, SidebarMaterial, SidebarMaterial::desktop_glass);
 SETTING_VALUE(settings::appearance, tabs_title_bar_tint, std::string, "");
 SETTING_VALUE(settings::appearance, show_website_color_for_compact_and_vertical_tabs, bool, false);
 SETTING_VALUE(settings::appearance, always_show_toolbar_in_fullscreen, bool, true);
@@ -261,16 +262,17 @@ SETTING_VALUE(settings::reader_mode, document_width, int64_t, 800);
 
 // Start Page
 SETTING_REALM(settings::start_page);
-SETTING_VALUE(settings::start_page, show_clock, bool, false);
-SETTING_VALUE(settings::start_page, show_search_bar, bool, false);
+SETTING_VALUE(settings::start_page, show_clock, bool, true);
+SETTING_VALUE(settings::start_page, show_search_bar, bool, true);
 SETTING_VALUE(settings::start_page, show_favorites, bool, true);
 SETTING_VALUE(settings::start_page, show_frequently_visited, bool, true);
 SETTING_VALUE(settings::start_page, show_reading_list, bool, false);
 SETTING_VALUE(settings::start_page, show_privacy_summary, bool, false);
-SETTING_VALUE(settings::start_page, background_style, StartPageBackgroundStyle, StartPageBackgroundStyle::solid);
+SETTING_VALUE(settings::start_page, background_style, StartPageBackgroundStyle, StartPageBackgroundStyle::wallpaper_preset);
+SETTING_VALUE(settings::start_page, wallpaper_preset, std::string, "tahoe");
 SETTING_VALUE(settings::start_page, background_image_path, std::string, "");
 SETTING_VALUE(settings::start_page, background_blur, int64_t, 0);
-SETTING_VALUE(settings::start_page, background_dim, int64_t, 35);
+SETTING_VALUE(settings::start_page, background_dim, int64_t, 20);
 SETTING_VALUE(settings::start_page, spacing, StartPageSpacing, StartPageSpacing::comfortable);
 SETTING_VALUE(settings::start_page, tile_size, StartPageTileSize, StartPageTileSize::medium);
 SETTING_VALUE(settings::start_page, favorites_columns, int64_t, 6);

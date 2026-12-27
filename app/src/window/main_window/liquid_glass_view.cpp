@@ -628,7 +628,7 @@ orion_liquid_glass_view_snapshot(GtkWidget* widget, GtkSnapshot* snapshot)
     const bool is_pinching = (self->pinch_scale < 0.999);
     const float pinch_s = static_cast<float>(std::clamp(self->pinch_scale, 0.85, 1.0));
     if (is_pinching) {
-        // Pure lightweight GPU scale over solid OLED black (zero offscreen rounded-mask stall!)
+        // Pure lightweight GPU scale over solid dark backdrop (zero offscreen rounded-mask stall!)
         const GdkRGBA overview_bg = dark
             ? GdkRGBA{0.0f, 0.0f, 0.0f, 1.0f}
             : GdkRGBA{0.96f, 0.96f, 0.97f, 1.0f};
@@ -1343,6 +1343,16 @@ struct _OrionWallpaperGlass {
     uint32_t surface_id;
     int shm_slot;
     gboolean compositor_glass_active;
+
+    OrionSidebarMaterial material;
+    GWeakRef content_source_ref;
+    GdkTexture* content_reflection_cache;
+    int content_cache_w;
+    int content_cache_h;
+    gboolean content_cache_dark;
+    guint content_refresh_id;
+    gboolean snapshotting_content;
+    int64_t last_content_capture_us;
 };
 
 enum {
@@ -1472,7 +1482,8 @@ void
 sync_compositor_glass_state(OrionWallpaperGlass* self, bool force_hidden = false)
 {
     GtkWidget* widget = GTK_WIDGET(self);
-    const bool alive = is_compositor_glass_alive();
+    const bool wants_desktop_glass = (self->material == ORION_SIDEBAR_MATERIAL_DESKTOP_GLASS);
+    const bool alive = wants_desktop_glass && is_compositor_glass_alive();
 
     GtkRoot* root = gtk_widget_get_root(widget);
     if (root) {
@@ -1505,14 +1516,24 @@ sync_compositor_glass_state(OrionWallpaperGlass* self, bool force_hidden = false
 
     const bool dark = is_dark_theme_active(widget);
     LibGlassRegion reg = libglass_region_preset(LIBGLASS_MATERIAL_SIDEBAR, !dark);
+    if (!dark) {
+        // Luminous airy Light Liquid Glass: high white frost keeps dark text crisp even over dark desktops
+        // while saturated backdrop colors glow gently through the glass.
+        reg.tint[0] = 0.99f;
+        reg.tint[1] = 0.99f;
+        reg.tint[2] = 1.00f;
+        reg.tint[3] = 0.80f;
+        reg.adaptive_max = 0.0f;
+        reg.saturation = 1.45f;
+    }
     reg.surface_id = self->surface_id;
     // Always keep LIBGLASS_FLAG_POPUP_GLASS active on this PID so context menus,
     // keychain autofill popovers, omnibox & toolbar popovers render with 240 Hz
-    // native compositor Liquid Glass even when the sidebar is collapsed.
+    // native compositor Liquid Glass even when the sidebar uses Solid or Content Glass.
     reg.flags |= LIBGLASS_FLAG_POPUP_GLASS;
     const uint32_t popup_only_flags = LIBGLASS_FLAG_POPUP_GLASS | (!dark ? LIBGLASS_FLAG_LIGHT : 0u);
 
-    if (force_hidden || !root || !gtk_widget_get_mapped(widget) || !gtk_widget_get_visible(widget)) {
+    if (!wants_desktop_glass || force_hidden || !root || !gtk_widget_get_mapped(widget) || !gtk_widget_get_visible(widget)) {
         reg.flags = popup_only_flags;
         reg.opacity = 0.0f;
         reg.w = 0.0f;
@@ -1562,12 +1583,133 @@ gboolean
 on_plugin_poll_tick(gpointer user_data)
 {
     OrionWallpaperGlass* self = ORION_WALLPAPER_GLASS(user_data);
-    const bool alive = is_compositor_glass_alive();
-    if (alive != (self->compositor_glass_active != FALSE)) {
+    const bool want = (self->material == ORION_SIDEBAR_MATERIAL_DESKTOP_GLASS) && is_compositor_glass_alive();
+    if (want != (self->compositor_glass_active != FALSE)) {
         sync_compositor_glass_state(self, false);
         gtk_widget_queue_draw(GTK_WIDGET(self));
     }
     return G_SOURCE_CONTINUE;
+}
+
+gboolean
+on_content_reflection_tick(gpointer user_data)
+{
+    OrionWallpaperGlass* self = ORION_WALLPAPER_GLASS(user_data);
+    if (self->material != ORION_SIDEBAR_MATERIAL_CONTENT_GLASS) {
+        self->content_refresh_id = 0;
+        return G_SOURCE_REMOVE;
+    }
+    GtkWidget* w = GTK_WIDGET(self);
+    if (gtk_widget_get_mapped(w) && gtk_widget_get_visible(w) && gtk_widget_get_width(w) > 4) {
+        gtk_widget_queue_draw(w);
+    }
+    return G_SOURCE_CONTINUE;
+}
+
+void
+sync_content_refresh_timer(OrionWallpaperGlass* self)
+{
+    const bool need = (self->material == ORION_SIDEBAR_MATERIAL_CONTENT_GLASS) &&
+                      gtk_widget_get_mapped(GTK_WIDGET(self));
+    if (need && self->content_refresh_id == 0) {
+        self->content_refresh_id = g_timeout_add(250, on_content_reflection_tick, self);
+    } else if (!need && self->content_refresh_id != 0) {
+        g_source_remove(self->content_refresh_id);
+        self->content_refresh_id = 0;
+    }
+}
+
+void
+refresh_content_reflection_texture(OrionWallpaperGlass* self, float w, float h, bool dark)
+{
+    if (self->snapshotting_content) return;
+    GtkWidget* src = GTK_WIDGET(g_weak_ref_get(&self->content_source_ref));
+    if (!src) return;
+
+    const int64_t now_us = g_get_monotonic_time();
+    const int iw = std::max(1, static_cast<int>(std::lround(w)));
+    const int ih = std::max(1, static_cast<int>(std::lround(h)));
+    const gboolean dark_b = dark ? TRUE : FALSE;
+    const bool size_changed = !self->content_reflection_cache ||
+                              self->content_cache_dark != dark_b ||
+                              std::abs(self->content_cache_w - iw) > 4 ||
+                              std::abs(self->content_cache_h - ih) > 4;
+
+    if (!size_changed && (now_us - self->last_content_capture_us) < 220000) {
+        g_object_unref(src);
+        return;
+    }
+
+    GtkNative* native = gtk_widget_get_native(GTK_WIDGET(self));
+    GskRenderer* renderer = native ? gtk_native_get_renderer(native) : nullptr;
+    const int src_w = gtk_widget_get_width(src);
+    const int src_h = gtk_widget_get_height(src);
+    if (!renderer || !gtk_widget_get_mapped(src) || src_w <= 8 || src_h <= 8) {
+        g_object_unref(src);
+        return;
+    }
+
+    self->snapshotting_content = TRUE;
+    GtkSnapshot* src_snap = gtk_snapshot_new();
+    GtkWidgetClass* src_cls = GTK_WIDGET_GET_CLASS(src);
+    if (src_cls && src_cls->snapshot) {
+        src_cls->snapshot(src, src_snap);
+    }
+    GskRenderNode* src_node = gtk_snapshot_free_to_node(src_snap);
+    self->snapshotting_content = FALSE;
+    g_object_unref(src);
+
+    if (!src_node) return;
+
+    constexpr float kDownscale = 0.25f;
+    const float cw = std::max(8.0f, std::round(w * kDownscale));
+    const float ch = std::max(8.0f, std::round(h * kDownscale));
+    const graphene_rect_t cache_rect = GRAPHENE_RECT_INIT(0.0f, 0.0f, cw, ch);
+
+    const GdkRGBA base_bg = dark
+        ? GdkRGBA{0.05f, 0.05f, 0.07f, 1.0f}
+        : GdkRGBA{0.94f, 0.94f, 0.97f, 1.0f};
+
+    GtkSnapshot* blur_snap = gtk_snapshot_new();
+    gtk_snapshot_push_clip(blur_snap, &cache_rect);
+    {
+        const graphene_matrix_t sat = make_saturation_matrix(dark ? 1.42f : 1.28f);
+        const graphene_vec4_t zero_offset = *graphene_vec4_zero();
+        gtk_snapshot_push_color_matrix(blur_snap, &sat, &zero_offset);
+        gtk_snapshot_push_blur(blur_snap, 42.0 * kDownscale);
+
+        const graphene_rect_t pad_rect = GRAPHENE_RECT_INIT(-20.0f, -20.0f, cw + 40.0f, ch + 40.0f);
+        gtk_snapshot_append_color(blur_snap, &base_bg, &pad_rect);
+
+        // Horizontally mirror the left edge of the right-hand content pane so the sidebar
+        // optically reflects the adjacent webpage across the glass divider.
+        const float sample_w = std::min(static_cast<float>(src_w), std::max(w * 1.35f, 280.0f));
+        const float sx = cw / std::max(1.0f, sample_w);
+        const float sy = ch / std::max(1.0f, static_cast<float>(src_h));
+
+        gtk_snapshot_save(blur_snap);
+        const graphene_point_t mirror_origin = GRAPHENE_POINT_INIT(cw, 0.0f);
+        gtk_snapshot_translate(blur_snap, &mirror_origin);
+        gtk_snapshot_scale(blur_snap, -sx, sy);
+        gtk_snapshot_append_node(blur_snap, src_node);
+        gtk_snapshot_restore(blur_snap);
+
+        gtk_snapshot_pop(blur_snap); // blur
+        gtk_snapshot_pop(blur_snap); // saturation
+    }
+    gtk_snapshot_pop(blur_snap); // clip
+
+    gsk_render_node_unref(src_node);
+
+    if (GskRenderNode* out_node = gtk_snapshot_free_to_node(blur_snap)) {
+        g_clear_object(&self->content_reflection_cache);
+        self->content_reflection_cache = gsk_renderer_render_texture(renderer, out_node, &cache_rect);
+        self->content_cache_w = iw;
+        self->content_cache_h = ih;
+        self->content_cache_dark = dark_b;
+        self->last_content_capture_us = now_us;
+        gsk_render_node_unref(out_node);
+    }
 }
 
 } // namespace
@@ -1610,6 +1752,7 @@ orion_wallpaper_glass_map(GtkWidget* widget)
     GTK_WIDGET_CLASS(orion_wallpaper_glass_parent_class)->map(widget);
     OrionWallpaperGlass* self = ORION_WALLPAPER_GLASS(widget);
     sync_compositor_glass_state(self, false);
+    sync_content_refresh_timer(self);
     const char* hypr_sig = g_getenv("HYPRLAND_INSTANCE_SIGNATURE");
     if (self->plugin_poll_id == 0 && hypr_sig && hypr_sig[0] != '\0') {
         self->plugin_poll_id = g_timeout_add_seconds(3, on_plugin_poll_tick, self);
@@ -1623,6 +1766,10 @@ orion_wallpaper_glass_unmap(GtkWidget* widget)
     if (self->plugin_poll_id != 0) {
         g_source_remove(self->plugin_poll_id);
         self->plugin_poll_id = 0;
+    }
+    if (self->content_refresh_id != 0) {
+        g_source_remove(self->content_refresh_id);
+        self->content_refresh_id = 0;
     }
     sync_compositor_glass_state(self, true);
     GTK_WIDGET_CLASS(orion_wallpaper_glass_parent_class)->unmap(widget);
@@ -1654,7 +1801,62 @@ orion_wallpaper_glass_snapshot(GtkWidget* widget, GtkSnapshot* snapshot)
 
     const graphene_rect_t rect = GRAPHENE_RECT_INIT(0.0f, 0.0f, w, h);
 
-    // 1. Solid OLED base behind wallpaper blur
+    // Mode 1: Crisp adaptive Solid Color sidebar
+    // Light mode uses clean pure white (#ffffff) paired with soft gray selected tabs.
+    if (self->material == ORION_SIDEBAR_MATERIAL_SOLID) {
+        const GdkRGBA solid_bg = dark
+            ? GdkRGBA{0.075f, 0.075f, 0.090f, 1.0f}
+            : GdkRGBA{1.0f, 1.0f, 1.0f, 1.0f};
+        gtk_snapshot_append_color(snapshot, &solid_bg, &rect);
+
+        if (self->child && gtk_widget_get_visible(self->child)) {
+            gtk_widget_snapshot_child(widget, self->child, snapshot);
+        }
+        return;
+    }
+
+    // Mode 2: Content Glass — GPU frosted refraction reflecting the webpage on the right
+    if (self->material == ORION_SIDEBAR_MATERIAL_CONTENT_GLASS) {
+        const GdkRGBA base_bg = dark
+            ? GdkRGBA{0.05f, 0.05f, 0.07f, 1.0f}
+            : GdkRGBA{0.97f, 0.98f, 0.99f, 1.0f};
+        gtk_snapshot_append_color(snapshot, &base_bg, &rect);
+
+        refresh_content_reflection_texture(self, w, h, dark);
+        if (self->content_reflection_cache) {
+            gtk_snapshot_append_texture(snapshot, self->content_reflection_cache, &rect);
+        }
+
+        // Translucent frosted glass scrim + specular rim over the content reflection
+        const graphene_point_t p0 = GRAPHENE_POINT_INIT(0.0f, 0.0f);
+        const graphene_point_t p1 = GRAPHENE_POINT_INIT(w, 0.0f);
+        const GskColorStop dark_stops[3] = {
+            {0.0f,  GdkRGBA{0.04f, 0.04f, 0.06f, 0.52f}},
+            {0.65f, GdkRGBA{0.04f, 0.04f, 0.06f, 0.40f}},
+            {1.0f,  GdkRGBA{0.06f, 0.06f, 0.08f, 0.32f}},
+        };
+        const GskColorStop light_stops[3] = {
+            {0.0f,  GdkRGBA{1.00f, 1.00f, 1.00f, 0.56f}},
+            {0.65f, GdkRGBA{1.00f, 1.00f, 1.00f, 0.44f}},
+            {1.0f,  GdkRGBA{1.00f, 1.00f, 1.00f, 0.34f}},
+        };
+        gtk_snapshot_append_linear_gradient(
+            snapshot, &rect, &p0, &p1, dark ? dark_stops : light_stops, 3);
+
+        const graphene_rect_t right_rim = GRAPHENE_RECT_INIT(w - 1.0f, 0.0f, 1.0f, h);
+        const GdkRGBA right_col = dark
+            ? GdkRGBA{1.0f, 1.0f, 1.0f, 0.11f}
+            : GdkRGBA{1.0f, 1.0f, 1.0f, 0.78f};
+        gtk_snapshot_append_color(snapshot, &right_col, &right_rim);
+
+        if (self->child && gtk_widget_get_visible(self->child)) {
+            gtk_widget_snapshot_child(widget, self->child, snapshot);
+        }
+        return;
+    }
+
+    // Mode 3 (Desktop Glass fallback when compositor plugin isn't active):
+    // 1. Base surface behind blurred desktop wallpaper
     const GdkRGBA base_bg = dark
         ? GdkRGBA{0.0f, 0.0f, 0.0f, 1.0f}
         : GdkRGBA{0.95f, 0.95f, 0.97f, 1.0f};
@@ -1742,7 +1944,7 @@ orion_wallpaper_glass_snapshot(GtkWidget* widget, GtkSnapshot* snapshot)
         }
     }
 
-    // 3. Translucent OLED Liquid Glass tint scrim for crisp tab legibility
+    // 3. Translucent Liquid Glass tint scrim for crisp tab legibility
     {
         const graphene_point_t p0 = GRAPHENE_POINT_INIT(0.0f, 0.0f);
         const graphene_point_t p1 = GRAPHENE_POINT_INIT(0.0f, h);
@@ -1752,9 +1954,9 @@ orion_wallpaper_glass_snapshot(GtkWidget* widget, GtkSnapshot* snapshot)
             {1.0f,  GdkRGBA{0.00f, 0.00f, 0.00f, 0.66f}},
         };
         const GskColorStop light_stops[3] = {
-            {0.0f,  GdkRGBA{0.99f, 0.99f, 1.00f, 0.68f}},
-            {0.50f, GdkRGBA{0.97f, 0.97f, 0.99f, 0.72f}},
-            {1.0f,  GdkRGBA{0.95f, 0.95f, 0.98f, 0.76f}},
+            {0.0f,  GdkRGBA{1.00f, 1.00f, 1.00f, 0.50f}},
+            {0.50f, GdkRGBA{1.00f, 1.00f, 1.00f, 0.54f}},
+            {1.0f,  GdkRGBA{0.99f, 0.99f, 1.00f, 0.58f}},
         };
         gtk_snapshot_append_linear_gradient(
             snapshot, &rect, &p0, &p1, dark ? dark_stops : light_stops, 3);
@@ -1799,6 +2001,12 @@ orion_wallpaper_glass_dispose(GObject* object)
         g_source_remove(self->reload_timeout_id);
         self->reload_timeout_id = 0;
     }
+    if (self->content_refresh_id) {
+        g_source_remove(self->content_refresh_id);
+        self->content_refresh_id = 0;
+    }
+    g_weak_ref_clear(&self->content_source_ref);
+    g_clear_object(&self->content_reflection_cache);
     if (self->state_monitor) {
         g_file_monitor_cancel(self->state_monitor);
         g_clear_object(&self->state_monitor);
@@ -1875,6 +2083,15 @@ orion_wallpaper_glass_init(OrionWallpaperGlass* self)
     self->blurred_cache_w = 0;
     self->blurred_cache_h = 0;
     self->last_synced_dark = FALSE;
+    self->material = ORION_SIDEBAR_MATERIAL_DESKTOP_GLASS;
+    g_weak_ref_init(&self->content_source_ref, nullptr);
+    self->content_reflection_cache = nullptr;
+    self->content_cache_w = 0;
+    self->content_cache_h = 0;
+    self->content_cache_dark = FALSE;
+    self->content_refresh_id = 0;
+    self->snapshotting_content = FALSE;
+    self->last_content_capture_us = 0;
     gtk_widget_set_overflow(GTK_WIDGET(self), GTK_OVERFLOW_HIDDEN);
     reload_wallpaper_texture(self);
     setup_wallpaper_monitors(self);
@@ -1906,4 +2123,36 @@ orion_wallpaper_glass_get_child(OrionWallpaperGlass* self)
 {
     g_return_val_if_fail(ORION_IS_WALLPAPER_GLASS(self), nullptr);
     return self->child;
+}
+
+void
+orion_wallpaper_glass_set_material(OrionWallpaperGlass* self, OrionSidebarMaterial material)
+{
+    g_return_if_fail(ORION_IS_WALLPAPER_GLASS(self));
+    if (self->material == material) return;
+    self->material = material;
+    g_clear_object(&self->content_reflection_cache);
+    self->last_content_capture_us = 0;
+    sync_compositor_glass_state(self, false);
+    sync_content_refresh_timer(self);
+    gtk_widget_queue_draw(GTK_WIDGET(self));
+}
+
+OrionSidebarMaterial
+orion_wallpaper_glass_get_material(OrionWallpaperGlass* self)
+{
+    g_return_val_if_fail(ORION_IS_WALLPAPER_GLASS(self), ORION_SIDEBAR_MATERIAL_DESKTOP_GLASS);
+    return self->material;
+}
+
+void
+orion_wallpaper_glass_set_content_source(OrionWallpaperGlass* self, GtkWidget* content_source)
+{
+    g_return_if_fail(ORION_IS_WALLPAPER_GLASS(self));
+    g_weak_ref_set(&self->content_source_ref, content_source);
+    g_clear_object(&self->content_reflection_cache);
+    self->last_content_capture_us = 0;
+    if (self->material == ORION_SIDEBAR_MATERIAL_CONTENT_GLASS) {
+        gtk_widget_queue_draw(GTK_WIDGET(self));
+    }
 }

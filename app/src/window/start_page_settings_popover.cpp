@@ -34,6 +34,8 @@ struct _StartPageSettingsPopover
     CirrusSegmented* theme_segmented;
 
     GtkDropDown* bg_style_dropdown;
+    GtkBox* wallpaper_presets_box;
+    GtkWidget* preset_buttons[6];
     GtkBox* bg_image_controls_box;
     CirrusButton* choose_image_button;
     CirrusButton* clear_image_button;
@@ -91,6 +93,76 @@ make_string_dropdown(const char* const* strings)
     GtkWidget* dd = gtk_drop_down_new_from_strings(strings);
     gtk_widget_set_valign(dd, GTK_ALIGN_CENTER);
     return GTK_DROP_DOWN(dd);
+}
+
+static constexpr const char* kWallpaperPresetIds[6] = {
+    "tahoe",
+    "alpine-morning",
+    "pacific-coast",
+    "sierra-dunes",
+    "nordic-fjord",
+    "redwood-mist",
+};
+
+static constexpr const char* kWallpaperPresetLabels[6] = {
+    "Tahoe (Dynamic)",
+    "Alpine Morning",
+    "Pacific Coast",
+    "White Sands",
+    "Nordic Fjord",
+    "Redwood Mist",
+};
+
+static constexpr const char* kWallpaperPresetResources[6] = {
+    GRESOURCE_PREFIX "/wallpapers/tahoe-twilight.jpg",
+    GRESOURCE_PREFIX "/wallpapers/alpine-morning.jpg",
+    GRESOURCE_PREFIX "/wallpapers/pacific-coast.jpg",
+    GRESOURCE_PREFIX "/wallpapers/sierra-dunes.jpg",
+    GRESOURCE_PREFIX "/wallpapers/nordic-fjord.jpg",
+    GRESOURCE_PREFIX "/wallpapers/redwood-mist.jpg",
+};
+
+static void
+sync_preset_selection(StartPageSettingsPopover* self, const std::string& slug)
+{
+    for (size_t i = 0; i < G_N_ELEMENTS(kWallpaperPresetIds); ++i) {
+        if (!self->preset_buttons[i]) continue;
+        const bool active = (slug == kWallpaperPresetIds[i]) || (slug.empty() && i == 0);
+        if (active) {
+            gtk_widget_add_css_class(self->preset_buttons[i], "sp-swatch-selected");
+        } else {
+            gtk_widget_remove_css_class(self->preset_buttons[i], "sp-swatch-selected");
+        }
+    }
+}
+
+static void
+on_wallpaper_preset_clicked(GtkButton* btn, gpointer user_data)
+{
+    StartPageSettingsPopover* self = START_PAGE_SETTINGS_POPOVER(user_data);
+    const char* slug = static_cast<const char*>(g_object_get_data(G_OBJECT(btn), "preset-slug"));
+    if (!slug) return;
+
+    const orion::ProfileId profile_id = popover_get_profile_id(GTK_WIDGET(self));
+    if (profile_id == orion::ProfileId(0)) return;
+
+    sync_preset_selection(self, slug);
+    self->syncing_ui = TRUE;
+    gtk_drop_down_set_selected(self->bg_style_dropdown, 5); // Wallpaper Preset
+    self->syncing_ui = FALSE;
+
+    global_core_api->set_setting(
+        profile_id,
+        orion::settings::start_page::wallpaper_preset,
+        std::string(slug),
+        [](orion::SetSettingReply<std::string> reply) { VERIFY_LOG(reply.err); }
+    );
+    global_core_api->set_setting(
+        profile_id,
+        orion::settings::start_page::background_style,
+        orion::settings::StartPageBackgroundStyle::wallpaper_preset,
+        [](orion::SetSettingReply<orion::settings::StartPageBackgroundStyle> reply) { VERIFY_LOG(reply.err); }
+    );
 }
 
 static void
@@ -578,13 +650,22 @@ start_page_settings_popover_map(GtkWidget* widget)
             auto strong = weak.lock();
             if (!strong) return;
             StartPageSettingsPopover* s = START_PAGE_SETTINGS_POPOVER(strong.get());
-            const guint idx = (static_cast<int>(reply.value) >= 1 && static_cast<int>(reply.value) <= 5)
+            const guint idx = (static_cast<int>(reply.value) >= 1 && static_cast<int>(reply.value) <= 6)
                 ? static_cast<guint>(static_cast<int>(reply.value) - 1)
-                : 0;
+                : 5;
             s->syncing_ui = TRUE;
             gtk_drop_down_set_selected(s->bg_style_dropdown, idx);
             update_bg_image_controls_visibility(s);
             s->syncing_ui = FALSE;
+        }
+    );
+
+    global_core_api->get_setting(profile_id, orion::settings::start_page::wallpaper_preset,
+        [weak](orion::GetSettingReply<std::string> reply) {
+            VERIFY_LOG(reply.err);
+            auto strong = weak.lock();
+            if (!strong) return;
+            sync_preset_selection(START_PAGE_SETTINGS_POPOVER(strong.get()), reply.value);
         }
     );
 
@@ -813,6 +894,7 @@ start_page_settings_popover_init(StartPageSettingsPopover* self)
         _("Subtle Grain"),
         _("Subtle Gradient"),
         _("Custom Image"),
+        _("Wallpaper"),
         nullptr,
     };
     self->bg_style_dropdown = make_string_dropdown(bg_styles);
@@ -820,6 +902,48 @@ start_page_settings_popover_init(StartPageSettingsPopover* self)
     cirrus_section_card_append_row(
         bg_rows,
         cirrus_setting_row_new(_("Style"), nullptr, GTK_WIDGET(self->bg_style_dropdown)));
+
+    // Curated Built-in Wallpaper Swatches (one-click visual selection)
+    GtkWidget* wp_section = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
+    gtk_widget_set_margin_start(wp_section, 14);
+    gtk_widget_set_margin_end(wp_section, 14);
+    gtk_widget_set_margin_top(wp_section, 10);
+    gtk_widget_set_margin_bottom(wp_section, 12);
+    self->wallpaper_presets_box = GTK_BOX(wp_section);
+
+    GtkWidget* wp_lbl = gtk_label_new(_("Wallpapers"));
+    gtk_label_set_xalign(GTK_LABEL(wp_lbl), 0.0f);
+    gtk_widget_add_css_class(wp_lbl, "cirrus-row-subtitle");
+    gtk_box_append(GTK_BOX(wp_section), wp_lbl);
+
+    GtkWidget* wp_grid = gtk_grid_new();
+    gtk_grid_set_row_spacing(GTK_GRID(wp_grid), 8);
+    gtk_grid_set_column_spacing(GTK_GRID(wp_grid), 8);
+    gtk_grid_set_column_homogeneous(GTK_GRID(wp_grid), TRUE);
+
+    for (size_t i = 0; i < G_N_ELEMENTS(kWallpaperPresetIds); ++i) {
+        GtkWidget* btn = gtk_button_new();
+        gtk_widget_set_size_request(btn, -1, 54);
+        gtk_widget_set_overflow(btn, GTK_OVERFLOW_HIDDEN);
+        gtk_widget_set_tooltip_text(btn, _(kWallpaperPresetLabels[i]));
+        gtk_widget_add_css_class(btn, "sp-wallpaper-swatch");
+
+        GtkWidget* pic = gtk_picture_new();
+        gtk_picture_set_content_fit(GTK_PICTURE(pic), GTK_CONTENT_FIT_COVER);
+        gtk_picture_set_can_shrink(GTK_PICTURE(pic), TRUE);
+        if (GdkTexture* tex = gdk_texture_new_from_resource(kWallpaperPresetResources[i])) {
+            gtk_picture_set_paintable(GTK_PICTURE(pic), GDK_PAINTABLE(tex));
+            g_object_unref(tex);
+        }
+        gtk_button_set_child(GTK_BUTTON(btn), pic);
+
+        g_object_set_data(G_OBJECT(btn), "preset-slug", const_cast<char*>(kWallpaperPresetIds[i]));
+        g_signal_connect(btn, "clicked", G_CALLBACK(on_wallpaper_preset_clicked), self);
+        self->preset_buttons[i] = btn;
+        gtk_grid_attach(GTK_GRID(wp_grid), btn, static_cast<int>(i % 3), static_cast<int>(i / 3), 1, 1);
+    }
+    gtk_box_append(GTK_BOX(wp_section), wp_grid);
+    cirrus_section_card_append_row(bg_rows, wp_section);
 
     // Custom Image Controls (visible only when Custom Image style is active)
     GtkWidget* img_controls = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);

@@ -42,7 +42,7 @@ struct Palette {
 // Detects dark mode cleanly from #main-window.orion-dark or AdwStyleManager.
 bool is_dark_for_widget(GtkWidget* widget);
 
-// Returns cohesive Apple macOS Tahoe OLED Dark / Crisp Light design tokens.
+// Returns cohesive Apple macOS Tahoe Dark / Crisp Light design tokens.
 Palette palette_for(bool dark);
 
 // Builds (or fetches from a tiny bounded LRU cache) a true Apple continuous-curvature

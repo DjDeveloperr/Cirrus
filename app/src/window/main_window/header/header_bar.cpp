@@ -1803,7 +1803,7 @@ header_bar_place_hosted_items(HeaderBar* self)
         return;
     }
 
-    gtk_widget_set_hexpand(GTK_WIDGET(self->end_box), !hosting);
+    gtk_widget_set_hexpand(GTK_WIDGET(self->end_box), FALSE);
 
     GtkWidget* classic_restored[] = {
         GTK_WIDGET(self->overflow_menu_box),

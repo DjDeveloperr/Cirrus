@@ -11,8 +11,8 @@ using Gio 2.0;
 //and that measurement subsequently being used as the for_size later on
 
 template $SettingsDialog: Adw.Dialog {
-  content-width: 880;
-  content-height: 680;
+  content-width: 940;
+  content-height: 700;
   title: _("Settings");
   name: "settings-dialog";
   styles [
@@ -23,68 +23,71 @@ template $SettingsDialog: Adw.Dialog {
   halign:fill;
 
   Box sheet_body {
-    orientation: vertical;
-    spacing: 12;
+    orientation: horizontal;
+    spacing: 0;
     halign: fill;
     hexpand: true;
     vexpand: true;
-    margin-top: 12;
-    margin-start: 18;
-    margin-end: 18;
-    margin-bottom: 18;
 
-    Box nav_card_host {
+    Box settings_sidebar {
       orientation: vertical;
-      hexpand: true;
-      halign: fill;
+      width-request: 216;
+      hexpand: false;
+      vexpand: true;
+      styles ["cirrus-settings-sidebar"]
 
-      Box nav_card_content {
-        orientation: vertical;
+      Label {
+        label: _("Settings");
+        xalign: 0;
+        styles ["cirrus-settings-rail-title"]
+      }
+
+      ScrolledWindow {
+        hscrollbar-policy: never;
+        vscrollbar-policy: automatic;
+        vexpand: true;
         hexpand: true;
-        halign: fill;
 
-        ScrolledWindow {
-          propagate-natural-height: true;
-          vscrollbar-policy: never;
-          hscrollbar-policy: automatic;
-          hexpand: true;
-          halign: fill;
-          valign: center;
-
-          StackSwitcher {
-            margin-start: 4;
-            margin-end: 4;
-            halign: center;
-            valign: center;
-            styles [
-              "flat-compact-switcher",
-            ]
-            stack: stack;
-          }
+        ListBox nav_sidebar_list {
+          selection-mode: single;
+          activate-on-single-click: true;
+          styles ["cirrus-settings-nav-list"]
         }
       }
     }
 
-    //setting labels named settingLabel$$# where $$ are the first 2 letters of category name, # is numeric index
-
-    //width of left column in grid comes from the first row
-    Box content_card_host {
+    Box settings_detail_pane {
       orientation: vertical;
       hexpand: true;
       vexpand: true;
       halign: fill;
+      styles ["cirrus-settings-detail"]
 
-      Box content_card_content {
-        orientation: vertical;
+      CenterBox settings_detail_header {
+        hexpand: true;
+        styles ["cirrus-settings-detail-header"]
+
+        [start]
+        Label detail_title_label {
+          label: _("General");
+          xalign: 0;
+          valign: center;
+          styles ["cirrus-settings-detail-title"]
+        }
+
+        [end]
+        Box detail_close_host {
+          valign: center;
+        }
+      }
+
+      Stack stack {
         hexpand: true;
         vexpand: true;
         halign: fill;
-
-        Stack stack {
-          hexpand: true;
-          vexpand: true;
-          halign: fill;
-          valign: fill;
+        valign: fill;
+        transition-type: none;
+        styles ["cirrus-settings-stack"]
       
       //switch-page => $on_notebook_switch_page();
       //we bind to the pages selection model from settings_dialog.cpp instead
@@ -103,7 +106,7 @@ template $SettingsDialog: Adw.Dialog {
               }
               margin-top:20;
               margin-bottom: 20;
-              row-spacing:5;
+              row-spacing:10;
 
 
               Box settingLabelGE1{
@@ -264,7 +267,7 @@ template $SettingsDialog: Adw.Dialog {
                 }
                 hexpand:true;
                 Grid {
-                  row-spacing:4;
+                  row-spacing:8;
                   DropDown fileDownloadLocationDropDown {
                     hexpand:true;
                     model: StringList{
@@ -667,7 +670,7 @@ template $SettingsDialog: Adw.Dialog {
                 column:0;
               }
               margin-top:20;
-              row-spacing:5;
+              row-spacing:10;
               column-spacing:15;
 
 
@@ -676,6 +679,8 @@ template $SettingsDialog: Adw.Dialog {
                   row:0;
                   column:0;
                 }
+                halign: end;
+                valign: center;
                 Label {
                   halign: end;
                   label:_("Theme:");
@@ -692,7 +697,7 @@ template $SettingsDialog: Adw.Dialog {
                       _("System"),
                       _("Light"),
                       _("Dark"),
-                      _("Monochrome Black (OLED)"),
+                      _("Monochrome Black"),
                       _("Monochrome Graphite"),
                       _("Monochrome Ash"),
                       _("Monochrome Light"),
@@ -750,7 +755,7 @@ template $SettingsDialog: Adw.Dialog {
                 }
                 margin-bottom:15;
                 Grid {
-                  row-spacing:5;
+                  row-spacing:10;
                   CheckButton showBoomkarksCheckButton {
                     layout {
                       row:1;
@@ -831,6 +836,8 @@ template $SettingsDialog: Adw.Dialog {
                   column:0;
                 }
                 halign: end;
+                valign: start;
+                margin-top: 6;
                 margin-bottom:15;
                 Label {
                   label:_("Sidebar:");
@@ -841,7 +848,21 @@ template $SettingsDialog: Adw.Dialog {
                   row:5;
                   column:1;
                 }
+                orientation: vertical;
+                spacing: 10;
                 margin-bottom:15;
+                DropDown sidebarMaterialDropDown {
+                  halign: start;
+                  model: StringList {
+                    strings [
+                      _("Desktop Glass (Behind Window)"),
+                      _("Content Glass (Reflects Page)"),
+                      _("Solid Color"),
+                    ]
+                  };
+                  map => $on_sidebar_material_drop_down_map();
+                  notify::selected => $on_sidebar_material_drop_down_notify_selected();
+                }
                 CheckButton autoShowSidebarCheckButton {
                   label:_("Auto-show sidebar in full screen");
                   map => $on_auto_show_sidebar_in_fs_check_button_map();
@@ -985,6 +1006,30 @@ template $SettingsDialog: Adw.Dialog {
                   action-target: "'orion-logo-c'";
                 }
               }
+
+              Box settingLabelAP8 {
+                layout {
+                  row:10;
+                  column:0;
+                }
+                halign: end;
+                valign: center;
+                Label {
+                  label:_("Start Page:");
+                }
+              }
+              Box boxStartPageAppearance {
+                layout {
+                  row:10;
+                  column:1;
+                }
+                spacing: 12;
+                Button customize_start_page_button {
+                  halign: start;
+                  label:_("Open Start Page & Wallpapers…");
+                  clicked => $on_customize_start_page_button_clicked();
+                }
+              }
             }
           }
         };
@@ -1009,7 +1054,7 @@ template $SettingsDialog: Adw.Dialog {
                 column:0;
               }
               margin-top:20;
-              row-spacing:5;
+              row-spacing:10;
               column-spacing:15;
 
 
@@ -1046,7 +1091,7 @@ template $SettingsDialog: Adw.Dialog {
                 }
                 margin-bottom:15;
                 Grid {
-                  row-spacing:5;
+                  row-spacing:10;
                   CheckButton use_mini_toolbar_check_button{
                     layout {
                       row:0;
@@ -1125,7 +1170,7 @@ template $SettingsDialog: Adw.Dialog {
                 }
                 margin-bottom:15;
                 Grid {
-                  row-spacing:5;
+                  row-spacing:10;
                   CheckButton whenOpeningMakeActiveCheckButton{
                     layout {
                       row:1;
@@ -1280,7 +1325,7 @@ template $SettingsDialog: Adw.Dialog {
               }
               margin-top:20;
               margin-end:140;
-              row-spacing:5;
+              row-spacing:10;
               column-spacing:15;
 
 
@@ -1547,7 +1592,7 @@ template $SettingsDialog: Adw.Dialog {
                   column:1;
                 }
                 Grid {
-                  row-spacing:5;
+                  row-spacing:10;
                   CheckButton pressTabToHighlightCheckButton {
                     sensitive: false; // TODO: implement this
                     layout {
@@ -1701,7 +1746,7 @@ template $SettingsDialog: Adw.Dialog {
                 column:0;
               }
               margin-top:40;
-              row-spacing:5;
+              row-spacing:10;
 
 
               Box settingLabelPA1 {
@@ -1789,7 +1834,7 @@ template $SettingsDialog: Adw.Dialog {
                 }
                 margin-bottom:15;
                 Grid {
-                  row-spacing:5;
+                  row-spacing:10;
                   CheckButton offerToSavePasswordsCheckButton {
                     layout {
                       row:1;
@@ -1831,7 +1876,7 @@ template $SettingsDialog: Adw.Dialog {
                 margin-top:24;
                 margin-bottom:24;
                 title:_("iCloud Keychain");
-                description:_("Read-only sync via local iCloud Keychain daemon");
+                description:_("End-to-end encrypted vault managed automatically by Cirrus");
 
                 Adw.ActionRow icloud_status_row {
                   title:_("Connection");
@@ -1845,6 +1890,12 @@ template $SettingsDialog: Adw.Dialog {
                     sensitive:false;
                     clicked => $on_icloud_sync_now_clicked();
                   }
+                }
+
+                Adw.ActionRow icloud_security_row {
+                  title:_("Hardware Protection");
+                  subtitle:_("Checking TPM / SEP enclave…");
+                  subtitle-lines:2;
                 }
 
                 Adw.SwitchRow icloud_require_auth_row {
@@ -1889,7 +1940,7 @@ template $SettingsDialog: Adw.Dialog {
                 column:0;
               }
               margin-top:20;
-              row-spacing:5;
+              row-spacing:10;
 
 
               Box settingLabelPR1 {
@@ -2223,7 +2274,7 @@ template $SettingsDialog: Adw.Dialog {
                 }
                 margin-top:8;
                 Grid {
-                  row-spacing:5;
+                  row-spacing:10;
                   Stack content_blocker_status_stack {
                     layout {
                       row:1;
@@ -2310,7 +2361,7 @@ template $SettingsDialog: Adw.Dialog {
                 column:0;
               }
               margin-top:20;
-              row-spacing:5;
+              row-spacing:10;
               column-spacing:15;
 
 
@@ -2477,7 +2528,7 @@ template $SettingsDialog: Adw.Dialog {
                   column:1;
                 }
                 Grid {
-                  row-spacing:5;
+                  row-spacing:10;
                   CheckButton searchEngineSuggestionsCheckButton {
                     layout {
                       row:1;
@@ -3224,7 +3275,7 @@ template $SettingsDialog: Adw.Dialog {
                 column:0;
               }
               margin-top:20;
-              row-spacing:5;
+              row-spacing:10;
               column-spacing:15;
 
 
@@ -3330,7 +3381,6 @@ template $SettingsDialog: Adw.Dialog {
       // Label advancedTab{
       //   label: _("Advanced");
       // } //End of Advanced tab
-        }
       }
     }
   }

@@ -393,6 +393,7 @@ public:
             SUCCEED();
         }
 
+        icp::ensure_daemon_running();
         const icp::QueryReply reply = icp::list_all();
         if (reply.connected) {
             if (reply.ok) {
@@ -421,6 +422,7 @@ public:
             SUCCEED();
         }
 
+        icp::ensure_daemon_running();
         const icp::QueryReply reply = icp::query(authority);
         if (reply.connected) {
             if (reply.ok) {
@@ -467,6 +469,7 @@ public:
             SUCCEED();
         }
 
+        icp::ensure_daemon_running();
         const icp::QueryReply reply = icp::list_all();
         if (reply.connected) {
             if (reply.ok) {

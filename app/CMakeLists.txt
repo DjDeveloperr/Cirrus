@@ -816,4 +816,20 @@ if(DEW_BUILD_TESTS)
         -fno-exceptions
     )
     add_test(NAME cirrus_update_check_tests COMMAND cirrus_update_check_tests)
+
+    add_executable(cirrus_icp_security_tests
+        tests/icp_security_tests.cpp
+        src/platform/icp/icp_client.cpp
+    )
+    target_include_directories(cirrus_icp_security_tests PRIVATE src)
+    set_property(TARGET cirrus_icp_security_tests PROPERTY CXX_STANDARD 20)
+    target_compile_options(cirrus_icp_security_tests PRIVATE
+        -Wall
+        -Wextra
+        -Wpedantic
+        -Werror
+        -Wno-unused-parameter
+        -fno-exceptions
+    )
+    add_test(NAME cirrus_icp_security_tests COMMAND cirrus_icp_security_tests)
 endif()

@@ -19,12 +19,7 @@ custom_uri_get_corresponding_widget(std::string_view uri, GtkWidget** widget, st
     {
         *title = custom_uri_get_corresponding_title(uri);
         *icon = custom_uri_get_corresponding_icon(uri);
-        GtkWidget* blank = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
-        gtk_widget_set_hexpand(blank, TRUE);
-        gtk_widget_set_vexpand(blank, TRUE);
-        gtk_widget_set_focusable(blank, FALSE);
-        gtk_widget_add_css_class(blank, "orion-blank-start-page");
-        *widget = blank;
+        *widget = GTK_WIDGET(search_recommendations_new());
         return true;
     }
     else

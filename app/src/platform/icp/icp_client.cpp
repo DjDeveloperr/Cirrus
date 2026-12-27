@@ -3,14 +3,19 @@
 #include <cctype>
 #include <cerrno>
 #include <chrono>
+#include <csignal>
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
+#include <filesystem>
 #include <map>
+#include <mutex>
 #include <poll.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
+#include <sys/wait.h>
+#include <thread>
 #include <unistd.h>
 #include <utility>
 
@@ -514,6 +519,17 @@ connect_unix_socket(const std::string& path, int timeout_ms)
         ::close(fd);
         return -1;
     }
+
+#ifdef SO_PEERCRED
+    struct ucred cred{};
+    socklen_t cred_len = sizeof(cred);
+    if (::getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cred, &cred_len) == 0) {
+        if (cred.uid != ::geteuid()) {
+            ::close(fd);
+            return -1;
+        }
+    }
+#endif
     return fd;
 }
 
@@ -667,6 +683,11 @@ parse_status_reply(const RpcResult& rpc)
     if (const auto* v = r.get("auto_sync_minutes")) st.auto_sync_minutes = v->as_int32(15);
     if (const auto* v = r.get("idle_lock_minutes")) st.idle_lock_minutes = v->as_int32(30);
     if (const auto* v = r.get("login_state")) st.login_state = v->as_string();
+    if (const auto* v = r.get("security_backend")) st.security_backend = v->as_string();
+    if (const auto* v = r.get("security_detail")) st.security_detail = v->as_string();
+    if (const auto* v = r.get("hardware_backed")) st.hardware_backed = v->as_bool();
+    if (const auto* v = r.get("tpm_available")) st.tpm_available = v->as_bool();
+    if (const auto* v = r.get("sep_available")) st.sep_available = v->as_bool();
     return st;
 }
 
@@ -743,7 +764,237 @@ parse_login_reply(const RpcResult& rpc)
     return out;
 }
 
+std::mutex g_managed_daemon_mutex;
+pid_t g_managed_daemon_pid = -1;
+std::chrono::steady_clock::time_point g_last_failed_launch{};
+bool g_has_failed_launch = false;
+
+struct DaemonCommand {
+    std::string exec_path;
+    std::vector<std::string> args;
+};
+
+bool
+is_executable_file(const std::filesystem::path& p)
+{
+    std::error_code ec;
+    return !p.empty() && std::filesystem::is_regular_file(p, ec) && ::access(p.c_str(), X_OK) == 0;
+}
+
+std::filesystem::path
+current_exe_dir()
+{
+    char buf[4096];
+    const ssize_t n = ::readlink("/proc/self/exe", buf, sizeof(buf) - 1);
+    if (n <= 0) return {};
+    buf[n] = '\0';
+    return std::filesystem::path(buf).parent_path();
+}
+
+bool
+resolve_managed_daemon_command(DaemonCommand* out)
+{
+    if (!out) return false;
+    std::error_code ec;
+
+    if (const char* env_bin = std::getenv("CIRRUS_ICP_DAEMON"); env_bin && env_bin[0] != '\0') {
+        std::filesystem::path p(env_bin);
+        if (is_executable_file(p)) {
+            out->exec_path = p.string();
+            out->args = {p.string()};
+            return true;
+        }
+    }
+
+    const std::filesystem::path exe_dir = current_exe_dir();
+    if (!exe_dir.empty()) {
+        const std::filesystem::path bundled[] = {
+            exe_dir / "cirrus-keychain-daemon",
+            exe_dir / "icp-orion-daemon",
+            exe_dir / "../libexec/cirrus/cirrus-keychain-daemon",
+            exe_dir / "../lib/cirrus/cirrus-keychain-daemon",
+        };
+        for (const auto& candidate : bundled) {
+            if (is_executable_file(candidate)) {
+                out->exec_path = candidate.string();
+                out->args = {candidate.string()};
+                return true;
+            }
+        }
+
+        // Dev workspace sibling checkout: <repo>/../iCloud-Keychain-for-Linux
+        const std::filesystem::path dev_roots[] = {
+            exe_dir / "../../../iCloud-Keychain-for-Linux",
+            exe_dir / "../../../../iCloud-Keychain-for-Linux",
+        };
+        for (const auto& root : dev_roots) {
+            const auto py = root / ".venv/bin/python3";
+            const auto script = root / "icp_orion_daemon.py";
+            if (is_executable_file(py) && std::filesystem::is_regular_file(script, ec)) {
+                out->exec_path = py.string();
+                out->args = {py.string(), script.string()};
+                return true;
+            }
+        }
+    }
+
+    const char* home = std::getenv("HOME");
+    std::vector<std::filesystem::path> system_bins;
+    if (home && home[0] != '\0') {
+        system_bins.emplace_back(std::filesystem::path(home) / ".local/bin/cirrus-keychain-daemon");
+        system_bins.emplace_back(std::filesystem::path(home) / ".local/bin/icp-orion-daemon");
+    }
+    system_bins.emplace_back("/usr/local/bin/cirrus-keychain-daemon");
+    system_bins.emplace_back("/usr/local/bin/icp-orion-daemon");
+    system_bins.emplace_back("/usr/bin/cirrus-keychain-daemon");
+    system_bins.emplace_back("/usr/bin/icp-orion-daemon");
+
+    for (const auto& candidate : system_bins) {
+        if (is_executable_file(candidate)) {
+            out->exec_path = candidate.string();
+            out->args = {candidate.string()};
+            return true;
+        }
+    }
+    return false;
+}
+
 } // namespace
+
+bool
+ensure_daemon_running(const std::string& socket_path)
+{
+    const std::string target_socket = socket_path.empty() ? default_socket_path() : socket_path;
+    if (is_daemon_available(target_socket)) {
+        return true;
+    }
+
+    std::lock_guard<std::mutex> lock(g_managed_daemon_mutex);
+    if (is_daemon_available(target_socket)) {
+        return true;
+    }
+
+    // Reap previous child if it already exited.
+    if (g_managed_daemon_pid > 0) {
+        int status = 0;
+        const pid_t r = ::waitpid(g_managed_daemon_pid, &status, WNOHANG);
+        if (r == g_managed_daemon_pid || r < 0) {
+            g_managed_daemon_pid = -1;
+        }
+    }
+
+    if (g_managed_daemon_pid <= 0) {
+        const auto now = std::chrono::steady_clock::now();
+        if (g_has_failed_launch && (now - g_last_failed_launch) < std::chrono::seconds(60)) {
+            return false;
+        }
+
+        DaemonCommand cmd;
+        if (!resolve_managed_daemon_command(&cmd)) {
+            g_last_failed_launch = now;
+            g_has_failed_launch = true;
+            return false;
+        }
+
+        const pid_t pid = ::fork();
+        if (pid < 0) {
+            g_last_failed_launch = now;
+            g_has_failed_launch = true;
+            return false;
+        }
+        if (pid == 0) {
+            ::setsid();
+            ::setenv("ICP_ORION_SOCKET", target_socket.c_str(), 1);
+            int devnull = ::open("/dev/null", O_RDWR);
+            if (devnull >= 0) {
+                ::dup2(devnull, STDIN_FILENO);
+                ::dup2(devnull, STDOUT_FILENO);
+                ::dup2(devnull, STDERR_FILENO);
+                if (devnull > STDERR_FILENO) {
+                    ::close(devnull);
+                }
+            }
+            std::vector<char*> argv;
+            argv.reserve(cmd.args.size() + 1);
+            for (auto& a : cmd.args) {
+                argv.push_back(a.data());
+            }
+            argv.push_back(nullptr);
+            ::execv(cmd.exec_path.c_str(), argv.data());
+            ::_exit(127);
+        }
+        g_managed_daemon_pid = pid;
+    }
+
+    // Wait briefly (up to 2s) for the sidecar socket to become ready.
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2000);
+    while (std::chrono::steady_clock::now() < deadline) {
+        if (is_daemon_available(target_socket)) {
+            return true;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    return is_daemon_available(target_socket);
+}
+
+void
+shutdown_managed_daemon()
+{
+    std::lock_guard<std::mutex> lock(g_managed_daemon_mutex);
+    if (g_managed_daemon_pid <= 0) {
+        return;
+    }
+    ::kill(g_managed_daemon_pid, SIGTERM);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(600);
+    while (std::chrono::steady_clock::now() < deadline) {
+        int status = 0;
+        if (::waitpid(g_managed_daemon_pid, &status, WNOHANG) == g_managed_daemon_pid) {
+            g_managed_daemon_pid = -1;
+            return;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    ::kill(g_managed_daemon_pid, SIGKILL);
+    int status = 0;
+    ::waitpid(g_managed_daemon_pid, &status, 0);
+    g_managed_daemon_pid = -1;
+}
+
+std::string
+format_security_summary(const Status& status)
+{
+    if (!status.connected) {
+        return "Keychain helper not running";
+    }
+    if (status.security_backend == "tpm2") {
+        return "Protected by TPM 2.0 hardware enclave";
+    }
+    if (status.security_backend == "apple_sep") {
+        return "Protected by Apple Secure Enclave (SEP)";
+    }
+    if (status.security_backend == "secret_service") {
+        if (status.tpm_available) {
+            return "OS Login Keyring · TPM 2.0 detected (grant /dev/tpmrm0 access to enable)";
+        }
+        if (status.sep_available) {
+            return "OS Login Keyring · Apple SEP detected";
+        }
+        return "Protected by OS Login Keyring (Secret Service)";
+    }
+    if (status.security_backend == "keyctl") {
+        return "Protected by Linux Kernel Keyring";
+    }
+    if (status.security_backend == "keyfile") {
+        if (status.tpm_available) {
+            return "Local 0600 keyfile · TPM 2.0 detected (grant /dev/tpmrm0 access to enable)";
+        }
+        return "Local encrypted keyfile (0600)";
+    }
+    if (!status.security_detail.empty()) {
+        return status.security_detail;
+    }
+    return "Encrypted local vault";
+}
 
 std::string
 default_socket_path()

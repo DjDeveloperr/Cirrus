@@ -28,7 +28,7 @@ double orion_liquid_glass_view_get_overscroll_offset_y(OrionLiquidGlassView* sel
 void orion_liquid_glass_view_set_overscroll_background(OrionLiquidGlassView* self, const GdkRGBA* color);
 
 // Sets the seamless page top-edge background color painted behind the titlebar strip
-// (pass NULL for theme default — OLED black in dark mode, white in light mode).
+// (pass NULL for theme default — deep black in dark mode, crisp white in light mode).
 void orion_liquid_glass_view_set_bar_background(OrionLiquidGlassView* self, const GdkRGBA* color);
 
 // Sets GPU-composited finger-tracked pinch-out scale (1.0 = normal, < 1.0 = shrinking toward Tab Overview).
@@ -46,11 +46,20 @@ void orion_liquid_glass_append_card(
     float opacity,
     gboolean dark);
 
+typedef enum {
+    ORION_SIDEBAR_MATERIAL_DESKTOP_GLASS = 0,
+    ORION_SIDEBAR_MATERIAL_CONTENT_GLASS = 1,
+    ORION_SIDEBAR_MATERIAL_SOLID = 2,
+} OrionSidebarMaterial;
+
 #define ORION_TYPE_WALLPAPER_GLASS (orion_wallpaper_glass_get_type())
 G_DECLARE_FINAL_TYPE(OrionWallpaperGlass, orion_wallpaper_glass, ORION, WALLPAPER_GLASS, GtkWidget)
 
 OrionWallpaperGlass* orion_wallpaper_glass_new(void);
 void orion_wallpaper_glass_set_child(OrionWallpaperGlass* self, GtkWidget* child);
 GtkWidget* orion_wallpaper_glass_get_child(OrionWallpaperGlass* self);
+void orion_wallpaper_glass_set_material(OrionWallpaperGlass* self, OrionSidebarMaterial material);
+OrionSidebarMaterial orion_wallpaper_glass_get_material(OrionWallpaperGlass* self);
+void orion_wallpaper_glass_set_content_source(OrionWallpaperGlass* self, GtkWidget* content_source);
 
 G_END_DECLS

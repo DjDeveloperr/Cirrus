@@ -645,13 +645,21 @@ enum class ToolbarItemStyle {
     icon_only     = 2,
 };
 
+enum class SidebarMaterial {
+    not_set       = 0,
+    desktop_glass = 1,
+    content_glass = 2,
+    solid         = 3,
+};
+
 enum class StartPageBackgroundStyle {
-    not_set         = 0,
-    solid           = 1,
-    subtle_grid     = 2,
-    subtle_noise    = 3,
-    subtle_gradient = 4,
-    custom_image    = 5,
+    not_set          = 0,
+    solid            = 1,
+    subtle_grid      = 2,
+    subtle_noise     = 3,
+    subtle_gradient  = 4,
+    custom_image     = 5,
+    wallpaper_preset = 6,
 };
 
 enum class StartPageSpacing {

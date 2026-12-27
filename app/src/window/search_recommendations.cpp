@@ -38,16 +38,17 @@
 namespace {
 
 struct StartPageState {
-    bool show_clock = false;
-    bool show_search_bar = false;
+    bool show_clock = true;
+    bool show_search_bar = true;
     bool show_favorites = true;
     bool show_frequently_visited = true;
     bool show_reading_list = false;
     bool show_privacy_summary = false;
-    orion::settings::StartPageBackgroundStyle background_style = orion::settings::StartPageBackgroundStyle::solid;
+    orion::settings::StartPageBackgroundStyle background_style = orion::settings::StartPageBackgroundStyle::wallpaper_preset;
+    std::string wallpaper_preset = "tahoe";
     std::string background_image_path;
     int64_t background_blur = 0;
-    int64_t background_dim = 35;
+    int64_t background_dim = 20;
     orion::settings::StartPageSpacing spacing = orion::settings::StartPageSpacing::comfortable;
     orion::settings::StartPageTileSize tile_size = orion::settings::StartPageTileSize::medium;
     int64_t favorites_columns = 6;
@@ -275,6 +276,13 @@ apply_background(SearchRecommendations* self)
         "sp-bg-noise",
         "sp-bg-gradient",
         "sp-bg-image",
+        "sp-bg-preset",
+        "sp-wp-tahoe-aurora",
+        "sp-wp-pearl-mist",
+        "sp-wp-nordic-fjord",
+        "sp-wp-golden-dusk",
+        "sp-wp-alpine-pine",
+        "sp-wp-midnight-ink",
     };
     for (const char* cls : kBgClasses) {
         gtk_widget_remove_css_class(GTK_WIDGET(self), cls);
@@ -288,7 +296,9 @@ apply_background(SearchRecommendations* self)
     }
 
     const auto& st = self->cpp_data.state;
+    const bool is_dark = adw_style_manager_get_dark(adw_style_manager_get_default());
     bool show_image = false;
+    std::string resource_path;
 
     switch (st.background_style) {
         case orion::settings::StartPageBackgroundStyle::subtle_grid:
@@ -304,6 +314,31 @@ apply_background(SearchRecommendations* self)
             gtk_widget_add_css_class(GTK_WIDGET(self), "sp-bg-image");
             show_image = !st.background_image_path.empty();
             break;
+        case orion::settings::StartPageBackgroundStyle::wallpaper_preset: {
+            gtk_widget_add_css_class(GTK_WIDGET(self), "sp-bg-preset");
+            gtk_widget_add_css_class(GTK_WIDGET(self), "sp-bg-image");
+            const std::string& p = st.wallpaper_preset;
+            const char* file_slug = nullptr;
+            if (p == "alpine-morning") {
+                file_slug = "alpine-morning.jpg";
+            } else if (p == "tahoe-twilight") {
+                file_slug = "tahoe-twilight.jpg";
+            } else if (p == "pacific-coast" || p == "golden-dusk") {
+                file_slug = "pacific-coast.jpg";
+            } else if (p == "sierra-dunes" || p == "pearl-mist") {
+                file_slug = "sierra-dunes.jpg";
+            } else if (p == "nordic-fjord" || p == "midnight-ink") {
+                file_slug = "nordic-fjord.jpg";
+            } else if (p == "redwood-mist" || p == "alpine-pine") {
+                file_slug = "redwood-mist.jpg";
+            } else {
+                // "tahoe" (Dynamic default): Tahoe Twilight in Dark Mode, Alpine Morning in Light Mode
+                file_slug = is_dark ? "tahoe-twilight.jpg" : "alpine-morning.jpg";
+            }
+            resource_path = std::string(GRESOURCE_PREFIX "/wallpapers/") + file_slug;
+            show_image = true;
+            break;
+        }
         case orion::settings::StartPageBackgroundStyle::solid:
         case orion::settings::StartPageBackgroundStyle::not_set:
         default:
@@ -312,7 +347,21 @@ apply_background(SearchRecommendations* self)
     }
 
     if (show_image) {
-        if (self->cpp_data.loaded_bg_image_path != st.background_image_path) {
+        if (!resource_path.empty()) {
+            const std::string cache_key = "res:" + resource_path;
+            if (self->cpp_data.loaded_bg_image_path != cache_key) {
+                GdkTexture* tex = gdk_texture_new_from_resource(resource_path.c_str());
+                if (tex) {
+                    gtk_picture_set_paintable(self->sp_bg_picture, GDK_PAINTABLE(tex));
+                    g_object_unref(tex);
+                    self->cpp_data.loaded_bg_image_path = cache_key;
+                } else {
+                    gtk_picture_set_paintable(self->sp_bg_picture, nullptr);
+                    self->cpp_data.loaded_bg_image_path.clear();
+                    show_image = false;
+                }
+            }
+        } else if (self->cpp_data.loaded_bg_image_path != st.background_image_path) {
             GFile* file = g_file_new_for_path(st.background_image_path.c_str());
             GError* err = nullptr;
             GdkTexture* tex = gdk_texture_new_from_file(file, &err);
@@ -343,13 +392,25 @@ apply_background(SearchRecommendations* self)
         double dim_alpha = static_cast<double>(dim) / 100.0;
         std::string css;
         if (show_image) {
-            css = std::format(
-                ".{0} .sp-bg-picture {{ filter: blur({1}px); }}\n"
-                ".{0} .sp-bg-scrim {{ background-color: rgba(0, 0, 0, {2:.2f}); }}\n",
-                self->cpp_data.instance_css_class,
-                blur,
-                dim_alpha
-            );
+            if (is_dark) {
+                css = std::format(
+                    ".{0} .sp-bg-picture {{ filter: blur({1}px); }}\n"
+                    ".{0} .sp-bg-scrim {{ background-color: rgba(6, 10, 18, {2:.2f}); }}\n",
+                    self->cpp_data.instance_css_class,
+                    blur,
+                    std::clamp(dim_alpha, 0.14, 0.85)
+                );
+            } else {
+                // In Light Mode, keep bright landscapes vivid with a very gentle luminous veil
+                const double light_veil = std::clamp(dim_alpha * 0.65, 0.08, 0.55);
+                css = std::format(
+                    ".{0} .sp-bg-picture {{ filter: blur({1}px); }}\n"
+                    ".{0} .sp-bg-scrim {{ background-color: rgba(255, 255, 255, {2:.2f}); }}\n",
+                    self->cpp_data.instance_css_class,
+                    blur,
+                    light_veil
+                );
+            }
         }
         gtk_css_provider_load_from_string(self->bg_css_provider, css.c_str());
     }
@@ -1526,6 +1587,17 @@ load_all_settings(SearchRecommendations* self)
         }
     );
 
+    global_core_api->get_setting(profile_id, orion::settings::start_page::wallpaper_preset,
+        [weak](orion::GetSettingReply<std::string> reply) {
+            VERIFY_LOG(reply.err);
+            auto strong = weak.lock();
+            if (!strong) return;
+            SearchRecommendations* s = SEARCH_RECOMMENDATIONS(strong.get());
+            s->cpp_data.state.wallpaper_preset = reply.value.empty() ? "tahoe" : reply.value;
+            apply_background(s);
+        }
+    );
+
     global_core_api->get_setting(profile_id, orion::settings::start_page::background_image_path,
         [weak](orion::GetSettingReply<std::string> reply) {
             VERIFY_LOG(reply.err);
@@ -1914,6 +1986,18 @@ search_recommendations_init(SearchRecommendations* self)
             display,
             GTK_STYLE_PROVIDER(self->bg_css_provider),
             GTK_STYLE_PROVIDER_PRIORITY_USER + 2
+        );
+    }
+
+    if (AdwStyleManager* sm = adw_style_manager_get_default()) {
+        g_signal_connect_object(
+            sm,
+            "notify::dark",
+            G_CALLBACK(+[](GObject*, GParamSpec*, gpointer user_data) {
+                apply_background(SEARCH_RECOMMENDATIONS(user_data));
+            }),
+            self,
+            G_CONNECT_DEFAULT
         );
     }
 

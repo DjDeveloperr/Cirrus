@@ -7,6 +7,14 @@
     <!-- CSS files -->
     <file compressed="true">data/themes.css</file>
     <file alias="css/reader_mode_fonts.css" compressed="true">data/css/reader_mode_fonts.css</file>
+
+    <!-- Curated photographic Start Page wallpapers -->
+    <file alias="wallpapers/tahoe-twilight.jpg">data/wallpapers/tahoe-twilight.jpg</file>
+    <file alias="wallpapers/alpine-morning.jpg">data/wallpapers/alpine-morning.jpg</file>
+    <file alias="wallpapers/pacific-coast.jpg">data/wallpapers/pacific-coast.jpg</file>
+    <file alias="wallpapers/sierra-dunes.jpg">data/wallpapers/sierra-dunes.jpg</file>
+    <file alias="wallpapers/nordic-fjord.jpg">data/wallpapers/nordic-fjord.jpg</file>
+    <file alias="wallpapers/redwood-mist.jpg">data/wallpapers/redwood-mist.jpg</file>
     
     <!-- Icons -->
     <file alias="icons/orion-logo.png" compressed="true">data/icons/orion-logo.png</file>

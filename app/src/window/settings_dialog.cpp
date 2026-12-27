@@ -47,10 +47,10 @@ struct _SettingsDialog
 
     GtkWidget* chrome_card;
     GtkBox* sheet_body;
-    GtkBox* nav_card_host;
-    GtkBox* nav_card_content;
-    GtkBox* content_card_host;
-    GtkBox* content_card_content;
+    GtkListBox* nav_sidebar_list;
+    GtkLabel* detail_title_label;
+    GtkBox* detail_close_host;
+    bool syncing_nav_sidebar;
 
     GtkStack* stack;
     GtkBox* tab_layout_preview_box;
@@ -78,6 +78,7 @@ struct _SettingsDialog
 
     AdwPreferencesGroup* icloud_keychain_group;
     AdwActionRow* icloud_status_row;
+    AdwActionRow* icloud_security_row;
     GtkButton* icloud_sync_now_button;
     AdwSwitchRow* icloud_require_auth_row;
     AdwActionRow* icloud_account_row;
@@ -90,20 +91,6 @@ struct _SettingsDialog
 G_DEFINE_TYPE(SettingsDialog, settings_dialog, ADW_TYPE_DIALOG)
 
 static void
-wrap_in_section_card(GtkBox* host, GtkWidget* child, int pad_v, int pad_h, gboolean vexpand, float corner_radius)
-{
-    g_object_ref(child);
-    gtk_box_remove(host, child);
-    GtkWidget* card = cirrus_glass_card_new(CK_CARD_SECTION, corner_radius);
-    cirrus_glass_card_set_padding(CIRRUS_GLASS_CARD(card), pad_v, pad_h, pad_v, pad_h);
-    gtk_widget_set_hexpand(card, TRUE);
-    gtk_widget_set_vexpand(card, vexpand);
-    cirrus_glass_card_set_child(CIRRUS_GLASS_CARD(card), child);
-    gtk_box_append(host, card);
-    g_object_unref(child);
-}
-
-static void
 on_settings_dialog_map(SettingsDialog* self)
 {
     if (self->chrome_card) {
@@ -112,6 +99,57 @@ on_settings_dialog_map(SettingsDialog* self)
 }
 
 namespace {
+struct SettingsNavItem {
+    const char* page_name;
+    const char* title;
+    const char* icon_name;
+};
+
+static constexpr SettingsNavItem kSettingsNavItems[] = {
+    {"general_tab",    "General",    "emblem-system-symbolic"},
+    {"appearance_tab", "Appearance", "applications-graphics-symbolic"},
+    {"tabs_tab",       "Tabs",       "tab-new-symbolic"},
+    {"browsing_tab",   "Browsing",   "web-browser-symbolic"},
+    {"sync_tab",       "Sync",       "emblem-synchronizing-symbolic"},
+    {"passwords_tab",  "Passwords",  "dialog-password-symbolic"},
+    {"privacy_tab",    "Privacy",    "security-high-symbolic"},
+    {"search_tab",     "Search",     "system-search-symbolic"},
+    {"websites_tab",   "Websites",   "network-server-symbolic"},
+    {"advanced_tab",   "Advanced",   "preferences-other-symbolic"},
+};
+
+static void
+settings_dialog_sync_sidebar_to_index(SettingsDialog* dialog, guint index)
+{
+    if (!dialog || !dialog->nav_sidebar_list) return;
+    dialog->syncing_nav_sidebar = true;
+    GtkListBoxRow* row = gtk_list_box_get_row_at_index(dialog->nav_sidebar_list, static_cast<int>(index));
+    if (row) {
+        gtk_list_box_select_row(dialog->nav_sidebar_list, row);
+    }
+    if (dialog->detail_title_label && index < G_N_ELEMENTS(kSettingsNavItems)) {
+        gtk_label_set_label(dialog->detail_title_label, _(kSettingsNavItems[index].title));
+    }
+    dialog->syncing_nav_sidebar = false;
+}
+
+static void
+on_nav_sidebar_row_selected(GtkListBox*, GtkListBoxRow* row, gpointer user_data)
+{
+    SettingsDialog* self = SETTINGS_DIALOG(user_data);
+    if (!self || self->syncing_nav_sidebar || !row) return;
+    int idx = gtk_list_box_row_get_index(row);
+    if (idx < 0 || static_cast<size_t>(idx) >= G_N_ELEMENTS(kSettingsNavItems)) return;
+
+    if (self->detail_title_label) {
+        gtk_label_set_label(self->detail_title_label, _(kSettingsNavItems[idx].title));
+    }
+    gtk_stack_set_visible_child_name(self->stack, kSettingsNavItems[idx].page_name);
+    GtkSelectionModel* model = gtk_stack_get_pages(self->stack);
+    defer([model]{ g_object_unref(model); });
+    gtk_selection_model_select_item(model, static_cast<guint>(idx), TRUE);
+}
+
 static void settings_dialog_present_add_website_dialog(SettingsDialog* self, GtkWidget* parent);
 
 static void
@@ -124,7 +162,11 @@ settings_dialog_select_page_clamped(SettingsDialog* dialog, int64_t page)
     guint target = (page >= 0 && static_cast<guint64>(page) < n_pages)
         ? static_cast<guint>(page)
         : 0;
-    gtk_selection_model_select_item(model, target, false);
+    if (target < G_N_ELEMENTS(kSettingsNavItems)) {
+        gtk_stack_set_visible_child_name(dialog->stack, kSettingsNavItems[target].page_name);
+    }
+    gtk_selection_model_select_item(model, target, TRUE);
+    settings_dialog_sync_sidebar_to_index(dialog, target);
 }
 }
 
@@ -491,6 +533,8 @@ on_stack_selection_changed(GtkSelectionModel* selection, guint position, guint n
     if(gtk_bitset_get_size(selection_bitset))
     {
         int64_t page_num = gtk_bitset_get_nth(selection_bitset, 0);
+        SettingsDialog* dialog = SETTINGS_DIALOG(user_data);
+        settings_dialog_sync_sidebar_to_index(dialog, static_cast<guint>(page_num));
         GtkRoot* root = gtk_widget_get_root(GTK_WIDGET(user_data));
         if(MAIN_IS_WINDOW(root))
         {
@@ -510,6 +554,18 @@ static void
 on_customize_default_font_clicked(GtkButton* button, gpointer user_data)
 {
     adw_dialog_present(default_font_dialog_new(), GTK_WIDGET(user_data));
+}
+
+static void
+on_customize_start_page_button_clicked(GtkButton*, gpointer user_data)
+{
+    SettingsDialog* self = SETTINGS_DIALOG(user_data);
+    GtkRoot* root = gtk_widget_get_root(GTK_WIDGET(self));
+    if (root && G_IS_ACTION_GROUP(root)) {
+        GVariant* target = g_variant_new_string("orion://newtab/");
+        g_action_group_activate_action(G_ACTION_GROUP(root), "open-uri-in-new-tab", target);
+    }
+    adw_dialog_close(ADW_DIALOG(self));
 }
 
 static gboolean
@@ -1516,6 +1572,11 @@ settings_dialog_apply_icloud_status(SettingsDialog* self, const orion::icp::Stat
     const std::string summary = orion::gtk::format_icloud_status_summary(status);
     adw_action_row_set_subtitle(self->icloud_status_row, summary.c_str());
 
+    if (self->icloud_security_row) {
+        const std::string sec_summary = orion::icp::format_security_summary(status);
+        adw_action_row_set_subtitle(self->icloud_security_row, sec_summary.c_str());
+    }
+
     const gboolean can_sync = status.connected && status.logged_in && !status.syncing;
     gtk_button_set_label(self->icloud_sync_now_button, status.syncing ? _("Syncing…") : _("Sync Now"));
     gtk_widget_set_sensitive(GTK_WIDGET(self->icloud_sync_now_button), can_sync);
@@ -1583,6 +1644,7 @@ settings_dialog_refresh_icloud_status_async(SettingsDialog* self)
         task,
         +[](GTask* t, gpointer, gpointer task_data, GCancellable*) {
             auto* d = static_cast<IcloudTaskData*>(task_data);
+            orion::icp::ensure_daemon_running();
             d->result = orion::icp::get_status();
             g_task_return_pointer(t, d, nullptr);
         }
@@ -1742,21 +1804,58 @@ settings_dialog_init(SettingsDialog* win)
     std::construct_at(&win->icloud_status);
     win->icloud_updating_ui = false;
     win->icloud_sync_pending = false;
-    
+    win->syncing_nav_sidebar = false;
+
 	gtk_widget_init_template(GTK_WIDGET(win));
     adw_dialog_set_follows_content_size(ADW_DIALOG(win), FALSE);
     adw_dialog_set_can_close(ADW_DIALOG(win), TRUE);
 
-    wrap_in_section_card(win->nav_card_host, GTK_WIDGET(win->nav_card_content), 4, 6, FALSE, 14.0f);
-    wrap_in_section_card(win->content_card_host, GTK_WIDGET(win->content_card_content), 10, 12, TRUE, 14.0f);
+    // Populate clean macOS Tahoe left navigation rail
+    if (win->nav_sidebar_list) {
+        for (size_t i = 0; i < G_N_ELEMENTS(kSettingsNavItems); ++i) {
+            GtkWidget* row_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
+            gtk_widget_set_valign(row_box, GTK_ALIGN_CENTER);
 
-    // Reparent template sheet_body into pure-GPU Tahoe sheet chrome
+            GtkWidget* icon = gtk_image_new_from_icon_name(kSettingsNavItems[i].icon_name);
+            gtk_image_set_pixel_size(GTK_IMAGE(icon), 16);
+            gtk_widget_add_css_class(icon, "cirrus-settings-nav-icon");
+
+            GtkWidget* label = gtk_label_new(_(kSettingsNavItems[i].title));
+            gtk_label_set_xalign(GTK_LABEL(label), 0.0f);
+            gtk_widget_set_hexpand(label, TRUE);
+            gtk_widget_add_css_class(label, "cirrus-settings-nav-label");
+
+            gtk_box_append(GTK_BOX(row_box), icon);
+            gtk_box_append(GTK_BOX(row_box), label);
+
+            GtkWidget* row = gtk_list_box_row_new();
+            gtk_widget_add_css_class(row, "cirrus-settings-nav-row");
+            gtk_list_box_row_set_child(GTK_LIST_BOX_ROW(row), row_box);
+            gtk_list_box_append(win->nav_sidebar_list, row);
+        }
+        g_signal_connect(win->nav_sidebar_list, "row-selected", G_CALLBACK(on_nav_sidebar_row_selected), win);
+        settings_dialog_sync_sidebar_to_index(win, 0);
+    }
+
+    // Add circular glass close button in detail pane top-right
+    if (win->detail_close_host) {
+        GtkWidget* close_btn = cirrus_button_new_icon("window-close-symbolic", CK_BUTTON_ICON_CIRCLE);
+        gtk_widget_set_tooltip_text(close_btn, _("Close"));
+        g_signal_connect_swapped(close_btn, "clicked", G_CALLBACK(adw_dialog_close), ADW_DIALOG(win));
+        gtk_box_append(win->detail_close_host, close_btn);
+    }
+
+    // Wrap the clean two-pane sheet_body directly in a single Tahoe glass sheet (zero redundant nesting!)
     GtkWidget* body = GTK_WIDGET(win->sheet_body);
+    gtk_widget_add_css_class(body, "cirrus-settings-dialog");
     g_object_ref(body);
     adw_dialog_set_child(ADW_DIALOG(win), nullptr);
-    win->chrome_card = cirrus_sheet_chrome_new(_("Settings"), body, 880, ADW_DIALOG(win));
+    win->chrome_card = cirrus_glass_card_new(CK_CARD_SHEET, 20.0f);
+    gtk_widget_add_css_class(win->chrome_card, "cirrus-settings-dialog");
+    gtk_widget_set_size_request(win->chrome_card, 940, 700);
     gtk_widget_set_hexpand(win->chrome_card, TRUE);
     gtk_widget_set_vexpand(win->chrome_card, TRUE);
+    cirrus_glass_card_set_child(CIRRUS_GLASS_CARD(win->chrome_card), body);
     g_object_unref(body);
     adw_dialog_set_child(ADW_DIALOG(win), win->chrome_card);
 
@@ -1818,10 +1917,9 @@ settings_dialog_class_init(SettingsDialogClass* klass)
     G_OBJECT_CLASS(klass)->finalize = settings_dialog_finalize;
 
     gtk_widget_class_bind_template_child(widget_class, SettingsDialog, sheet_body);
-    gtk_widget_class_bind_template_child(widget_class, SettingsDialog, nav_card_host);
-    gtk_widget_class_bind_template_child(widget_class, SettingsDialog, nav_card_content);
-    gtk_widget_class_bind_template_child(widget_class, SettingsDialog, content_card_host);
-    gtk_widget_class_bind_template_child(widget_class, SettingsDialog, content_card_content);
+    gtk_widget_class_bind_template_child(widget_class, SettingsDialog, nav_sidebar_list);
+    gtk_widget_class_bind_template_child(widget_class, SettingsDialog, detail_title_label);
+    gtk_widget_class_bind_template_child(widget_class, SettingsDialog, detail_close_host);
 
 	gtk_widget_class_bind_template_child(widget_class, SettingsDialog, manage_filter_lists_button);
     gtk_widget_class_bind_template_child(widget_class, SettingsDialog, stack);
@@ -1837,6 +1935,7 @@ settings_dialog_class_init(SettingsDialogClass* klass)
     gtk_widget_class_bind_template_child(widget_class, SettingsDialog, content_blocker_active_lists_label);
     gtk_widget_class_bind_template_child(widget_class, SettingsDialog, icloud_keychain_group);
     gtk_widget_class_bind_template_child(widget_class, SettingsDialog, icloud_status_row);
+    gtk_widget_class_bind_template_child(widget_class, SettingsDialog, icloud_security_row);
     gtk_widget_class_bind_template_child(widget_class, SettingsDialog, icloud_sync_now_button);
     gtk_widget_class_bind_template_child(widget_class, SettingsDialog, icloud_require_auth_row);
     gtk_widget_class_bind_template_child(widget_class, SettingsDialog, icloud_account_row);
@@ -1854,6 +1953,7 @@ settings_dialog_class_init(SettingsDialogClass* klass)
     gtk_widget_class_bind_template_callback(widget_class, on_password_provider_help_clicked);
     gtk_widget_class_bind_template_callback(widget_class, on_import_browser_data_clicked);
     gtk_widget_class_bind_template_callback(widget_class, on_customize_default_font_clicked);
+    gtk_widget_class_bind_template_callback(widget_class, on_customize_start_page_button_clicked);
     gtk_widget_class_bind_template_callback(widget_class, on_add_website_clicked);
     gtk_widget_class_bind_template_callback(widget_class, on_remove_website_clicked);
     gtk_widget_class_bind_template_callback(widget_class, on_customize_theme_button_clicked);
@@ -1877,6 +1977,8 @@ settings_dialog_class_init(SettingsDialogClass* klass)
     gtk_widget_class_bind_template_callback(widget_class, on_bookmarks_bar_style_drop_down_map);
     gtk_widget_class_bind_template_callback(widget_class, on_theme_drop_down_notify_selected);
     gtk_widget_class_bind_template_callback(widget_class, on_theme_drop_down_map);
+    gtk_widget_class_bind_template_callback(widget_class, on_sidebar_material_drop_down_notify_selected);
+    gtk_widget_class_bind_template_callback(widget_class, on_sidebar_material_drop_down_map);
     gtk_widget_class_bind_template_callback(widget_class, on_tab_switch_order_drop_down_notify_selected);
     gtk_widget_class_bind_template_callback(widget_class, on_tab_switch_order_drop_down_map);
     gtk_widget_class_bind_template_callback(widget_class, on_remove_trackers_mode_drop_down_notify_selected);

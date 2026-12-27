@@ -45,6 +45,7 @@
 #include "util/mpris_service.h"
 
 #include "platform/libsecret/libsecret.h"
+#include "platform/icp/icp_client.h"
 #include "content_block/filter_store.h"
 #include "content_block/embedded_filter_lists.h"
 #include "window/orion_webview_tabview_widgets/scripts/certificate_warning_scripts.h"
@@ -2069,6 +2070,7 @@ orion_app_cleanup(OrionApp* self)
 {
     orion::log_verbose("orion_app_cleanup");
     dew_mpris_shutdown();
+    orion::icp::shutdown_managed_daemon();
 
     global_core_api->set_filter_list_auto_update_handler({});
 
