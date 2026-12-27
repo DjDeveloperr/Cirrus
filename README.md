@@ -36,6 +36,12 @@ A native macOS Tahoe Liquid Glass WebKit browser for Linux with GTK4, libadwaita
 
 </div>
 
+<br>
+
+<p align="center">
+  <img src="docs/screenshots/hero-banner.png" alt="Cirrus — Liquid Glass WebKit browser for Linux" width="100%">
+</p>
+
 ---
 
 ## Status
@@ -45,8 +51,46 @@ A native macOS Tahoe Liquid Glass WebKit browser for Linux with GTK4, libadwaita
 > Linux `x86_64` and `arm64` Flatpak bundles and native tarballs are published on
 > [GitHub Releases](https://github.com/DjDeveloperr/Cirrus/releases).
 
+## Screenshots
+
+*All screenshots below are captured from real live HiDPI runs of Cirrus on Wayland/Hyprland.*
+
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/screenshots/browsing-dark.png" alt="Cirrus Dark Mode with Liquid Glass Vertical Tabs">
+      <br><sub><b>Liquid Glass Dark Mode</b> — Live frosted vertical tabs &amp; adaptive floating toolbar</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/screenshots/browsing-light.png" alt="Cirrus Light Mode with Liquid Glass Vertical Tabs">
+      <br><sub><b>Liquid Glass Light Mode</b> — Luminous pearl-glass sidebar following system appearance</sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/screenshots/spotlight-command-bar.png" alt="Cirrus Spotlight Command Bar">
+      <br><sub><b>Spotlight Command Bar (Ctrl+K)</b> — Instant fuzzy tab, bookmark &amp; action switcher</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/screenshots/settings-cirruskit.png" alt="Cirrus Pure-GPU CirrusKit Settings">
+      <br><sub><b>Pure-GPU CirrusKit Settings</b> — Native Tahoe sheets, controls &amp; profile management</sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/screenshots/focus-mode.png" alt="Cirrus Scroll-Under Focus Mode">
+      <br><sub><b>Scroll-Under Focus Mode</b> — Edge-to-edge browsing with floating glass toolbar capsules</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/screenshots/about-cirrus.png" alt="About Cirrus Diagnostics Sheet">
+      <br><sub><b>Native Diagnostics</b> — Built for x86_64 &amp; ARM64 (including Apple Silicon 16 KiB pages)</sub>
+    </td>
+  </tr>
+</table>
+
 ## Contents
 
+- [Screenshots](#screenshots)
 - [About](#about)
 - [What's new in 0.6](#whats-new-in-06)
 - [Architecture](#architecture)
