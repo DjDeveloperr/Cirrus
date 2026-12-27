@@ -13,6 +13,7 @@
 #include <iostream>
 #include <string>
 #include <chrono>
+#include <sys/stat.h>
 
 #include <common/src/log.h>
 #include <common/src/defer.h>
@@ -167,16 +168,134 @@ orion_app_get_profile_world(
     return global_core_api->get_profile_world(profile_id, private_mode).lock();
 }
 
+static void
+orion_app_install_reader_mode_fonts(FcConfig* config)
+{
+    const auto fonts_dir = std::filesystem::path(g_get_user_cache_dir()) / APPLICATION_COMMAND / "fonts";
+    if (g_mkdir_with_parents(fonts_dir.c_str(), 0700) != 0)
+    {
+        orion::log_error("Failed to create font directory: %s", fonts_dir.c_str());
+        return;
+    }
+
+    static constexpr const char* k_reader_mode_fonts[] = {
+        "fonts/OpenDyslexic3-Regular.ttf",
+        "fonts/Charter-Bold-Italic.otf",
+        "fonts/Charter-Bold.otf",
+        "fonts/Charter-Italic.otf",
+        "fonts/Charter-Regular.otf",
+        "fonts/Gelasio-Italic-VariableFont_wght.ttf",
+        "fonts/Gelasio-VariableFont_wght.ttf",
+        "fonts/LiberationSerif-BoldItalic.ttf",
+        "fonts/LiberationSerif-Bold.ttf",
+        "fonts/LiberationSerif-Italic.ttf",
+        "fonts/LiberationSerif-Regular.ttf",
+        "fonts/Merriweather-Italic-VariableFont_opsz,wdth,wght.ttf",
+        "fonts/Merriweather-VariableFont_opsz,wdth,wght.ttf",
+        "fonts/texgyrepagella-bolditalic.otf",
+        "fonts/texgyrepagella-bold.otf",
+        "fonts/texgyrepagella-italic.otf",
+        "fonts/texgyrepagella-regular.otf",
+        "fonts/Vollkorn-Italic-VariableFont_wght.ttf",
+        "fonts/Vollkorn-VariableFont_wght.ttf",
+    };
+
+    for (const char* resource_rel : k_reader_mode_fonts)
+    {
+        const auto resource_path = std::filesystem::path(GRESOURCE_PREFIX) / resource_rel;
+        gsize expected_size = 0;
+        GError* err = NULL;
+        if (!g_resources_get_info(resource_path.c_str(), G_RESOURCE_LOOKUP_FLAGS_NONE, &expected_size, NULL, &err))
+        {
+            orion::log_error(
+                "Failed to query font resource '%s': %s",
+                resource_path.c_str(),
+                err ? err->message : "unknown error");
+            g_clear_error(&err);
+            continue;
+        }
+
+        const auto dest_path = orion::get_cache_directory_path(APPLICATION_COMMAND, {resource_rel});
+        struct stat st{};
+        const bool up_to_date =
+            stat(dest_path.c_str(), &st) == 0
+            && S_ISREG(st.st_mode)
+            && st.st_size >= 0
+            && static_cast<gsize>(st.st_size) == expected_size;
+
+        if (!up_to_date)
+        {
+            GBytes* bytes = g_resources_lookup_data(resource_path.c_str(), G_RESOURCE_LOOKUP_FLAGS_NONE, &err);
+            if (!bytes)
+            {
+                orion::log_error(
+                    "Failed to load font resource '%s': %s",
+                    resource_path.c_str(),
+                    err ? err->message : "unknown error");
+                g_clear_error(&err);
+                continue;
+            }
+            defer([bytes]{ g_bytes_unref(bytes); });
+
+            GFile* file = g_file_new_for_path(dest_path.c_str());
+            defer([file]{ g_object_unref(file); });
+            if (!orion::write_file_if_needed(file, bytes, NULL, &err))
+            {
+                orion::log_error(
+                    "Failed to extract custom font '%s': %s",
+                    dest_path.c_str(),
+                    err ? err->message : "unknown error");
+                g_clear_error(&err);
+                continue;
+            }
+        }
+
+        FcConfigAppFontAddFile(config, reinterpret_cast<const FcChar8*>(dest_path.c_str()));
+    }
+}
+
+static void
+orion_app_init_default_fonts_string_list(OrionApp* self)
+{
+    PangoFontMap* map = pango_cairo_font_map_get_default();
+    int n_families = 0;
+    PangoFontFamily** font_families_list = NULL;
+    pango_font_map_list_families(map, &font_families_list, &n_families);
+
+    defer([font_families_list]{ g_free(font_families_list); });
+
+    std::vector<const char*> font_family_names;
+    font_family_names.reserve(static_cast<size_t>(std::max(0, n_families)) + 2);
+    font_family_names.push_back(DEFAULT_FONT_FAMILY_NAME);
+    for (int i = 0; i < n_families; i++)
+    {
+        const char* name = pango_font_family_get_name(font_families_list[i]);
+        font_family_names.push_back(name);
+    }
+
+    std::sort(font_family_names.begin() + 1, font_family_names.end(), [](const char* a, const char* b){
+        return g_utf8_collate(a, b) < 0;
+    });
+
+    font_family_names.push_back(NULL);
+
+    self->default_fonts_string_list = gtk_string_list_new(font_family_names.data());
+}
+
 PangoFontMap*
 orion_app_get_reader_mode_font_map()
 {
     OrionApp* self = ORION_APP(g_application_get_default());
-    if(!self->reader_mode_font_map)
+    if (!self->reader_mode_font_map)
     {
         PangoFontMap* map = pango_cairo_font_map_new();
         FcConfig* config = FcInitLoadConfigAndFonts();
-        pango_fc_font_map_set_config(PANGO_FC_FONT_MAP(map), config);
-        FcConfigDestroy(config);
+        if (config)
+        {
+            orion_app_install_reader_mode_fonts(config);
+            pango_fc_font_map_set_config(PANGO_FC_FONT_MAP(map), config);
+            FcConfigDestroy(config);
+        }
         self->reader_mode_font_map = map;
     }
     return self->reader_mode_font_map;
@@ -186,6 +305,10 @@ GtkStringList*
 orion_app_get_default_fonts_string_list()
 {
     OrionApp* self = ORION_APP(g_application_get_default());
+    if (!self->default_fonts_string_list)
+    {
+        orion_app_init_default_fonts_string_list(self);
+    }
     return self->default_fonts_string_list;
 }
 
@@ -1562,139 +1685,6 @@ orion_app_handle_tabs_change(OrionApp* app, const orion::TabsChange& change)
     }
 }
 
-static void
-font_file_replaced_cb(GObject* source, GAsyncResult* res, gpointer data)
-{
-    GFile* file = G_FILE(source);
-    GError* err = NULL;
-    if(!orion::write_file_if_needed_finish(file, res, &err))
-    {
-        orion::log_error("Failed to load custom font: %s", err->message);
-        g_error_free(err);
-        return;
-    }
-    
-    char* path = g_file_get_path(G_FILE(source));
-    if(!path) return;
-
-    defer([path]{ g_free(path); });
-
-    PangoFcFontMap* map = PANGO_FC_FONT_MAP(orion_app_get_reader_mode_font_map());
-    FcConfig* config = pango_fc_font_map_get_config(map);
-    FcConfigAppFontAddFile(config, (const FcChar8*)path);
-
-    // Coalesce font-map cache clears across all bundled fonts into a single idle flush.
-    static guint s_font_cache_clear_idle_id = 0;
-    if (s_font_cache_clear_idle_id == 0) {
-        s_font_cache_clear_idle_id = g_idle_add([](gpointer) -> gboolean {
-            s_font_cache_clear_idle_id = 0;
-            PangoFcFontMap* m = PANGO_FC_FONT_MAP(orion_app_get_reader_mode_font_map());
-            if (m) {
-                pango_fc_font_map_cache_clear(m);
-            }
-            return G_SOURCE_REMOVE;
-        }, NULL);
-    }
-    //NOTE: the following comment is a more modern method, but one which is unavailable on even relatively recent linux distributions
-    //it also introduces a crash when a GtkFontDialogButton attempts to select a font imported in this manner
-    // if (!pango_font_map_add_font_file(font_map, path, &err)) {
-    //     orion::log_error("Failed to load custom font: %s", err->message);
-    //     g_error_free(err);
-    //     return;
-    // }
-}
-
-static inline void
-install_font(std::filesystem::path resource_path)
-{
-    GError* err = NULL;
-    GBytes* bytes = g_resources_lookup_data((GRESOURCE_PREFIX / resource_path).c_str(), G_RESOURCE_LOOKUP_FLAGS_NONE, &err);
-    if(err)
-    {
-        orion::log_error("font_dir_created_cb(): %s", err->message);
-        g_error_free(err);
-        return;
-    }
-    defer([bytes]{ g_bytes_unref(bytes); });
-
-    auto path = orion::get_cache_directory_path(APPLICATION_COMMAND, {resource_path});
-    GFile* file = g_file_new_for_path(path.c_str());
-    defer([file]{ g_object_unref(file); });
-
-    orion::write_file_if_needed_async(file, bytes, NULL, font_file_replaced_cb, NULL);
-}
-
-static void
-font_dir_created_cb(GObject* source, GAsyncResult* res, gpointer data)
-{
-    GError* err = NULL;
-    if(!orion::make_directory_with_parents_finish(G_FILE(source), res, &err))
-    {
-        orion::log_error("Failed to create font directory: %s", err->message);
-        g_error_free(err);
-        return;
-    }
-
-    install_font("fonts/OpenDyslexic3-Regular.ttf");
-    install_font("fonts/Charter-Bold-Italic.otf");
-    install_font("fonts/Charter-Bold.otf");
-    install_font("fonts/Charter-Italic.otf");
-    install_font("fonts/Charter-Regular.otf");
-    install_font("fonts/Gelasio-Italic-VariableFont_wght.ttf");
-    install_font("fonts/Gelasio-VariableFont_wght.ttf");
-    install_font("fonts/LiberationSerif-BoldItalic.ttf");
-    install_font("fonts/LiberationSerif-Bold.ttf");
-    install_font("fonts/LiberationSerif-Italic.ttf");
-    install_font("fonts/LiberationSerif-Regular.ttf");
-    install_font("fonts/Merriweather-Italic-VariableFont_opsz,wdth,wght.ttf");
-    install_font("fonts/Merriweather-VariableFont_opsz,wdth,wght.ttf");
-    install_font("fonts/texgyrepagella-bolditalic.otf");
-    install_font("fonts/texgyrepagella-bold.otf");
-    install_font("fonts/texgyrepagella-italic.otf");
-    install_font("fonts/texgyrepagella-regular.otf");
-    install_font("fonts/Vollkorn-Italic-VariableFont_wght.ttf");
-    install_font("fonts/Vollkorn-VariableFont_wght.ttf");
-}
-
-static void
-orion_app_init_default_fonts_string_list(OrionApp* self)
-{
-    PangoFontMap* map = pango_cairo_font_map_get_default();
-    int n_families = 0;
-    PangoFontFamily** font_families_list = NULL;
-    pango_font_map_list_families(map, &font_families_list, &n_families);
-
-    defer([font_families_list]{ g_free(font_families_list); });
-
-    std::vector<const char*> font_family_names;
-    font_family_names.reserve(n_families + 2);
-    font_family_names.push_back(DEFAULT_FONT_FAMILY_NAME);
-    for(int i = 0; i < n_families; i++)
-    {
-        const char* name = pango_font_family_get_name(font_families_list[i]);
-        font_family_names.push_back(name);
-    }
-
-    std::sort(font_family_names.begin()+1, font_family_names.end(), [](const char* a, const char* b){
-        return g_utf8_collate(a, b) < 0;
-    });
-
-    font_family_names.push_back(NULL);
-
-    self->default_fonts_string_list = gtk_string_list_new(font_family_names.data());
-}
-
-static void
-orion_app_init_fonts(OrionApp* app)
-{
-    auto path = std::filesystem::path(g_get_user_cache_dir()) / APPLICATION_COMMAND / "fonts";
-    GFile* file = g_file_new_for_path(path.c_str());
-    defer([file]{ g_object_unref(file); });
-    orion::make_directory_with_parents_async(file, NULL, font_dir_created_cb, NULL);
-
-    orion_app_init_default_fonts_string_list(app);
-}
-
 void
 orion_app_startup(OrionApp* self)
 {
@@ -1783,7 +1773,6 @@ orion_app_startup(OrionApp* self)
             }
         }
     );
-    orion_app_init_fonts(self);
 }
 
 static void
@@ -2235,6 +2224,7 @@ orion_app_cleanup(OrionApp* self)
     }
     g_clear_object(&self->icon_theme_string_list);
     g_clear_object(&self->default_fonts_string_list);
+    g_clear_object(&self->reader_mode_font_map);
 
     GApplication* app = G_APPLICATION(self);
     if (GDBusConnection* conn = g_application_get_dbus_connection(app)) {

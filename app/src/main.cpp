@@ -29,6 +29,7 @@
 #include "util/adaptive_refresh_gtk.h"
 #include "util/apple_silicon.h"
 #include "util/gtk_egl_compat.h"
+#include "util/power_efficiency.h"
 
 extern "C" {
 
@@ -619,6 +620,7 @@ init(int argc, char** argv, char** envp, int* exit_status)
 
         VERIFY(core_api->init());
 
+        cirrus::power::init();
         orion_app_set_startup_args(ORION_APP(app), std::move(launch_args));
         orion_app_startup(ORION_APP(app));
         dew::adaptive_refresh::attach_to_application(GTK_APPLICATION(app));
@@ -644,10 +646,12 @@ init(int argc, char** argv, char** envp, int* exit_status)
 
         const int uv_fd = run_loop->backend_fd();
         if (uv_fd >= 0) {
+            // On Linux, uv_backend_fd() is an epoll fd that signals readiness via
+            // POLLIN (G_IO_IN); avoid watching G_IO_OUT to prevent spurious wakeups.
             uv_source->fd_tag = g_source_add_unix_fd(
                 &uv_source->base,
                 uv_fd,
-                static_cast<GIOCondition>(G_IO_IN | G_IO_OUT | G_IO_ERR | G_IO_HUP));
+                static_cast<GIOCondition>(G_IO_IN | G_IO_ERR | G_IO_HUP));
         }
 
         run_loop->set_wakeup_hook([uv_source, context]() {
@@ -671,6 +675,7 @@ init(int argc, char** argv, char** envp, int* exit_status)
 
         dew::adaptive_refresh::detach_from_application(GTK_APPLICATION(app));
         orion_app_cleanup(ORION_APP(app));
+        cirrus::power::shutdown();
     }
 
     

@@ -9,8 +9,10 @@
 #include <algorithm>
 #include <cctype>
 #include <cstring>
+#include <list>
 #include <memory>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include <gdk-pixbuf/gdk-pixbuf.h>
@@ -23,10 +25,56 @@ namespace orion::gtk {
 
 namespace {
 
-std::unordered_map<std::string, GObjectPtr>&
+class FaviconLruCache {
+public:
+    static constexpr size_t k_max_entries = 256;
+
+    GObject*
+    get(const std::string& key)
+    {
+        auto it = m_index.find(key);
+        if (it == m_index.end()) return nullptr;
+        m_lru.splice(m_lru.begin(), m_lru, it->second);
+        return it->second->second.get();
+    }
+
+    void
+    put(const std::string& key, GdkTexture* texture)
+    {
+        if (!texture) return;
+        GObjectPtr owned(G_OBJECT(g_object_ref(texture)));
+        if (auto it = m_index.find(key); it != m_index.end()) {
+            it->second->second = std::move(owned);
+            m_lru.splice(m_lru.begin(), m_lru, it->second);
+            return;
+        }
+        while (m_lru.size() >= k_max_entries) {
+            m_index.erase(m_lru.back().first);
+            m_lru.pop_back();
+        }
+        m_lru.emplace_front(key, std::move(owned));
+        m_index.emplace(m_lru.front().first, m_lru.begin());
+    }
+
+    void
+    erase(const std::string& key)
+    {
+        auto it = m_index.find(key);
+        if (it == m_index.end()) return;
+        m_lru.erase(it->second);
+        m_index.erase(it);
+    }
+
+private:
+    using Entry = std::pair<std::string, GObjectPtr>;
+    std::list<Entry> m_lru;
+    std::unordered_map<std::string, std::list<Entry>::iterator> m_index;
+};
+
+FaviconLruCache&
 favicon_memory_cache()
 {
-    static std::unordered_map<std::string, GObjectPtr> cache;
+    static FaviconLruCache cache;
     return cache;
 }
 
@@ -295,7 +343,7 @@ finish_inflight(const std::string& lookup_key, GdkTexture* texture)
 {
     std::string cache_key = lookup_key.substr(0, lookup_key.rfind('\n'));
     if (texture && favicon_lookup_key(cache_key) == lookup_key) {
-        favicon_memory_cache()[cache_key] = GObjectPtr(G_OBJECT(g_object_ref(texture)));
+        favicon_memory_cache().put(cache_key, texture);
     }
     auto it = inflight_favicon_callbacks().find(lookup_key);
     if (it == inflight_favicon_callbacks().end()) return;
@@ -674,9 +722,9 @@ load_favicon_for_url(OrionWindow* win, const std::string& url, std::function<voi
     std::string site_root = orion::design::site_root_of(url);
     std::string cache_key = favicon_cache_key(url);
 
-    auto mem_it = favicon_memory_cache().find(cache_key);
-    if (mem_it != favicon_memory_cache().end() && mem_it->second) {
-        if (cb) cb(G_ICON(mem_it->second.get()));
+    if (GObject* cached = favicon_memory_cache().get(cache_key)) {
+        GObjectPtr held(G_OBJECT(g_object_ref(cached)));
+        if (cb) cb(G_ICON(held.get()));
         return;
     }
 

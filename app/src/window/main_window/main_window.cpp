@@ -75,6 +75,7 @@
 #include "util/profile_manager.h"
 #include "util/enum_util.h"
 #include "util/settings_util.h"
+#include "util/power_efficiency.h"
 
 #include "window/accelerator_widget/orion_accelerator_entry.h"
 #include "window/editable_cell_widget/orion_editable_cell_entry.h"
@@ -278,7 +279,6 @@ struct _MainWindow
 
     double mouse_x;
     double mouse_y;
-    guint low_power_mode_timer;
 
     GtkExpressionWatch* reader_mode_enabled_watch;
 
@@ -1287,11 +1287,6 @@ main_window_dispose(GObject* object)
     }
     self->wrapper.tab_view_map->clear();
     self->wrapper.programmable_button_shortcut_map->clear();
-
-    if (self->low_power_mode_timer) {
-        g_source_remove(self->low_power_mode_timer);
-        self->low_power_mode_timer = 0;
-    }
 
     G_OBJECT_CLASS(main_window_parent_class)->dispose(G_OBJECT(self));
 }
@@ -2843,55 +2838,15 @@ main_window_setup_settings(MainWindow* self)
         MainWindow* self = MAIN_WINDOW(self_strong.get());
 
         orion::gtk::set_boolean_action_state(G_ACTION_MAP(self), "low-power-mode", reply.value);
+        cirrus::power::set_low_power_mode(reply.value);
 
-        auto sync_low_power_timer = [](MainWindow* win, bool enabled) {
-            if (!enabled) {
-                if (win->low_power_mode_timer != 0) {
-                    g_source_remove(win->low_power_mode_timer);
-                    win->low_power_mode_timer = 0;
+        if (reply.value && self->wrapper.tab_view_map) {
+            for (const auto& [_, tab_view] : *self->wrapper.tab_view_map) {
+                if (tab_view) {
+                    orion_webview_tab_view_sleep_inactive_tabs(tab_view);
                 }
-                return;
             }
-            if (win->low_power_mode_timer != 0) {
-                return;
-            }
-            struct LowPowerModeTimerData {
-                orion::gtk::WeakRefWrapper win_weak;
-            };
-            auto* timer_data = new LowPowerModeTimerData{
-                .win_weak = orion::gtk::WeakRefWrapper(win),
-            };
-            win->low_power_mode_timer = g_timeout_add_seconds_full(
-                G_PRIORITY_LOW,
-                30,
-                [](gpointer user_data) -> gboolean {
-                    auto* td = static_cast<LowPowerModeTimerData*>(user_data);
-                    auto win_strong = td->win_weak.lock();
-                    if (!win_strong) return G_SOURCE_REMOVE;
-                    MainWindow* w = MAIN_WINDOW(win_strong.get());
-
-                    if (!orion::gtk::get_boolean_action_state(G_ACTION_MAP(w), "low-power-mode")) {
-                        w->low_power_mode_timer = 0;
-                        return G_SOURCE_REMOVE;
-                    }
-
-                    orion::log_verbose("low_power_mode_timer: triggered");
-                    bool only_inactive_for_some_time = true;
-                    orion::gtk::main_window::suspend_non_active_non_pinned_tabs(w, only_inactive_for_some_time);
-                    return G_SOURCE_CONTINUE;
-                },
-                timer_data,
-                [](gpointer user_data) {
-                    delete static_cast<LowPowerModeTimerData*>(user_data);
-                }
-            );
-        };
-
-        if (reply.value) {
-            bool only_inactive_for_some_time = false;
-            orion::gtk::main_window::suspend_non_active_non_pinned_tabs(self, only_inactive_for_some_time);
         }
-        sync_low_power_timer(self, reply.value);
     });
 
     self->wrapper.low_power_mode_setting_observer = global_core_api->add_single_setting_change_observer(
@@ -2908,45 +2863,14 @@ main_window_setup_settings(MainWindow* self)
             change.old_value, change.new_value
         );
         orion::gtk::set_boolean_action_state(G_ACTION_MAP(self), "low-power-mode", change.new_value);
+        cirrus::power::set_low_power_mode(change.new_value);
 
-        if (change.new_value) {
-            bool only_inactive_for_some_time = false;
-            orion::gtk::main_window::suspend_non_active_non_pinned_tabs(self, only_inactive_for_some_time);
-            if (self->low_power_mode_timer == 0) {
-                struct LowPowerModeTimerData {
-                    orion::gtk::WeakRefWrapper win_weak;
-                };
-                auto* timer_data = new LowPowerModeTimerData{
-                    .win_weak = self_weak,
-                };
-                self->low_power_mode_timer = g_timeout_add_seconds_full(
-                    G_PRIORITY_LOW,
-                    30,
-                    [](gpointer user_data) -> gboolean {
-                        auto* td = static_cast<LowPowerModeTimerData*>(user_data);
-                        auto win_strong = td->win_weak.lock();
-                        if (!win_strong) return G_SOURCE_REMOVE;
-                        MainWindow* w = MAIN_WINDOW(win_strong.get());
-
-                        if (!orion::gtk::get_boolean_action_state(G_ACTION_MAP(w), "low-power-mode")) {
-                            w->low_power_mode_timer = 0;
-                            return G_SOURCE_REMOVE;
-                        }
-
-                        orion::log_verbose("low_power_mode_timer: triggered");
-                        bool only_inactive_for_some_time = true;
-                        orion::gtk::main_window::suspend_non_active_non_pinned_tabs(w, only_inactive_for_some_time);
-                        return G_SOURCE_CONTINUE;
-                    },
-                    timer_data,
-                    [](gpointer user_data) {
-                        delete static_cast<LowPowerModeTimerData*>(user_data);
-                    }
-                );
+        if (change.new_value && self->wrapper.tab_view_map) {
+            for (const auto& [_, tab_view] : *self->wrapper.tab_view_map) {
+                if (tab_view) {
+                    orion_webview_tab_view_sleep_inactive_tabs(tab_view);
+                }
             }
-        } else if (self->low_power_mode_timer != 0) {
-            g_source_remove(self->low_power_mode_timer);
-            self->low_power_mode_timer = 0;
         }
     });
 }

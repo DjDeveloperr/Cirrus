@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <format>
+#include <memory>
 #include <optional>
 #include <string>
 #include <vector>
@@ -126,6 +127,7 @@ struct MprisService {
     guint poll_source_id = 0;
     guint quick_poll_source_id = 0;
     bool poll_in_flight = false;
+    int idle_poll_streak = 0;
 
     MprisMediaState state;
 };
@@ -266,26 +268,88 @@ find_target_media_webview(MprisService* svc, bool allow_idle_fallback = true)
     return {active_fallback_wv, active_fallback_win};
 }
 
-void poll_media_state(MprisService* svc, bool allow_idle_fallback = false);
+constexpr int k_idle_grace_polls = 3; // ~9-10s grace window after pause/stop before detaching
+
+void poll_media_state(MprisService* svc, bool allow_idle_fallback = false, bool is_periodic_poll = false);
 
 void
-schedule_quick_poll(MprisService* svc)
+stop_poll_timer(MprisService* svc)
+{
+    if (!svc || svc->poll_source_id == 0) return;
+    const guint id = svc->poll_source_id;
+    svc->poll_source_id = 0;
+    GSource* current = g_main_current_source();
+    if (!current || g_source_get_id(current) != id) {
+        g_source_remove(id);
+    }
+}
+
+void
+ensure_poll_timer_running(MprisService* svc)
+{
+    if (!svc || svc->poll_source_id != 0) return;
+    svc->poll_source_id = g_timeout_add_seconds_full(
+        G_PRIORITY_LOW,
+        3,
+        [](gpointer data) -> gboolean {
+            auto* s = static_cast<MprisService*>(data);
+            if (s != s_service) return G_SOURCE_REMOVE;
+            poll_media_state(s, /*allow_idle_fallback=*/false, /*is_periodic_poll=*/true);
+            return (s == s_service && s->poll_source_id != 0)
+                ? G_SOURCE_CONTINUE
+                : G_SOURCE_REMOVE;
+        },
+        svc,
+        nullptr);
+}
+
+void
+detach_media_target_and_stop(MprisService* svc, bool publish_stopped)
+{
+    if (!svc) return;
+    svc->media_webview_weak.reset(nullptr);
+    svc->media_window_weak.reset(nullptr);
+    svc->idle_poll_streak = 0;
+    stop_poll_timer(svc);
+
+    if (publish_stopped) {
+        MprisMediaState empty;
+        if (svc->state.metadata_or_status_changed(empty)) {
+            svc->state = std::move(empty);
+            emit_player_properties_changed(svc);
+        }
+    }
+}
+
+struct QuickPollContext {
+    MprisService* svc;
+    bool allow_idle_fallback;
+};
+
+void
+schedule_quick_poll(MprisService* svc, bool allow_idle_fallback = false)
 {
     if (!svc) return;
     if (svc->quick_poll_source_id != 0) {
         g_source_remove(svc->quick_poll_source_id);
         svc->quick_poll_source_id = 0;
     }
-    svc->quick_poll_source_id = g_timeout_add(
+    auto* ctx = new QuickPollContext{svc, allow_idle_fallback};
+    svc->quick_poll_source_id = g_timeout_add_full(
+        G_PRIORITY_DEFAULT,
         250,
         [](gpointer data) -> gboolean {
-            auto* s = static_cast<MprisService*>(data);
+            auto* c = static_cast<QuickPollContext*>(data);
+            MprisService* s = c->svc;
             if (s != s_service) return G_SOURCE_REMOVE;
             s->quick_poll_source_id = 0;
-            poll_media_state(s, true);
+            poll_media_state(s, c->allow_idle_fallback, /*is_periodic_poll=*/false);
             return G_SOURCE_REMOVE;
         },
-        svc);
+        ctx,
+        [](gpointer data) {
+            delete static_cast<QuickPollContext*>(data);
+        });
 }
 
 void
@@ -293,23 +357,25 @@ dispatch_media_js(MprisService* svc, const std::string& js)
 {
     auto [wv, win] = find_target_media_webview(svc);
     if (!wv) return;
+    svc->idle_poll_streak = 0;
     webkit_web_view_evaluate_javascript(
         wv, js.c_str(), -1, nullptr, nullptr, nullptr, nullptr, nullptr);
-    schedule_quick_poll(svc);
+    schedule_quick_poll(svc, /*allow_idle_fallback=*/true);
 }
 
+struct PollEvalContext {
+    MprisService* svc;
+    bool is_periodic_poll;
+};
+
 void
-poll_media_state(MprisService* svc, bool allow_idle_fallback)
+poll_media_state(MprisService* svc, bool allow_idle_fallback, bool is_periodic_poll)
 {
     if (!svc || svc->poll_in_flight) return;
 
     auto [wv, win] = find_target_media_webview(svc, allow_idle_fallback);
     if (!wv) {
-        MprisMediaState empty;
-        if (svc->state.metadata_or_status_changed(empty)) {
-            svc->state = std::move(empty);
-            emit_player_properties_changed(svc);
-        }
+        detach_media_target_and_stop(svc, /*publish_stopped=*/true);
         return;
     }
 
@@ -353,6 +419,7 @@ poll_media_state(MprisService* svc, bool allow_idle_fallback)
     )JS";
 
     svc->poll_in_flight = true;
+    auto* eval_ctx = new PollEvalContext{svc, is_periodic_poll};
     webkit_web_view_evaluate_javascript(
         wv,
         k_poll_js,
@@ -361,7 +428,10 @@ poll_media_state(MprisService* svc, bool allow_idle_fallback)
         nullptr,
         nullptr,
         [](GObject* source_object, GAsyncResult* res, gpointer data) {
-            auto* svc = static_cast<MprisService*>(data);
+            std::unique_ptr<PollEvalContext> ctx(static_cast<PollEvalContext*>(data));
+            MprisService* svc = ctx->svc;
+            const bool is_periodic = ctx->is_periodic_poll;
+
             if (svc != s_service) {
                 GError* err = nullptr;
                 JSCValue* v = webkit_web_view_evaluate_javascript_finish(
@@ -372,23 +442,54 @@ poll_media_state(MprisService* svc, bool allow_idle_fallback)
             }
             svc->poll_in_flight = false;
 
+            WebKitWebView* source_wv = WEBKIT_WEB_VIEW(source_object);
+            const bool webview_playing_audio = webkit_web_view_is_playing_audio(source_wv) != FALSE;
+
             GError* err = nullptr;
             JSCValue* val = webkit_web_view_evaluate_javascript_finish(
-                WEBKIT_WEB_VIEW(source_object), res, &err);
+                source_wv, res, &err);
             if (err) {
                 g_error_free(err);
+                if (!webview_playing_audio) {
+                    if (is_periodic) {
+                        ++svc->idle_poll_streak;
+                    }
+                    if (svc->idle_poll_streak >= k_idle_grace_polls) {
+                        detach_media_target_and_stop(svc, /*publish_stopped=*/true);
+                    }
+                }
                 return;
             }
-            if (!val) return;
+            if (!val) {
+                if (!webview_playing_audio) {
+                    if (is_periodic) {
+                        ++svc->idle_poll_streak;
+                    }
+                    if (svc->idle_poll_streak >= k_idle_grace_polls) {
+                        detach_media_target_and_stop(svc, /*publish_stopped=*/true);
+                    }
+                }
+                return;
+            }
             defer([val] { g_object_unref(val); });
 
             std::string json = orion::jsc::value_to_string(val);
             auto parsed = rfl::json::read<MprisPollDto>(json);
-            if (!parsed) return;
+            if (!parsed) {
+                if (!webview_playing_audio) {
+                    if (is_periodic) {
+                        ++svc->idle_poll_streak;
+                    }
+                    if (svc->idle_poll_streak >= k_idle_grace_polls) {
+                        detach_media_target_and_stop(svc, /*publish_stopped=*/true);
+                    }
+                }
+                return;
+            }
 
             MprisMediaState next;
             next.has_media = parsed->hasMedia.value_or(false);
-            bool playing = parsed->playing.value_or(false);
+            const bool playing = parsed->playing.value_or(false) || webview_playing_audio;
             if (playing) {
                 next.playback_status = "Playing";
                 next.has_media = true;
@@ -406,13 +507,62 @@ poll_media_state(MprisService* svc, bool allow_idle_fallback)
             next.position_us = std::max<int64_t>(0, parsed->positionUs.value_or(0));
             next.volume = std::clamp(parsed->volume.value_or(1.0), 0.0, 1.0);
 
+            if (playing) {
+                svc->idle_poll_streak = 0;
+                auto tracked = svc->media_webview_weak.lock();
+                if (!tracked || tracked.get() != G_OBJECT(source_wv)) {
+                    svc->media_webview_weak.reset(G_OBJECT(source_wv));
+                    if (GtkRoot* root = gtk_widget_get_root(GTK_WIDGET(source_wv));
+                        root && MAIN_IS_WINDOW(root)) {
+                        svc->media_window_weak.reset(G_OBJECT(root));
+                    }
+                }
+                ensure_poll_timer_running(svc);
+
+                bool should_emit = svc->state.metadata_or_status_changed(next);
+                svc->state = std::move(next);
+                if (should_emit) {
+                    emit_player_properties_changed(svc);
+                }
+                return;
+            }
+
+            // Not actively playing (paused or stopped/ended).
+            // Ignore stale result if another WebView took over playback while in flight.
+            auto tracked = svc->media_webview_weak.lock();
+            if (tracked && tracked.get() != G_OBJECT(source_wv)) {
+                return;
+            }
+
+            // If triggered by an idle fallback command on a tab with no media at all, stay idle.
+            if (!next.has_media && !tracked) {
+                detach_media_target_and_stop(svc, /*publish_stopped=*/true);
+                return;
+            }
+
+            if (is_periodic) {
+                ++svc->idle_poll_streak;
+            }
+
+            if (svc->idle_poll_streak >= k_idle_grace_polls) {
+                // Grace window (~9-10s) expired: release sticky media_webview_weak, publish
+                // Stopped cleanly, and stop polling completely so background tabs can suspend.
+                detach_media_target_and_stop(svc, /*publish_stopped=*/true);
+                return;
+            }
+
+            // Still inside the grace window: publish Paused/Stopped immediately and ensure
+            // the 3s timer is running so the grace period advances and expires cleanly.
             bool should_emit = svc->state.metadata_or_status_changed(next);
             svc->state = std::move(next);
             if (should_emit) {
                 emit_player_properties_changed(svc);
             }
+            if (tracked) {
+                ensure_poll_timer_running(svc);
+            }
         },
-        svc);
+        eval_ctx);
 }
 #endif // defined(ENABLE_WEBKIT) && ENABLE_WEBKIT
 
@@ -748,17 +898,44 @@ dew_mpris_init(GtkApplication* app)
         svc,
         nullptr);
 
+    // Event-driven: do NOT start any polling timer while idle. Polling starts only when
+    // dew_mpris_on_webview_audio_changed() or an explicit MPRIS command activates playback,
+    // and stops completely once the post-pause grace window expires.
+}
+
+void
+dew_mpris_on_webview_audio_changed(GObject* webview_obj)
+{
 #if defined(ENABLE_WEBKIT) && ENABLE_WEBKIT
-    // Low-power 3s check: skips JS IPC completely when no tab is playing audio or paused media.
-    svc->poll_source_id = g_timeout_add_seconds(
-        3,
-        [](gpointer data) -> gboolean {
-            auto* s = static_cast<MprisService*>(data);
-            if (s != s_service) return G_SOURCE_REMOVE;
-            poll_media_state(s, false);
-            return G_SOURCE_CONTINUE;
-        },
-        svc);
+    MprisService* svc = s_service;
+    if (!svc) return;
+
+    WebKitWebView* wv = (webview_obj && WEBKIT_IS_WEB_VIEW(webview_obj))
+        ? WEBKIT_WEB_VIEW(webview_obj)
+        : nullptr;
+
+    if (wv && webkit_web_view_is_playing_audio(wv)) {
+        svc->media_webview_weak.reset(G_OBJECT(wv));
+        if (GtkRoot* root = gtk_widget_get_root(GTK_WIDGET(wv));
+            root && MAIN_IS_WINDOW(root)) {
+            svc->media_window_weak.reset(G_OBJECT(root));
+        }
+        svc->idle_poll_streak = 0;
+        ensure_poll_timer_running(svc);
+        if (svc->poll_in_flight) {
+            schedule_quick_poll(svc, /*allow_idle_fallback=*/false);
+        } else {
+            poll_media_state(svc, /*allow_idle_fallback=*/false, /*is_periodic_poll=*/false);
+        }
+        return;
+    }
+
+    if (svc->media_webview_weak.lock() || svc->poll_source_id != 0) {
+        ensure_poll_timer_running(svc);
+        schedule_quick_poll(svc, /*allow_idle_fallback=*/false);
+    }
+#else
+    (void)webview_obj;
 #endif
 }
 

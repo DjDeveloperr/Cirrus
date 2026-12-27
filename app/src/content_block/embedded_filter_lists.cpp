@@ -14,7 +14,15 @@
 #include <common/src/uuid.h>
 #include <core/downloader.h>
 
+#include <cerrno>
+#include <cstdio>
+#include <fcntl.h>
 #include <filesystem>
+#include <fstream>
+#include <set>
+#include <sstream>
+#include <sys/stat.h>
+#include <unistd.h>
 #if defined(__GLIBC__)
 #include <malloc.h>
 #endif
@@ -497,6 +505,185 @@ remove_filter_from_filter_stores_in_profile(
 }
 
 namespace {
+    struct BinaryIdentity {
+        uint64_t dev = 0;
+        uint64_t ino = 0;
+        uint64_t size = 0;
+        int64_t mtime_sec = 0;
+        int64_t mtime_nsec = 0;
+        bool valid = false;
+
+        bool operator==(const BinaryIdentity& other) const noexcept = default;
+    };
+
+    const BinaryIdentity&
+    current_binary_identity()
+    {
+        static const BinaryIdentity identity = []() {
+            BinaryIdentity id{};
+            struct stat st{};
+            if (stat("/proc/self/exe", &st) == 0) {
+                id.dev = static_cast<uint64_t>(st.st_dev);
+                id.ino = static_cast<uint64_t>(st.st_ino);
+                id.size = static_cast<uint64_t>(st.st_size);
+                id.mtime_sec = static_cast<int64_t>(st.st_mtim.tv_sec);
+                id.mtime_nsec = static_cast<int64_t>(st.st_mtim.tv_nsec);
+                id.valid = true;
+            }
+            return id;
+        }();
+        return identity;
+    }
+
+    struct EmbeddedFilterStamp {
+        BinaryIdentity binary_id{};
+        std::set<std::string> verified_keys{};
+        bool loaded = false;
+        bool dirty = false;
+    };
+
+    std::filesystem::path
+    embedded_filter_stamp_path()
+    {
+        return std::filesystem::path(g_get_user_cache_dir())
+            / APPLICATION_COMMAND
+            / "embedded_filter_stamp_v1.txt";
+    }
+
+    std::string
+    make_embedded_filter_stamp_key(orion::ProfileId profile_id, const std::string& filter_name)
+    {
+        return std::to_string(profile_id.value) + ":" + filter_name;
+    }
+
+    EmbeddedFilterStamp&
+    embedded_filter_stamp()
+    {
+        static EmbeddedFilterStamp stamp{};
+        if (stamp.loaded) {
+            return stamp;
+        }
+        stamp.loaded = true;
+        stamp.binary_id = current_binary_identity();
+        if (!stamp.binary_id.valid) {
+            return stamp;
+        }
+
+        std::ifstream in(embedded_filter_stamp_path());
+        if (!in.is_open()) {
+            return stamp;
+        }
+
+        std::string header;
+        if (!std::getline(in, header)) {
+            return stamp;
+        }
+
+        std::istringstream iss(header);
+        std::string tag;
+        BinaryIdentity file_id{};
+        if (!(iss >> tag >> file_id.dev >> file_id.ino >> file_id.size >> file_id.mtime_sec >> file_id.mtime_nsec)
+            || tag != "v1") {
+            return stamp;
+        }
+        file_id.valid = true;
+        if (file_id != stamp.binary_id) {
+            return stamp;
+        }
+
+        std::string line;
+        while (std::getline(in, line)) {
+            if (!line.empty()) {
+                stamp.verified_keys.insert(std::move(line));
+            }
+        }
+        return stamp;
+    }
+
+    bool
+    embedded_filter_is_verified(orion::ProfileId profile_id, const std::string& filter_name)
+    {
+        const auto& stamp = embedded_filter_stamp();
+        if (!stamp.binary_id.valid) {
+            return false;
+        }
+        return stamp.verified_keys.contains(make_embedded_filter_stamp_key(profile_id, filter_name));
+    }
+
+    void
+    embedded_filter_mark_verified(orion::ProfileId profile_id, const std::string& filter_name)
+    {
+        auto& stamp = embedded_filter_stamp();
+        if (!stamp.binary_id.valid) {
+            return;
+        }
+        if (filter_name.find('\n') != std::string::npos || filter_name.find('\r') != std::string::npos) {
+            return;
+        }
+        if (stamp.verified_keys.insert(make_embedded_filter_stamp_key(profile_id, filter_name)).second) {
+            stamp.dirty = true;
+        }
+    }
+
+    void
+    flush_embedded_filter_stamp_if_dirty()
+    {
+        auto& stamp = embedded_filter_stamp();
+        if (!stamp.dirty || !stamp.binary_id.valid) {
+            return;
+        }
+
+        const std::filesystem::path target_path = embedded_filter_stamp_path();
+        const std::filesystem::path parent_dir = target_path.parent_path();
+        if (g_mkdir_with_parents(parent_dir.c_str(), 0700) != 0) {
+            return;
+        }
+
+        std::ostringstream oss;
+        oss << "v1 "
+            << stamp.binary_id.dev << ' '
+            << stamp.binary_id.ino << ' '
+            << stamp.binary_id.size << ' '
+            << stamp.binary_id.mtime_sec << ' '
+            << stamp.binary_id.mtime_nsec << '\n';
+        for (const std::string& key : stamp.verified_keys) {
+            oss << key << '\n';
+        }
+        const std::string payload = oss.str();
+
+        const std::filesystem::path tmp_path =
+            target_path.string() + ".tmp." + std::to_string(static_cast<long>(getpid()));
+        const int fd = open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+        if (fd < 0) {
+            return;
+        }
+
+        bool write_ok = true;
+        size_t written = 0;
+        while (written < payload.size()) {
+            const ssize_t n = write(fd, payload.data() + written, payload.size() - written);
+            if (n < 0) {
+                if (errno == EINTR) {
+                    continue;
+                }
+                write_ok = false;
+                break;
+            }
+            written += static_cast<size_t>(n);
+        }
+
+        if (close(fd) != 0) {
+            write_ok = false;
+        }
+
+        if (!write_ok || std::rename(tmp_path.c_str(), target_path.c_str()) != 0) {
+            unlink(tmp_path.c_str());
+            return;
+        }
+
+        stamp.dirty = false;
+    }
+
     struct SetupFilterListsState {
         size_t remaining{};
         std::function<void()> completion{};
@@ -505,6 +692,7 @@ namespace {
         finish_one()
         {
             if (remaining == 0 || --remaining != 0) return;
+            flush_embedded_filter_stamp_if_dirty();
 #if defined(__GLIBC__)
             malloc_trim(0);
 #endif
@@ -516,6 +704,7 @@ namespace {
         {
             if (remaining == 0) return;
             remaining = 0;
+            flush_embedded_filter_stamp_if_dirty();
 #if defined(__GLIBC__)
             malloc_trim(0);
 #endif
@@ -528,6 +717,7 @@ namespace {
         std::chrono::steady_clock::time_point started_at;
         std::weak_ptr<orion::bridge::ProfileWorld> profile_world{};
         bool is_website_specific{};
+        bool is_embedded_resource{};
         int64_t position{};
         std::string url;
         std::string display_name;
@@ -612,12 +802,13 @@ filter_store_save_ready_cb(GObject* source_object, GAsyncResult* result, gpointe
     };
 
     bool is_website_specific = save_data->is_website_specific;
+    bool is_embedded_resource = save_data->is_embedded_resource;
 
     webkit_user_content_filter_ref(content_filter);
 
     std::weak_ptr<orion::bridge::ProfileWorld> weak_profile_world = profile_world;
     global_core_api->create_or_update_filter_list(query,
-    [weak_profile_world,name,content_filter,started_at,query,is_website_specific,profile_id,
+    [weak_profile_world,name,content_filter,started_at,query,is_website_specific,is_embedded_resource,profile_id,
      completion=std::move(completion)](orion::CreateFilterListReply reply) mutable {
         defer([content_filter]{ webkit_user_content_filter_unref(content_filter); });
         defer([&completion] {
@@ -626,6 +817,10 @@ filter_store_save_ready_cb(GObject* source_object, GAsyncResult* result, gpointe
         auto profile_world = weak_profile_world.lock();
         if (!profile_world) return;
         VERIFY_LOG(reply.err);
+        if (!reply.err && is_embedded_resource) {
+            embedded_filter_mark_verified(profile_id, name);
+            flush_embedded_filter_stamp_if_dirty();
+        }
         auto factory_owner = web_view_factory_for(*profile_world);
         auto* webview_factory = factory_owner.get();
         if(!webview_factory) return;
@@ -1078,6 +1273,23 @@ filter_list_process_metadata(const ProcessMetadataQuery& query)
         return;
     }
 
+    const bool is_embedded_resource = !metadata.resource_path.empty() && metadata.json_data.empty();
+    const bool is_saved = std::find(
+        query.saved_ids.begin(), query.saved_ids.end(), metadata.name) != query.saved_ids.end();
+
+    if (is_embedded_resource
+        && !query.force_update
+        && db_filter_list != db_filter_lists.end()
+        && is_saved
+        && embedded_filter_is_verified(webview_factory->profile_id(), metadata.name)) {
+        orion::log_verbose(
+            "filter_lists: binary-identity fast-path hit, skipping resource load and sha256: name='%s'",
+            metadata.name.c_str()
+        );
+        query.state->finish_one();
+        return;
+    }
+
     gchar* raw_data = NULL;
 
     if (!metadata.resource_path.empty()) {
@@ -1100,8 +1312,6 @@ filter_list_process_metadata(const ProcessMetadataQuery& query)
         : metadata.json_data;
     std::string content_hash = orion::crypto::sha256_str(content_to_hash);
 
-    const bool is_saved = std::find(
-        query.saved_ids.begin(), query.saved_ids.end(), metadata.name) != query.saved_ids.end();
     if (query.force_update
         && db_filter_list != db_filter_lists.end()
         && db_filter_list->second.content_hash == content_hash
@@ -1176,7 +1386,10 @@ filter_list_process_metadata(const ProcessMetadataQuery& query)
             content_hash);
         if (!query.force_update && !should_update) {
             // Check webkit filter store
-            if (std::find(query.saved_ids.begin(), query.saved_ids.end(), metadata.name) != query.saved_ids.end()) {
+            if (is_saved) {
+                if (is_embedded_resource) {
+                    embedded_filter_mark_verified(webview_factory->profile_id(), metadata.name);
+                }
                 orion::log_verbose(
                     "filter_lists: filter list already installed in same or newer version: name='%s' db_version='%s' content_version='%s'",
                     metadata.name.c_str(),
@@ -1336,6 +1549,7 @@ filter_list_process_metadata(const ProcessMetadataQuery& query)
             .started_at = std::chrono::steady_clock::now(), // measure webkit save separately
             .profile_world = profile_world,
             .is_website_specific = metadata.is_website_specific,
+            .is_embedded_resource = !metadata.resource_path.empty() && metadata.json_data.empty(),
             .position = metadata.position,
             .url = metadata.url,
             .display_name = metadata.display_name,

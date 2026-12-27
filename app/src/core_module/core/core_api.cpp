@@ -292,10 +292,26 @@ CoreApi::start_run_loop()
 void
 CoreApi::prepare_run_loop()
 {
-    m_history_cleanup->start();
-    m_favicon_cleanup->start();
-    m_download_cleanup->start();
-    m_filter_list_update->start();
+    // Stagger background cleanup and filter-list update services so startup and
+    // initial tab hydration run uncontested without colliding SQLite/disk writes.
+    // Each service applies an additional 5 s internal initial delay on start(),
+    // giving effective first-run delays of 60 s, 120 s, 180 s, and 240 s.
+    auto stagger_start = [](auto weak_service, std::chrono::milliseconds delay, const char* name) {
+        dispatch(
+            on_main_thread(),
+            after(delay),
+            [weak = std::move(weak_service)]() {
+                if (auto service = weak.lock()) {
+                    service->start();
+                }
+            },
+            name);
+    };
+
+    stagger_start(std::weak_ptr<HistoryCleanupService>(m_history_cleanup), std::chrono::seconds(55), "history_cleanup_start");
+    stagger_start(std::weak_ptr<FaviconCleanupService>(m_favicon_cleanup), std::chrono::seconds(115), "favicon_cleanup_start");
+    stagger_start(std::weak_ptr<DownloadCleanupService>(m_download_cleanup), std::chrono::seconds(175), "download_cleanup_start");
+    stagger_start(std::weak_ptr<FilterListUpdateService>(m_filter_list_update), std::chrono::seconds(235), "filter_list_update_start");
     // Caller drives the loop via tls_run_loop()->pump().
 }
 

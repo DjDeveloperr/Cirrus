@@ -4271,9 +4271,6 @@ orion_webview_constructed(GObject* object)
     webkit_settings_set_enable_webrtc(settings, TRUE);   // often needed too
     // Ensure WebKit Back-Forward Cache (BFCache) is enabled for instant back/forward
     webkit_settings_set_enable_page_cache(settings, TRUE);
-    if (WebKitWebContext* ctx = webkit_web_view_get_context(WEBKIT_WEB_VIEW(self))) {
-        webkit_web_context_set_cache_model(ctx, WEBKIT_CACHE_MODEL_WEB_BROWSER);
-    }
 
     // Match WebKitGTK tile compositor backing color to theme/page (prevents white flashes
     // on un-rasterized tiles during ultra-fast 240 Hz scrolling on dark pages like X.com).

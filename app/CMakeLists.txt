@@ -39,6 +39,7 @@ add_executable(${APPLICATION_COMMAND}
   src/accel/accel.cpp
   src/util/adaptive_refresh.cpp
   src/util/adaptive_refresh_gtk.cpp
+  src/util/power_efficiency.cpp
   src/util/apple_silicon.cpp
   src/util/action_util.cpp
   src/util/dialog_util.cpp
@@ -862,4 +863,25 @@ if(DEW_BUILD_TESTS)
         z
     )
     add_test(NAME cirrus_security_hardening_tests COMMAND cirrus_security_hardening_tests)
+
+    add_executable(cirrus_power_efficiency_tests
+        tests/power_efficiency_tests.cpp
+        src/util/power_efficiency.cpp
+        src/util/adaptive_refresh.cpp
+    )
+    target_include_directories(cirrus_power_efficiency_tests PRIVATE src)
+    set_property(TARGET cirrus_power_efficiency_tests PROPERTY CXX_STANDARD 20)
+    target_compile_options(cirrus_power_efficiency_tests PRIVATE
+        -Wall
+        -Wextra
+        -Wpedantic
+        -Werror
+        -Wno-unused-parameter
+        -fno-exceptions
+    )
+    target_link_libraries(cirrus_power_efficiency_tests PRIVATE
+        PkgConfig::GTK4
+        PkgConfig::LIBDRM
+    )
+    add_test(NAME cirrus_power_efficiency_tests COMMAND cirrus_power_efficiency_tests)
 endif()

@@ -71,6 +71,8 @@
 #include "util/file_util.h"
 #include "util/cookies_util.h"
 #include "util/apple_silicon.h"
+#include "util/power_efficiency.h"
+#include "util/mpris_service.h"
 
 
 namespace WebExtensions {
@@ -3043,10 +3045,167 @@ create_memory_pressure_settings(bool is_network_process)
     webkit_memory_pressure_settings_set_conservative_threshold(settings.get(), conservative_threshold);
     // Disable hard kills so active user tabs are never abruptly terminated unless the kernel OOMs.
     webkit_memory_pressure_settings_set_kill_threshold(settings.get(), 0.0);
-    // 15s poll interval balances prompt memory reclamation with low idle wakeup overhead.
-    webkit_memory_pressure_settings_set_poll_interval(settings.get(), 15.0);
+    // 30s poll interval halves background WebProcess/NetworkProcess memory-pressure wakeups.
+    webkit_memory_pressure_settings_set_poll_interval(settings.get(), 30.0);
     return settings;
 }
+
+namespace {
+
+struct CachedPowerFeatures {
+    WebKitFeature* prefer_near_60fps = nullptr;
+    WebKitFeature* force_webgl_low_power = nullptr;
+    WebKitFeature* interrupt_video_on_visibility_change = nullptr;
+    WebKitFeature* require_gesture_to_load_video = nullptr;
+};
+
+const CachedPowerFeatures&
+cached_power_features()
+{
+    static const CachedPowerFeatures features = [] {
+        CachedPowerFeatures result{};
+        if (WebKitFeatureList* list = webkit_settings_get_all_features()) {
+            const gsize count = webkit_feature_list_get_length(list);
+            for (gsize i = 0; i < count; ++i) {
+                WebKitFeature* feat = webkit_feature_list_get(list, i);
+                if (!feat) {
+                    continue;
+                }
+                const char* id = webkit_feature_get_identifier(feat);
+                if (g_strcmp0(id, "PreferPageRenderingUpdatesNear60FPS") == 0) {
+                    result.prefer_near_60fps = webkit_feature_ref(feat);
+                } else if (g_strcmp0(id, "ForceWebGLUsesLowPower") == 0) {
+                    result.force_webgl_low_power = webkit_feature_ref(feat);
+                } else if (g_strcmp0(id, "InterruptVideoOnPageVisibilityChange") == 0) {
+                    result.interrupt_video_on_visibility_change = webkit_feature_ref(feat);
+                } else if (g_strcmp0(id, "RequiresUserGestureToLoadVideo") == 0) {
+                    result.require_gesture_to_load_video = webkit_feature_ref(feat);
+                }
+            }
+            webkit_feature_list_unref(list);
+        }
+        return result;
+    }();
+    return features;
+}
+
+void
+apply_power_state_to_settings(WebKitSettings* settings, const cirrus::power::PowerState& state)
+{
+    if (!settings) {
+        return;
+    }
+    const auto& feats = cached_power_features();
+    const gboolean save_power = state.should_save_power() ? TRUE : FALSE;
+    const gboolean aggressive = state.is_aggressive() ? TRUE : FALSE;
+
+    if (feats.prefer_near_60fps) {
+        webkit_settings_set_feature_enabled(settings, feats.prefer_near_60fps, save_power);
+    }
+    if (feats.force_webgl_low_power) {
+        webkit_settings_set_feature_enabled(settings, feats.force_webgl_low_power, save_power);
+    }
+    if (feats.interrupt_video_on_visibility_change) {
+        webkit_settings_set_feature_enabled(settings, feats.interrupt_video_on_visibility_change, save_power);
+    }
+    if (feats.require_gesture_to_load_video) {
+        webkit_settings_set_feature_enabled(settings, feats.require_gesture_to_load_video, aggressive);
+    }
+}
+
+void
+apply_power_state_to_context(WebKitWebContext* context, const cirrus::power::PowerState& state)
+{
+    if (!context) {
+        return;
+    }
+    webkit_web_context_set_cache_model(
+        context,
+        state.is_aggressive()
+            ? WEBKIT_CACHE_MODEL_DOCUMENT_BROWSER
+            : WEBKIT_CACHE_MODEL_WEB_BROWSER);
+}
+
+struct PowerTrackedRegistry {
+    std::vector<WebKitSettings*> foreground_settings;
+    std::vector<WebKitWebContext*> web_contexts;
+    cirrus::power::ListenerId listener_id = 0;
+};
+
+PowerTrackedRegistry&
+power_tracked_registry()
+{
+    static auto* instance = new PowerTrackedRegistry();
+    return *instance;
+}
+
+void
+ensure_power_listener_registered()
+{
+    auto& reg = power_tracked_registry();
+    if (reg.listener_id != 0) {
+        return;
+    }
+    reg.listener_id = cirrus::power::subscribe([](const cirrus::power::PowerState& state) {
+        auto& r = power_tracked_registry();
+        for (WebKitSettings* settings : r.foreground_settings) {
+            apply_power_state_to_settings(settings, state);
+        }
+        for (WebKitWebContext* context : r.web_contexts) {
+            apply_power_state_to_context(context, state);
+        }
+    });
+}
+
+void
+on_tracked_settings_finalized(gpointer, GObject* where_the_object_was)
+{
+    auto& reg = power_tracked_registry();
+    std::erase(reg.foreground_settings, reinterpret_cast<WebKitSettings*>(where_the_object_was));
+}
+
+void
+on_tracked_context_finalized(gpointer, GObject* where_the_object_was)
+{
+    auto& reg = power_tracked_registry();
+    std::erase(reg.web_contexts, reinterpret_cast<WebKitWebContext*>(where_the_object_was));
+}
+
+void
+track_foreground_settings(WebKitSettings* settings)
+{
+    if (!settings) {
+        return;
+    }
+    ensure_power_listener_registered();
+    apply_power_state_to_settings(settings, cirrus::power::current_state());
+
+    auto& reg = power_tracked_registry();
+    if (std::find(reg.foreground_settings.begin(), reg.foreground_settings.end(), settings) ==
+        reg.foreground_settings.end()) {
+        reg.foreground_settings.push_back(settings);
+        g_object_weak_ref(G_OBJECT(settings), on_tracked_settings_finalized, nullptr);
+    }
+}
+
+void
+track_web_context(WebKitWebContext* context)
+{
+    if (!context) {
+        return;
+    }
+    ensure_power_listener_registered();
+    apply_power_state_to_context(context, cirrus::power::current_state());
+
+    auto& reg = power_tracked_registry();
+    if (std::find(reg.web_contexts.begin(), reg.web_contexts.end(), context) ==
+        reg.web_contexts.end()) {
+        reg.web_contexts.push_back(context);
+        g_object_weak_ref(G_OBJECT(context), on_tracked_context_finalized, nullptr);
+    }
+}
+
+} // namespace
 
 WebKitWebContext*
 WebExtensionWebViewFactoryImpl::sync_web_context()
@@ -3058,7 +3217,7 @@ WebExtensionWebViewFactoryImpl::sync_web_context()
             "memory-pressure-settings", web_memory_pressure.get(),
             NULL
         )));
-        webkit_web_context_set_cache_model(m_context.get(), WEBKIT_CACHE_MODEL_WEB_BROWSER);
+        track_web_context(m_context.get());
         if (const char* fc_file = std::getenv("FONTCONFIG_FILE"); fc_file && fc_file[0] != '\0') {
             webkit_web_context_add_path_to_sandbox(m_context.get(), fc_file, TRUE);
         }
@@ -3246,12 +3405,16 @@ WebExtensionWebViewFactoryImpl::sync_web_view_common(WebViewRef related_view, bo
         //NOTE: specific known good user agent that avoids issues with cloudflare turnstile (https://www.scholarshipscanada.com/News/9/1415/Scholar-News) and also claude.ai
         //at time of writing, the "Ubuntu" substring seems to be freely replaceable while still passing these checks
         "user-agent", "Mozilla/5.0 (X11; Ubuntu; Linux x86_64) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/60.5 Safari/605.1.15",
-        // Keep GPU compositing, 2D canvas, bfcache, and media/WebGL/WebRTC explicitly enabled.
-        "hardware-acceleration-policy", WEBKIT_HARDWARE_ACCELERATION_POLICY_ALWAYS,
-        "enable-2d-canvas-acceleration", TRUE,
-        "enable-page-cache", TRUE,
-        "enable-smooth-scrolling", TRUE,
-        "enable-webgl", TRUE,
+        // Keep GPU compositing, 2D canvas, bfcache, and media/WebGL/WebRTC explicitly enabled
+        // for foreground views; disable GPU/EGL/WebGL/2D-canvas/bfcache for invisible extension
+        // background views to avoid unnecessary VRAM and GPU context allocation.
+        "hardware-acceleration-policy", is_background_view
+            ? WEBKIT_HARDWARE_ACCELERATION_POLICY_NEVER
+            : WEBKIT_HARDWARE_ACCELERATION_POLICY_ALWAYS,
+        "enable-2d-canvas-acceleration", is_background_view ? FALSE : TRUE,
+        "enable-page-cache", is_background_view ? FALSE : TRUE,
+        "enable-smooth-scrolling", is_background_view ? FALSE : TRUE,
+        "enable-webgl", is_background_view ? FALSE : TRUE,
         "enable-webrtc", TRUE,
         "enable-mediasource", TRUE,
         "enable-webaudio", TRUE,
@@ -3268,36 +3431,43 @@ WebExtensionWebViewFactoryImpl::sync_web_view_common(WebViewRef related_view, bo
     webkit_settings_set_serif_font_family(settings, "serif");
     webkit_settings_set_monospace_font_family(settings, monospace_font.c_str());
 
-    if (WebKitFeatureList* features = webkit_settings_get_all_features()) {
-        const gsize feature_count = webkit_feature_list_get_length(features);
-        auto set_feature = [&](const char* id, gboolean enabled) {
-            for (gsize i = 0; i < feature_count; ++i) {
-                WebKitFeature* feat = webkit_feature_list_get(features, i);
-                if (feat && g_strcmp0(webkit_feature_get_identifier(feat), id) == 0) {
-                    webkit_settings_set_feature_enabled(settings, feat, enabled);
-                    break;
+    if (!is_background_view) {
+        if (WebKitFeatureList* features = webkit_settings_get_all_features()) {
+            const gsize feature_count = webkit_feature_list_get_length(features);
+            auto set_feature = [&](const char* id, gboolean enabled) {
+                for (gsize i = 0; i < feature_count; ++i) {
+                    WebKitFeature* feat = webkit_feature_list_get(features, i);
+                    if (feat && g_strcmp0(webkit_feature_get_identifier(feat), id) == 0) {
+                        webkit_settings_set_feature_enabled(settings, feat, enabled);
+                        break;
+                    }
                 }
-            }
-        };
+            };
 
-        // Unlock full 120Hz ProMotion / 240Hz VRR rendering instead of 60fps cap.
-        set_feature("PreferPageRenderingUpdatesNear60FPS", FALSE);
-        // Enable off-main-thread WebGL, Display P3 wide-gamut 2D Canvas, and GPU fixed-position layers.
-        set_feature("AllowWebGLInWorkers", TRUE);
-        set_feature("CanvasColorSpace", TRUE);
-        set_feature("AcceleratedCompositingForFixedPosition", TRUE);
+            // Always-on WebKitGTK 2.54.3 power features: progressive background DOM timer
+            // throttling and dropping near-suspended process assertions after grace delay.
+            set_feature("HiddenPageDOMTimerThrottlingAutoIncreases", TRUE);
+            set_feature("ShouldDropNearSuspendedAssertionAfterDelay", TRUE);
+            // Enable off-main-thread WebGL and Display P3 wide-gamut 2D Canvas.
+            set_feature("AllowWebGLInWorkers", TRUE);
+            set_feature("CanvasColorSpace", TRUE);
 
-        // Apple Silicon Linux hardware features (Liquid Retina XDR HDR + AVD HW codec path):
-        const auto& apple = cirrus::apple_silicon::detect_profile();
-        if (apple.is_apple_silicon) {
-            if (apple.has_apple_dcp) {
-                set_feature("SupportHDRDisplay", TRUE);
-                set_feature("SupportHDRCompositorTonemapping", TRUE);
+            // Apple Silicon Linux hardware features (Liquid Retina XDR HDR + AVD HW codec path):
+            const auto& apple = cirrus::apple_silicon::detect_profile();
+            if (apple.is_apple_silicon) {
+                if (apple.has_apple_dcp) {
+                    set_feature("SupportHDRDisplay", TRUE);
+                    set_feature("SupportHDRCompositorTonemapping", TRUE);
+                }
+                set_feature("AllowMediaContentTypesRequiringHardwareSupportAsFallback", TRUE);
             }
-            set_feature("AllowMediaContentTypesRequiringHardwareSupportAsFallback", TRUE);
+
+            webkit_feature_list_unref(features);
         }
 
-        webkit_feature_list_unref(features);
+        // Apply dynamic power-state features (60fps cap, low-power WebGL, visibility video
+        // interruption, gesture-to-load video) and subscribe for live AC/battery/LPM updates.
+        track_foreground_settings(settings);
     }
 
     WebKitUserContentManager* user_content_manager = webkit_user_content_manager_new();
@@ -3348,6 +3518,14 @@ WebExtensionWebViewFactoryImpl::sync_web_view_common(WebViewRef related_view, bo
             G_OBJECT(orion_webkit_webview),
             "orion-extension-view-kind",
             const_cast<char*>("background"));
+    } else {
+        g_signal_connect(
+            orion_webkit_webview,
+            "notify::is-playing-audio",
+            G_CALLBACK(+[](GObject* obj, GParamSpec*, gpointer) {
+                dew_mpris_on_webview_audio_changed(obj);
+            }),
+            nullptr);
     }
     if(related_view) {
         const gchar* opener_uri = webkit_web_view_get_uri(WEBKIT_WEB_VIEW(related_view.get()));

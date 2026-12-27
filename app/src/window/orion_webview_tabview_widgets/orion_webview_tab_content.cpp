@@ -1,6 +1,8 @@
 #define ENABLE_VERBOSE_LOGS 0
 
 #include <gtk/gtk.h>
+#include <gdk-pixbuf/gdk-pixbuf.h>
+#include <algorithm>
 #include <cerrno>
 #include <cmath>
 #include <cstdio>
@@ -34,6 +36,7 @@
 #include "util/jsc_util.h"
 #include "util/text_util.h"
 #include "util/uri_util.h"
+#include "util/mpris_service.h"
 
 #include "data_item/back_forward_list.h"
 
@@ -474,67 +477,211 @@ evaluate_edit_text_on_page_script(OrionWebviewTabContent* self, bool enable)
 }
 
 #if defined(ENABLE_WEBKIT) && ENABLE_WEBKIT
+static constexpr int kMaxTabSnapshotWidth = 360;
+
+struct SnapshotEncodeInput
+{
+    GBytes* pixel_bytes;
+    int width;
+    int height;
+    gsize stride;
+};
+
+static void
+destroy_snapshot_encode_input(gpointer p)
+{
+    auto* in = static_cast<SnapshotEncodeInput*>(p);
+    if (in->pixel_bytes)
+    {
+        g_bytes_unref(in->pixel_bytes);
+    }
+    delete in;
+}
+
+static void
+unref_gbytes_destroy(gpointer p)
+{
+    if (p)
+    {
+        g_bytes_unref(static_cast<GBytes*>(p));
+    }
+}
+
+static void
+encode_snapshot_png_thread_func(
+    GTask* task,
+    gpointer /*source_object*/,
+    gpointer task_data,
+    GCancellable* /*cancellable*/)
+{
+    auto* in = static_cast<SnapshotEncodeInput*>(task_data);
+    if (!in || !in->pixel_bytes || in->width <= 0 || in->height <= 0 || in->stride == 0)
+    {
+        g_task_return_pointer(task, nullptr, nullptr);
+        return;
+    }
+
+    GdkPixbuf* pixbuf = gdk_pixbuf_new_from_bytes(
+        in->pixel_bytes,
+        GDK_COLORSPACE_RGB,
+        TRUE,
+        8,
+        in->width,
+        in->height,
+        static_cast<int>(in->stride));
+    if (!pixbuf)
+    {
+        g_task_return_pointer(task, nullptr, nullptr);
+        return;
+    }
+
+    if (in->width > kMaxTabSnapshotWidth)
+    {
+        const double scale = static_cast<double>(kMaxTabSnapshotWidth) / static_cast<double>(in->width);
+        const int dst_h = std::max(1, static_cast<int>(std::lround(static_cast<double>(in->height) * scale)));
+        GdkPixbuf* scaled = gdk_pixbuf_scale_simple(pixbuf, kMaxTabSnapshotWidth, dst_h, GDK_INTERP_BILINEAR);
+        g_object_unref(pixbuf);
+        if (!scaled)
+        {
+            g_task_return_pointer(task, nullptr, nullptr);
+            return;
+        }
+        pixbuf = scaled;
+    }
+
+    gchar* png_buf = nullptr;
+    gsize png_len = 0;
+    GError* err = nullptr;
+    if (gdk_pixbuf_save_to_buffer(pixbuf, &png_buf, &png_len, "png", &err, static_cast<char*>(nullptr)))
+    {
+        GBytes* png_bytes = g_bytes_new_take(png_buf, png_len);
+        g_task_return_pointer(task, png_bytes, unref_gbytes_destroy);
+    }
+    else
+    {
+        g_clear_error(&err);
+        g_task_return_pointer(task, nullptr, nullptr);
+    }
+    g_object_unref(pixbuf);
+}
+
+static void
+on_snapshot_png_encoded(GObject* /*source_object*/, GAsyncResult* result, gpointer user_data)
+{
+    SnapshotData* data = static_cast<SnapshotData*>(user_data);
+    defer([data]{ delete data; });
+
+    GBytes* bytes = static_cast<GBytes*>(g_task_propagate_pointer(G_TASK(result), nullptr));
+    if (!bytes)
+    {
+        return;
+    }
+    defer([bytes]{ g_bytes_unref(bytes); });
+
+    orion::log_verbose("on_snapshot_png_encoded: snapshot size=%zu bytes", g_bytes_get_size(bytes));
+    data->cb(bytes, data->content_weak);
+}
+
 static void
 webkit_web_view_snapshot_finished_cb(GObject* web_view, GAsyncResult* result, gpointer user_data)
 {
     SnapshotData* data = static_cast<SnapshotData*>(user_data);
-    defer([data]{ delete data; });
+    bool transferred_data = false;
+    defer([data, &transferred_data]{ if (!transferred_data) delete data; });
 
     WebKitWebView* self = WEBKIT_WEB_VIEW(web_view);
 
     GdkTexture* texture = NULL;
     {
         GError* error = NULL;
-        // TODO: this does not work reliably at the moment, some tabs/webpages result in
-        // "There was an error creating the snapshot" error. This could probably by worked
-        // around by offscreen rendering using a realized (but not visible) GtkWindow (not
-        // GtkOffscreenWindow because it is not part of GTK4 anymore).
         texture = webkit_web_view_get_snapshot_finish(self, result, &error);
         if (error) {
             defer([error]{ g_error_free(error); });
             orion::log_verbose("webkit_web_view_snapshot_finished_cb: failed to get snapshot: %s", error->message);
-            data->cb(NULL, data->content_weak);
             return;
         }
     }
-    defer([texture]{ g_object_unref(texture); });
+    if (!texture)
+    {
+        return;
+    }
+    defer([&texture]{ if (texture) g_object_unref(texture); });
 
-    GBytes* bytes = gdk_texture_save_to_png_bytes(texture);
-    data->cb(bytes, data->content_weak);
-    if(!bytes) return;
-    defer([bytes]{ g_bytes_unref(bytes); });
+    auto content_strong = data->content_weak.lock();
+    if (!content_strong)
+    {
+        return;
+    }
+    OrionWebviewTabContent* content = ORION_WEBVIEW_TAB_CONTENT(content_strong.get());
 
-    orion::log_verbose("webkit_web_view_snapshot_finished_cb: snapshot size=%zu bytes", g_bytes_get_size(bytes));
+    const int src_w = gdk_texture_get_width(texture);
+    const int src_h = gdk_texture_get_height(texture);
+    if (src_w <= 0 || src_h <= 0)
+    {
+        return;
+    }
+
+    // Fast GPU downscale on the main thread (keeps download ~280 KB instead of 32 MB on 4K displays).
+    // If no renderer is attached (e.g. unmapped tab), worker thread falls back to CPU downscale.
+    if (src_w > kMaxTabSnapshotWidth)
+    {
+        GtkNative* native = gtk_widget_get_native(GTK_WIDGET(content));
+        GskRenderer* renderer = native ? gtk_native_get_renderer(native) : nullptr;
+        if (renderer)
+        {
+            const float scale = static_cast<float>(kMaxTabSnapshotWidth) / static_cast<float>(src_w);
+            const float dst_w = static_cast<float>(kMaxTabSnapshotWidth);
+            const float dst_h = std::max(1.0f, std::round(static_cast<float>(src_h) * scale));
+            const graphene_rect_t bounds = GRAPHENE_RECT_INIT(0.0f, 0.0f, dst_w, dst_h);
+
+            GtkSnapshot* snap = gtk_snapshot_new();
+            gtk_snapshot_append_scaled_texture(snap, texture, GSK_SCALING_FILTER_TRILINEAR, &bounds);
+            if (GskRenderNode* node = gtk_snapshot_free_to_node(snap))
+            {
+                GdkTexture* scaled = gsk_renderer_render_texture(renderer, node, &bounds);
+                gsk_render_node_unref(node);
+                if (scaled)
+                {
+                    g_object_unref(texture);
+                    texture = scaled;
+                }
+            }
+        }
+    }
+
+    GdkTextureDownloader* downloader = gdk_texture_downloader_new(texture);
+    gdk_texture_downloader_set_format(downloader, GDK_MEMORY_R8G8B8A8);
+    gsize stride = 0;
+    GBytes* pixel_bytes = gdk_texture_downloader_download_bytes(downloader, &stride);
+    gdk_texture_downloader_free(downloader);
+
+    const int dl_w = gdk_texture_get_width(texture);
+    const int dl_h = gdk_texture_get_height(texture);
+    if (!pixel_bytes || dl_w <= 0 || dl_h <= 0 || stride == 0)
+    {
+        if (pixel_bytes) g_bytes_unref(pixel_bytes);
+        return;
+    }
+
+    auto* input = new SnapshotEncodeInput{
+        .pixel_bytes = pixel_bytes,
+        .width = dl_w,
+        .height = dl_h,
+        .stride = stride,
+    };
+
+    transferred_data = true;
+    GTask* task = g_task_new(nullptr, nullptr, on_snapshot_png_encoded, data);
+    g_task_set_task_data(task, input, destroy_snapshot_encode_input);
+    g_task_run_in_thread(task, encode_snapshot_png_thread_func);
+    g_object_unref(task);
 }
 
 static void
-snapshot_cb(GBytes* buffer, orion::gtk::WeakRefWrapper content_weak)
+persist_tab_metadata_and_session_state(OrionWebviewTabContent* content)
 {
-    auto content_strong = content_weak.lock();
-    if (!content_strong) return;
-    auto content = ORION_WEBVIEW_TAB_CONTENT(content_strong.get());
+    if (!content) return;
 
-    GtkRoot* root = gtk_widget_get_root(GTK_WIDGET(content));
-    if (!root) {
-        orion::log_verbose("snapshot_cb: tab content not yet parented to a window, skipping");
-        return;
-    }
-    MainWindow* main_window = MAIN_WINDOW(root);
-
-    std::vector<uint8_t> snapshot_data{};
-    if(buffer)
-    {
-        gsize size;
-        gconstpointer data = g_bytes_get_data(buffer, &size);
-        snapshot_data.assign(static_cast<const uint8_t*>(data), static_cast<const uint8_t*>(data)+size);
-    }
-    else {
-        orion::log_verbose("snapshot_cb: no snapshot data received");
-    }
-    if(!snapshot_data.size())
-    {
-        return;
-    }
     orion::UpdateTabQuery tab_query{};
     tab_query.id = content->id;
     std::string current_uri = orion_webview_tab_content_get_uri(content).uri();
@@ -549,10 +696,8 @@ snapshot_cb(GBytes* buffer, orion::gtk::WeakRefWrapper content_weak)
     tab_query.back_forward_list_index = content->current_back_forward_index;
     tab_query.update_webkit_back_forward_list_index = true;
     tab_query.webkit_back_forward_list_index = content->webview_current_back_forward_index;
-    tab_query.update_merged_back_forward_list_length = content->back_forward_list_len;
+    tab_query.update_merged_back_forward_list_length = (content->back_forward_list_len != 0);
     tab_query.merged_back_forward_list_length = content->back_forward_list_len;
-    tab_query.update_snapshot_image = true;
-    tab_query.snapshot_image = std::move(snapshot_data);
 
     if (content->content_webview)
     {
@@ -575,7 +720,8 @@ snapshot_cb(GBytes* buffer, orion::gtk::WeakRefWrapper content_weak)
         }
     }
 
-
+    GtkRoot* root = gtk_widget_get_root(GTK_WIDGET(content));
+    MainWindow* main_window = (root && MAIN_IS_WINDOW(root)) ? MAIN_WINDOW(root) : nullptr;
     orion::gtk::WeakRefWrapper main_window_weak(main_window);
 
     global_core_api->update_tab(tab_query, [main_window_weak](orion::Error err){
@@ -583,37 +729,63 @@ snapshot_cb(GBytes* buffer, orion::gtk::WeakRefWrapper content_weak)
 
         auto main_window_strong = main_window_weak.lock();
         if (!main_window_strong) return;
-        MainWindow* main_window = MAIN_WINDOW(main_window_strong.get());
-        
+        MainWindow* mw = MAIN_WINDOW(main_window_strong.get());
+
         // Refresh bookmarked state of the current web page
-        main_window_refresh_bookmark_icon(main_window);
+        main_window_refresh_bookmark_icon(mw);
     });
-
-
-    // NOTE: This could technically leave the tab in an inconsistent state if the application tries to exit
-    // during as no new actions can be queued by main thread
-    // it would probably be best to either save back forward list incrementally or implement backend functionality
-    // that also saves back forward list entries in the same transaction as the tab update
 
     orion::DeleteTabBackForwardListEntriesQuery query{};
     query.start_webkit_index = 0;
     query.tab_id = content->id;
-    
+
     global_core_api->delete_tab_back_forward_list_entries(query,
-    [back_forward_list=content->custom_uris_back_forward_list](orion::Error err){
+    [back_forward_list = content->custom_uris_back_forward_list](orion::Error err){
         VERIFY_LOG(err);
 
-        for(orion::TabBackForwardListEntryDto entry : back_forward_list)
+        for (orion::TabBackForwardListEntryDto entry : back_forward_list)
         {
-            orion::CreateTabBackForwardListEntryQuery query{};
-            query.tab_id = entry.tab_id;
-            query.uri = entry.uri;
-            query.webkit_index = entry.webkit_index;
-            global_core_api->create_tab_back_forward_list_entry(query,
+            orion::CreateTabBackForwardListEntryQuery entry_query{};
+            entry_query.tab_id = entry.tab_id;
+            entry_query.uri = entry.uri;
+            entry_query.webkit_index = entry.webkit_index;
+            global_core_api->create_tab_back_forward_list_entry(entry_query,
             [](orion::CreateTabBackForwardListEntryReply reply){
                 VERIFY_LOG(reply.err);
             });
         }
+    });
+}
+
+static void
+snapshot_cb(GBytes* buffer, orion::gtk::WeakRefWrapper content_weak)
+{
+    auto content_strong = content_weak.lock();
+    if (!content_strong) return;
+    auto content = ORION_WEBVIEW_TAB_CONTENT(content_strong.get());
+
+    if (!buffer)
+    {
+        orion::log_verbose("snapshot_cb: no snapshot data received");
+        return;
+    }
+
+    gsize size = 0;
+    gconstpointer data = g_bytes_get_data(buffer, &size);
+    if (!data || size == 0)
+    {
+        return;
+    }
+
+    orion::UpdateTabQuery tab_query{};
+    tab_query.id = content->id;
+    tab_query.update_snapshot_image = true;
+    tab_query.snapshot_image.assign(
+        static_cast<const uint8_t*>(data),
+        static_cast<const uint8_t*>(data) + size);
+
+    global_core_api->update_tab(tab_query, [](orion::Error err){
+        VERIFY_LOG(err);
     });
 }
 
@@ -634,13 +806,32 @@ on_widget_paintable_invalidate_contents(GdkPaintable* paintable, gpointer data)
     defer([paintable]{ g_object_unref(paintable); }); //TODO: properly check whether this is dangerous or not, probably is
     int width = gdk_paintable_get_intrinsic_width(paintable);
     int height = gdk_paintable_get_intrinsic_height(paintable);
+    if (width <= 0 || height <= 0)
+    {
+        g_signal_handlers_disconnect_by_data(paintable, data);
+        return;
+    }
     gdk_paintable_snapshot(paintable, snapshot, width, height);
 
-    cairo_surface_t* surface = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, width, height);
+    double scale = 1.0;
+    int dst_w = width;
+    int dst_h = height;
+    if (width > kMaxTabSnapshotWidth)
+    {
+        scale = static_cast<double>(kMaxTabSnapshotWidth) / static_cast<double>(width);
+        dst_w = kMaxTabSnapshotWidth;
+        dst_h = std::max(1, static_cast<int>(std::lround(static_cast<double>(height) * scale)));
+    }
+
+    cairo_surface_t* surface = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, dst_w, dst_h);
     cairo_t* context = cairo_create(surface);
     defer([context]{ cairo_destroy(context); });
     defer([surface]{ cairo_surface_destroy(surface); });
-    
+    if (scale < 1.0)
+    {
+        cairo_scale(context, scale, scale);
+    }
+
     GskRenderNode* node = gtk_snapshot_to_node(snapshot);
     if(!node) return;
     defer([node]{ gsk_render_node_unref(node); });
@@ -658,11 +849,36 @@ on_widget_paintable_invalidate_contents(GdkPaintable* paintable, gpointer data)
     g_signal_handlers_disconnect_by_data(paintable, data);
 }
 
+static bool
+should_skip_tab_snapshot(OrionWebviewTabContent* content)
+{
+    if (!content || orion_webview_tab_content_get_is_suspended(content))
+    {
+        return true;
+    }
+    const std::string uri = orion_webview_tab_content_get_uri(content).uri();
+    if (uri.empty() ||
+        uri == "about:blank" ||
+        uri.starts_with("orion://newtab") ||
+        uri.starts_with("orion://new_tab"))
+    {
+        return true;
+    }
+    return false;
+}
+
 static void
 orion_webview_tab_content_save_state(OrionWebviewTabContent* content)
 {
     orion::log_verbose("async orion_webview_tab_content_save_state: tab_id=%lld", content->id.value);
-    
+
+    // Always persist metadata + WebKitWebViewSessionState immediately, independent of screenshot capture.
+    persist_tab_metadata_and_session_state(content);
+
+    if (should_skip_tab_snapshot(content))
+    {
+        return;
+    }
 
     if(content->is_on_custom_widget)
     {
@@ -687,8 +903,6 @@ orion_webview_tab_content_save_state(OrionWebviewTabContent* content)
         webkit_web_view_get_snapshot(
             content->content_webview,
             WebKitSnapshotRegion::WEBKIT_SNAPSHOT_REGION_VISIBLE,
-            // note that WebKitSnapshotOptions::WEBKIT_SNAPSHOT_OPTIONS_TRANSPARENT_BACKGROUND can be more reliable
-            // than WebKitSnapshotOptions::WEBKIT_SNAPSHOT_OPTIONS_NONE
             WebKitSnapshotOptions::WEBKIT_SNAPSHOT_OPTIONS_NONE,
             NULL, // cancellable
             webkit_web_view_snapshot_finished_cb,
@@ -844,6 +1058,9 @@ orion_webview_tab_content_suspend_webview(OrionWebviewTabContent* content)
                 content->dto->uri = live_uri;
             }
         }
+        // Persist WebKitWebViewSessionState (back/forward history) before terminating the web process,
+        // without triggering a screenshot capture.
+        persist_tab_metadata_and_session_state(content);
         content->web_process_terminated = TRUE;
         content->has_committed_load = FALSE;
         // forcefully terminate the web process immediately
@@ -865,6 +1082,7 @@ orion_webview_tab_content_suspend_webview(OrionWebviewTabContent* content)
     {
         content->is_playing_audio = FALSE;
         g_object_notify_by_pspec(G_OBJECT(content), obj_properties[PROP_IS_PLAYING_AUDIO]);
+        dew_mpris_on_webview_audio_changed(nullptr);
     }
     if (content->is_capturing_camera)
     {
@@ -2208,6 +2426,7 @@ on_webview_is_playing_audio_changed(WebKitWebView* self, GParamSpec* pspec, Orio
 {
     content->is_playing_audio = webkit_web_view_is_playing_audio(self);
     g_object_notify_by_pspec(G_OBJECT(content), obj_properties[PROP_IS_PLAYING_AUDIO]);
+    dew_mpris_on_webview_audio_changed(G_OBJECT(self));
 }
 
 static void
@@ -5751,6 +5970,10 @@ orion_webview_tab_content_web_view_obtained(OrionWebviewTabContent* self, bool r
     self->is_muted = webkit_web_view_get_is_muted(self->content_webview);
     g_object_notify_by_pspec(G_OBJECT(self), obj_properties[PROP_IS_PLAYING_AUDIO]);
     g_object_notify_by_pspec(G_OBJECT(self), obj_properties[PROP_IS_MUTED]);
+    if (self->is_playing_audio)
+    {
+        dew_mpris_on_webview_audio_changed(G_OBJECT(self->content_webview));
+    }
     on_webview_media_capture_changed(self->content_webview, nullptr, self);
     notify_tls_status(self);
 }

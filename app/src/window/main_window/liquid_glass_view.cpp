@@ -1,5 +1,6 @@
 #include "liquid_glass_view.h"
 #include "libglass.h"
+#include "util/power_efficiency.h"
 
 #include <fcntl.h>
 #include <signal.h>
@@ -36,6 +37,7 @@ struct _OrionLiquidGlassView {
     guint bar_anim_tick_id;
 
     float last_reported_bar_h;
+    cirrus::power::ListenerId power_listener_id;
 };
 
 enum {
@@ -718,6 +720,7 @@ orion_liquid_glass_view_snapshot(GtkWidget* widget, GtkSnapshot* snapshot)
     GtkRoot* root = gtk_widget_get_root(widget);
     const bool high_contrast =
         (root && GTK_IS_WIDGET(root) && gtk_widget_has_css_class(GTK_WIDGET(root), "orion-hc"));
+    const bool save_power = cirrus::power::should_save_power();
 
     // 1. Capture live webpage content cleanly and build backdrop_node for per-control Liquid Glass
     GskRenderNode* backdrop_node = nullptr;
@@ -827,7 +830,7 @@ orion_liquid_glass_view_snapshot(GtkWidget* widget, GtkSnapshot* snapshot)
                     gtk_snapshot_restore(snapshot);
                 }
             }
-        } else if (!self->extend_content_to_top_edge) {
+        } else if (!self->extend_content_to_top_edge || save_power) {
             // Direct scanout fast path: skip intermediate GskRenderNode wrapper so
             // GtkGraphicsOffload can scan out WebKit DMABuf surfaces directly to Wayland/DCP.
             gtk_widget_snapshot_child(widget, self->content, snapshot);
@@ -861,7 +864,8 @@ orion_liquid_glass_view_snapshot(GtkWidget* widget, GtkSnapshot* snapshot)
 
             if (!high_contrast) {
                 render_toolbar_glass_pills_recursive(
-                    self->top_bar, widget, snapshot, backdrop_node, w, h, bar_dark, /*use_frosted_glass=*/true);
+                    self->top_bar, widget, snapshot, backdrop_node, w, h, bar_dark,
+                    /*use_frosted_glass=*/!save_power && backdrop_node != nullptr);
             }
         } else {
             const graphene_rect_t bar_rect = GRAPHENE_RECT_INIT(0.0f, 0.0f, w, bar_h);
@@ -892,6 +896,10 @@ static void
 orion_liquid_glass_view_dispose(GObject* object)
 {
     OrionLiquidGlassView* self = ORION_LIQUID_GLASS_VIEW(object);
+    if (self->power_listener_id != 0) {
+        cirrus::power::unsubscribe(self->power_listener_id);
+        self->power_listener_id = 0;
+    }
     if (self->bar_anim_tick_id != 0) {
         gtk_widget_remove_tick_callback(GTK_WIDGET(self), self->bar_anim_tick_id);
         self->bar_anim_tick_id = 0;
@@ -1008,6 +1016,9 @@ orion_liquid_glass_view_init(OrionLiquidGlassView* self)
     self->bar_anim_start_us = 0;
     self->bar_anim_tick_id = 0;
     self->last_reported_bar_h = -1.0f;
+    self->power_listener_id = cirrus::power::subscribe([self](const cirrus::power::PowerState&) {
+        gtk_widget_queue_draw(GTK_WIDGET(self));
+    });
     gtk_widget_set_overflow(GTK_WIDGET(self), GTK_OVERFLOW_HIDDEN);
 }
 
@@ -1353,6 +1364,13 @@ struct _OrionWallpaperGlass {
     guint content_refresh_id;
     gboolean snapshotting_content;
     int64_t last_content_capture_us;
+
+    gboolean wallpaper_load_attempted;
+    cirrus::power::ListenerId power_listener_id;
+    GWeakRef watched_window_ref;
+    gulong window_active_handler_id;
+    GWeakRef watched_toplevel_ref;
+    gulong toplevel_state_handler_id;
 };
 
 enum {
@@ -1396,14 +1414,36 @@ resolve_wallpaper_path()
     return {};
 }
 
-void
-reload_wallpaper_texture(OrionWallpaperGlass* self)
+bool
+needs_static_wallpaper(const OrionWallpaperGlass* self)
 {
+    return (self->material == ORION_SIDEBAR_MATERIAL_DESKTOP_GLASS) && !self->compositor_glass_active;
+}
+
+void
+release_wallpaper_textures(OrionWallpaperGlass* self)
+{
+    g_clear_object(&self->wallpaper);
+    g_clear_object(&self->blurred_wallpaper_cache);
+    self->wallpaper_load_attempted = FALSE;
+}
+
+void
+reload_wallpaper_texture(OrionWallpaperGlass* self, bool queue_redraw = true)
+{
+    if (!needs_static_wallpaper(self)) {
+        release_wallpaper_textures(self);
+        return;
+    }
+
+    self->wallpaper_load_attempted = TRUE;
     std::string path = resolve_wallpaper_path();
     if (path.empty()) {
         g_clear_object(&self->wallpaper);
         g_clear_object(&self->blurred_wallpaper_cache);
-        gtk_widget_queue_draw(GTK_WIDGET(self));
+        if (queue_redraw) {
+            gtk_widget_queue_draw(GTK_WIDGET(self));
+        }
         return;
     }
 
@@ -1417,7 +1457,9 @@ reload_wallpaper_texture(OrionWallpaperGlass* self)
     g_clear_object(&self->wallpaper);
     g_clear_object(&self->blurred_wallpaper_cache);
     self->wallpaper = tex;
-    gtk_widget_queue_draw(GTK_WIDGET(self));
+    if (queue_redraw) {
+        gtk_widget_queue_draw(GTK_WIDGET(self));
+    }
 }
 
 gboolean
@@ -1425,7 +1467,12 @@ on_wallpaper_reload_debounced(gpointer user_data)
 {
     OrionWallpaperGlass* self = ORION_WALLPAPER_GLASS(user_data);
     self->reload_timeout_id = 0;
-    reload_wallpaper_texture(self);
+    self->wallpaper_load_attempted = FALSE;
+    if (needs_static_wallpaper(self) && gtk_widget_get_mapped(GTK_WIDGET(self))) {
+        reload_wallpaper_texture(self, true);
+    } else {
+        release_wallpaper_textures(self);
+    }
     return G_SOURCE_REMOVE;
 }
 
@@ -1503,6 +1550,9 @@ sync_compositor_glass_state(OrionWallpaperGlass* self, bool force_hidden = false
         self->compositor_glass_active = alive ? TRUE : FALSE;
         gtk_widget_queue_draw(widget);
     }
+    if (alive || !wants_desktop_glass) {
+        release_wallpaper_textures(self);
+    }
 
     LibGlassClient* client = get_libglass_client();
     if (!client) return;
@@ -1579,11 +1629,39 @@ sync_compositor_glass_state(OrionWallpaperGlass* self, bool force_hidden = false
     libglass_update_slot(client, self->shm_slot, &reg);
 }
 
+bool
+is_wallpaper_glass_window_active_and_visible(OrionWallpaperGlass* self)
+{
+    GtkWidget* widget = GTK_WIDGET(self);
+    GtkRoot* root = gtk_widget_get_root(widget);
+    if (!root || !GTK_IS_WINDOW(root)) {
+        return false;
+    }
+    if (!gtk_window_is_active(GTK_WINDOW(root))) {
+        return false;
+    }
+    GtkNative* native = gtk_widget_get_native(widget);
+    GdkSurface* surface = native ? gtk_native_get_surface(native) : nullptr;
+    if (surface && GDK_IS_TOPLEVEL(surface)) {
+        const GdkToplevelState state = gdk_toplevel_get_state(GDK_TOPLEVEL(surface));
+        if (state & (GDK_TOPLEVEL_STATE_SUSPENDED | GDK_TOPLEVEL_STATE_MINIMIZED)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 gboolean
 on_plugin_poll_tick(gpointer user_data)
 {
     OrionWallpaperGlass* self = ORION_WALLPAPER_GLASS(user_data);
-    const bool want = (self->material == ORION_SIDEBAR_MATERIAL_DESKTOP_GLASS) && is_compositor_glass_alive();
+    if (self->material != ORION_SIDEBAR_MATERIAL_DESKTOP_GLASS ||
+        !gtk_widget_get_mapped(GTK_WIDGET(self)) ||
+        !is_wallpaper_glass_window_active_and_visible(self)) {
+        self->plugin_poll_id = 0;
+        return G_SOURCE_REMOVE;
+    }
+    const bool want = is_compositor_glass_alive();
     if (want != (self->compositor_glass_active != FALSE)) {
         sync_compositor_glass_state(self, false);
         gtk_widget_queue_draw(GTK_WIDGET(self));
@@ -1591,11 +1669,29 @@ on_plugin_poll_tick(gpointer user_data)
     return G_SOURCE_CONTINUE;
 }
 
+void
+sync_plugin_poll_timer(OrionWallpaperGlass* self)
+{
+    const char* hypr_sig = g_getenv("HYPRLAND_INSTANCE_SIGNATURE");
+    const bool need = (self->material == ORION_SIDEBAR_MATERIAL_DESKTOP_GLASS) &&
+                      (hypr_sig && hypr_sig[0] != '\0') &&
+                      gtk_widget_get_mapped(GTK_WIDGET(self)) &&
+                      is_wallpaper_glass_window_active_and_visible(self);
+    if (need && self->plugin_poll_id == 0) {
+        self->plugin_poll_id = g_timeout_add_seconds(10, on_plugin_poll_tick, self);
+    } else if (!need && self->plugin_poll_id != 0) {
+        g_source_remove(self->plugin_poll_id);
+        self->plugin_poll_id = 0;
+    }
+}
+
 gboolean
 on_content_reflection_tick(gpointer user_data)
 {
     OrionWallpaperGlass* self = ORION_WALLPAPER_GLASS(user_data);
-    if (self->material != ORION_SIDEBAR_MATERIAL_CONTENT_GLASS) {
+    if (self->material != ORION_SIDEBAR_MATERIAL_CONTENT_GLASS ||
+        cirrus::power::should_save_power() ||
+        !is_wallpaper_glass_window_active_and_visible(self)) {
         self->content_refresh_id = 0;
         return G_SOURCE_REMOVE;
     }
@@ -1610,9 +1706,11 @@ void
 sync_content_refresh_timer(OrionWallpaperGlass* self)
 {
     const bool need = (self->material == ORION_SIDEBAR_MATERIAL_CONTENT_GLASS) &&
-                      gtk_widget_get_mapped(GTK_WIDGET(self));
+                      gtk_widget_get_mapped(GTK_WIDGET(self)) &&
+                      !cirrus::power::should_save_power() &&
+                      is_wallpaper_glass_window_active_and_visible(self);
     if (need && self->content_refresh_id == 0) {
-        self->content_refresh_id = g_timeout_add(250, on_content_reflection_tick, self);
+        self->content_refresh_id = g_timeout_add_seconds(1, on_content_reflection_tick, self);
     } else if (!need && self->content_refresh_id != 0) {
         g_source_remove(self->content_refresh_id);
         self->content_refresh_id = 0;
@@ -1620,9 +1718,59 @@ sync_content_refresh_timer(OrionWallpaperGlass* self)
 }
 
 void
+on_wallpaper_glass_window_state_changed(GObject* /*obj*/, GParamSpec* /*pspec*/, gpointer user_data)
+{
+    OrionWallpaperGlass* self = ORION_WALLPAPER_GLASS(user_data);
+    sync_content_refresh_timer(self);
+    sync_plugin_poll_timer(self);
+}
+
+void
+disconnect_window_watchers(OrionWallpaperGlass* self)
+{
+    if (auto* win = static_cast<GtkWindow*>(g_weak_ref_get(&self->watched_window_ref))) {
+        if (self->window_active_handler_id != 0) {
+            g_signal_handler_disconnect(win, self->window_active_handler_id);
+        }
+        g_object_unref(win);
+    }
+    self->window_active_handler_id = 0;
+    g_weak_ref_set(&self->watched_window_ref, nullptr);
+
+    if (auto* tl = static_cast<GdkToplevel*>(g_weak_ref_get(&self->watched_toplevel_ref))) {
+        if (self->toplevel_state_handler_id != 0) {
+            g_signal_handler_disconnect(tl, self->toplevel_state_handler_id);
+        }
+        g_object_unref(tl);
+    }
+    self->toplevel_state_handler_id = 0;
+    g_weak_ref_set(&self->watched_toplevel_ref, nullptr);
+}
+
+void
+connect_window_watchers(OrionWallpaperGlass* self)
+{
+    disconnect_window_watchers(self);
+    GtkWidget* widget = GTK_WIDGET(self);
+    GtkRoot* root = gtk_widget_get_root(widget);
+    if (root && GTK_IS_WINDOW(root)) {
+        g_weak_ref_set(&self->watched_window_ref, root);
+        self->window_active_handler_id = g_signal_connect(
+            root, "notify::is-active", G_CALLBACK(on_wallpaper_glass_window_state_changed), self);
+    }
+    GtkNative* native = gtk_widget_get_native(widget);
+    GdkSurface* surface = native ? gtk_native_get_surface(native) : nullptr;
+    if (surface && GDK_IS_TOPLEVEL(surface)) {
+        g_weak_ref_set(&self->watched_toplevel_ref, surface);
+        self->toplevel_state_handler_id = g_signal_connect(
+            surface, "notify::state", G_CALLBACK(on_wallpaper_glass_window_state_changed), self);
+    }
+}
+
+void
 refresh_content_reflection_texture(OrionWallpaperGlass* self, float w, float h, bool dark)
 {
-    if (self->snapshotting_content) return;
+    if (self->snapshotting_content || cirrus::power::should_save_power()) return;
     GtkWidget* src = GTK_WIDGET(g_weak_ref_get(&self->content_source_ref));
     if (!src) return;
 
@@ -1635,7 +1783,7 @@ refresh_content_reflection_texture(OrionWallpaperGlass* self, float w, float h, 
                               std::abs(self->content_cache_w - iw) > 4 ||
                               std::abs(self->content_cache_h - ih) > 4;
 
-    if (!size_changed && (now_us - self->last_content_capture_us) < 220000) {
+    if (!size_changed && (now_us - self->last_content_capture_us) < 900000) {
         g_object_unref(src);
         return;
     }
@@ -1751,18 +1899,17 @@ orion_wallpaper_glass_map(GtkWidget* widget)
 {
     GTK_WIDGET_CLASS(orion_wallpaper_glass_parent_class)->map(widget);
     OrionWallpaperGlass* self = ORION_WALLPAPER_GLASS(widget);
+    connect_window_watchers(self);
     sync_compositor_glass_state(self, false);
     sync_content_refresh_timer(self);
-    const char* hypr_sig = g_getenv("HYPRLAND_INSTANCE_SIGNATURE");
-    if (self->plugin_poll_id == 0 && hypr_sig && hypr_sig[0] != '\0') {
-        self->plugin_poll_id = g_timeout_add_seconds(3, on_plugin_poll_tick, self);
-    }
+    sync_plugin_poll_timer(self);
 }
 
 static void
 orion_wallpaper_glass_unmap(GtkWidget* widget)
 {
     OrionWallpaperGlass* self = ORION_WALLPAPER_GLASS(widget);
+    disconnect_window_watchers(self);
     if (self->plugin_poll_id != 0) {
         g_source_remove(self->plugin_poll_id);
         self->plugin_poll_id = 0;
@@ -1864,6 +2011,9 @@ orion_wallpaper_glass_snapshot(GtkWidget* widget, GtkSnapshot* snapshot)
 
     // 2. Desktop wallpaper mapped at 1:1 monitor aspect-fill scale through cached GPU Liquid Glass frost
     //    (pre-rendered once at 1/4 resolution so non-libglass compositors never pay per-frame radius-34 blur!)
+    if (!self->wallpaper && !self->wallpaper_load_attempted) {
+        reload_wallpaper_texture(self, false);
+    }
     if (self->wallpaper) {
         const int iw = std::max(1, static_cast<int>(std::lround(w)));
         const int ih = std::max(1, static_cast<int>(std::lround(h)));
@@ -1987,6 +2137,13 @@ static void
 orion_wallpaper_glass_dispose(GObject* object)
 {
     OrionWallpaperGlass* self = ORION_WALLPAPER_GLASS(object);
+    if (self->power_listener_id != 0) {
+        cirrus::power::unsubscribe(self->power_listener_id);
+        self->power_listener_id = 0;
+    }
+    disconnect_window_watchers(self);
+    g_weak_ref_clear(&self->watched_window_ref);
+    g_weak_ref_clear(&self->watched_toplevel_ref);
     if (self->plugin_poll_id) {
         g_source_remove(self->plugin_poll_id);
         self->plugin_poll_id = 0;
@@ -2092,8 +2249,17 @@ orion_wallpaper_glass_init(OrionWallpaperGlass* self)
     self->content_refresh_id = 0;
     self->snapshotting_content = FALSE;
     self->last_content_capture_us = 0;
+    self->wallpaper_load_attempted = FALSE;
+    g_weak_ref_init(&self->watched_window_ref, nullptr);
+    self->window_active_handler_id = 0;
+    g_weak_ref_init(&self->watched_toplevel_ref, nullptr);
+    self->toplevel_state_handler_id = 0;
+    self->power_listener_id = cirrus::power::subscribe([self](const cirrus::power::PowerState&) {
+        sync_content_refresh_timer(self);
+        sync_plugin_poll_timer(self);
+        gtk_widget_queue_draw(GTK_WIDGET(self));
+    });
     gtk_widget_set_overflow(GTK_WIDGET(self), GTK_OVERFLOW_HIDDEN);
-    reload_wallpaper_texture(self);
     setup_wallpaper_monitors(self);
 }
 
@@ -2133,8 +2299,12 @@ orion_wallpaper_glass_set_material(OrionWallpaperGlass* self, OrionSidebarMateri
     self->material = material;
     g_clear_object(&self->content_reflection_cache);
     self->last_content_capture_us = 0;
+    if (material != ORION_SIDEBAR_MATERIAL_DESKTOP_GLASS) {
+        release_wallpaper_textures(self);
+    }
     sync_compositor_glass_state(self, false);
     sync_content_refresh_timer(self);
+    sync_plugin_poll_timer(self);
     gtk_widget_queue_draw(GTK_WIDGET(self));
 }
 

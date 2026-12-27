@@ -41,8 +41,9 @@ struct _OrionWebviewTabContainer
     GdkTexture* preview_texture;
     GdkTexture* overview_thumbnail;
     GCancellable* thumbnail_cancellable;
-    guint thumbnail_timer_id;
     GWeakRef tab_page_ref;
+    GWeakRef suspended_watched_content_ref;
+    gulong suspended_notify_handler_id;
     gboolean overview_mode;
     
     double seq_num;
@@ -186,6 +187,50 @@ orion_webview_tab_container_remove_child_content(OrionWebviewTabContainer* conta
     }
 }
 
+static void
+notify_overview_thumbnail_changed(OrionWebviewTabContainer* container);
+
+static void
+clear_container_thumbnails(OrionWebviewTabContainer* container)
+{
+    if (!container) return;
+    if (container->thumbnail_cancellable) {
+        g_cancellable_cancel(container->thumbnail_cancellable);
+        g_clear_object(&container->thumbnail_cancellable);
+    }
+    const bool had_thumb = (container->overview_thumbnail != nullptr);
+    g_clear_object(&container->overview_thumbnail);
+    g_clear_object(&container->preview_texture);
+    if (had_thumb) {
+        notify_overview_thumbnail_changed(container);
+    }
+}
+
+static void
+on_content_is_suspended_notify(
+    OrionWebviewTabContent* content,
+    GParamSpec* /*pspec*/,
+    gpointer user_data)
+{
+    OrionWebviewTabContainer* container = ORION_WEBVIEW_TAB_CONTAINER(user_data);
+    if (orion_webview_tab_content_get_is_suspended(content)) {
+        clear_container_thumbnails(container);
+    }
+}
+
+static void
+disconnect_suspended_content_watcher(OrionWebviewTabContainer* container)
+{
+    if (auto* prev = static_cast<GObject*>(g_weak_ref_get(&container->suspended_watched_content_ref))) {
+        if (container->suspended_notify_handler_id != 0) {
+            g_signal_handler_disconnect(prev, container->suspended_notify_handler_id);
+        }
+        g_object_unref(prev);
+    }
+    container->suspended_notify_handler_id = 0;
+    g_weak_ref_set(&container->suspended_watched_content_ref, nullptr);
+}
+
 void
 orion_webview_tab_container_set_child_content(OrionWebviewTabContainer* container, OrionWebviewTabContent* content)
 {
@@ -204,6 +249,7 @@ orion_webview_tab_container_set_child_content(OrionWebviewTabContainer* containe
                 {
                     orion::log_debug("content tab id: %ld", orion_webview_tab_content_get_id(ORION_WEBVIEW_TAB_CONTENT(child)).value);
                 }
+                disconnect_suspended_content_watcher(container);
                 gtk_widget_unparent(GTK_WIDGET(child));
             }
             else
@@ -215,6 +261,7 @@ orion_webview_tab_container_set_child_content(OrionWebviewTabContainer* containe
         {
             auto& property_bindings = container->cpp_data.property_bindings;
             property_bindings.clear();
+            disconnect_suspended_content_watcher(container);
             g_object_ref(content);
             defer([content](){ g_object_unref(content); });
             GtkWidget* parent = gtk_widget_get_ancestor(GTK_WIDGET(content), ORION_WEBVIEW_TAB_CONTAINER_TYPE);
@@ -226,6 +273,13 @@ orion_webview_tab_container_set_child_content(OrionWebviewTabContainer* containe
                 orion_webview_tab_container_remove_child_content(ORION_WEBVIEW_TAB_CONTAINER(parent), content);
             }
             gtk_graphics_offload_set_child(container->graphics_offload, GTK_WIDGET(content));
+            g_weak_ref_set(&container->suspended_watched_content_ref, content);
+            container->suspended_notify_handler_id = g_signal_connect(
+                content, "notify::is-suspended", G_CALLBACK(on_content_is_suspended_notify), container);
+            if (orion_webview_tab_content_get_is_suspended(content))
+            {
+                clear_container_thumbnails(container);
+            }
             property_bindings.emplace_back(G_OBJECT(g_object_ref(g_object_bind_property(content, "id", container, "id", G_BINDING_SYNC_CREATE))));
             property_bindings.emplace_back(G_OBJECT(g_object_ref(g_object_bind_property(content, "tab-title", container, "tab-title", G_BINDING_SYNC_CREATE))));
             property_bindings.emplace_back(G_OBJECT(g_object_ref(g_object_bind_property(content, "icon", container, "icon", G_BINDING_SYNC_CREATE))));
@@ -258,6 +312,7 @@ orion_webview_tab_container_set_child_content(OrionWebviewTabContainer* containe
     }
     else
     {
+        disconnect_suspended_content_watcher(container);
         std::vector<GtkWidget*> children;
         for(GtkWidget* child = gtk_widget_get_first_child(GTK_WIDGET(container->graphics_offload)); GTK_IS_WIDGET(child); child = gtk_widget_get_next_sibling(child))
         {
@@ -387,6 +442,7 @@ orion_webview_tab_container_capture_thumbnail(OrionWebviewTabContainer* containe
     g_return_if_fail(ORION_IS_WEBVIEW_TAB_CONTAINER(container));
     OrionWebviewTabContent* content = orion_webview_tab_container_get_content(container);
     if (!content) return;
+    if (orion_webview_tab_content_get_is_suspended(content)) return;
 
     if (orion_webview_tab_content_is_on_custom_widget(content)) {
         // Pure GTK custom widget (e.g. Start Page) — safe to snapshot directly when mapped
@@ -440,27 +496,6 @@ orion_webview_tab_container_capture_thumbnail(OrionWebviewTabContainer* containe
 #endif
 }
 
-static gboolean
-on_delayed_thumbnail_capture(gpointer user_data)
-{
-    OrionWebviewTabContainer* container = ORION_WEBVIEW_TAB_CONTAINER(user_data);
-    container->thumbnail_timer_id = 0;
-    orion_webview_tab_container_capture_thumbnail(container);
-    return G_SOURCE_REMOVE;
-}
-
-static void
-on_container_is_loading_notify(OrionWebviewTabContainer* container, GParamSpec* /*pspec*/, gpointer /*user_data*/)
-{
-    if (!orion_webview_tab_container_get_is_loading(container) &&
-        gtk_widget_get_mapped(GTK_WIDGET(container))) {
-        if (container->thumbnail_timer_id) {
-            g_source_remove(container->thumbnail_timer_id);
-        }
-        container->thumbnail_timer_id = g_timeout_add(180, on_delayed_thumbnail_capture, container);
-    }
-}
-
 static void
 orion_webview_tab_container_init(OrionWebviewTabContainer* container)
 {
@@ -469,26 +504,23 @@ orion_webview_tab_container_init(OrionWebviewTabContainer* container)
     g_weak_ref_init(ref, NULL);
     container->previous_window_weak = ref;
     g_weak_ref_init(&container->tab_page_ref, NULL);
+    g_weak_ref_init(&container->suspended_watched_content_ref, NULL);
+    container->suspended_notify_handler_id = 0;
     container->overview_thumbnail = NULL;
     container->thumbnail_cancellable = NULL;
-    container->thumbnail_timer_id = 0;
     container->overview_mode = FALSE;
 
     GtkWidget* graphics_offload = gtk_graphics_offload_new(NULL);
     container->graphics_offload = GTK_GRAPHICS_OFFLOAD(graphics_offload);
     gtk_widget_set_parent(graphics_offload, GTK_WIDGET(container));
-
-    g_signal_connect(container, "notify::is-loading", G_CALLBACK(on_container_is_loading_notify), NULL);
 }
 
 static void
 orion_webview_tab_container_dispose(GObject* object)
 {
     OrionWebviewTabContainer* container = ORION_WEBVIEW_TAB_CONTAINER(object);
-    if (container->thumbnail_timer_id) {
-        g_source_remove(container->thumbnail_timer_id);
-        container->thumbnail_timer_id = 0;
-    }
+    disconnect_suspended_content_watcher(container);
+    g_weak_ref_clear(&container->suspended_watched_content_ref);
     if (container->thumbnail_cancellable) {
         g_cancellable_cancel(container->thumbnail_cancellable);
         g_clear_object(&container->thumbnail_cancellable);
@@ -727,6 +759,10 @@ orion_webview_tab_container_set_indent(OrionWebviewTabContainer* container, int 
 void
 orion_webview_tab_container_set_content_is_suspended(OrionWebviewTabContainer* container, bool is_suspended)
 {
+    if (is_suspended)
+    {
+        clear_container_thumbnails(container);
+    }
     OrionWebviewTabContent* content = orion_webview_tab_container_get_content(container);
     if(content)
     {
