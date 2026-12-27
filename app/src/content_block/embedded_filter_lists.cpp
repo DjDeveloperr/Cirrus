@@ -380,9 +380,37 @@ get_strong_webviews_in_profile(orion::ProfileId profile_id, std::optional<std::s
     return alive_webviews;
 }
 
+static bool
+is_local_loopback_authority(std::string_view authority)
+{
+    if (authority.empty()) {
+        return false;
+    }
+    std::string_view host = authority;
+    if (host.front() == '[') {
+        const size_t close = host.find(']');
+        if (close != std::string_view::npos) {
+            host = host.substr(1, close - 1);
+        }
+    } else if (const size_t colon = host.rfind(':'); colon != std::string_view::npos) {
+        host = host.substr(0, colon);
+    }
+    return host == "localhost" || host == "127.0.0.1" || host == "::1" || host.ends_with(".localhost");
+}
+
 static void
 reload_content_filter_in_webview(WebKitWebView* webview, WebKitUserContentFilter* content_filter)
 {
+    const char* raw_uri = webkit_web_view_get_uri(webview);
+    if (!raw_uri || !*raw_uri) {
+        return;
+    }
+    const orion::Uri current_uri = orion::Uri::parse_user_input(raw_uri);
+    const std::string website = current_uri.authority();
+    if (website.empty() || is_local_loopback_authority(website)) {
+        return;
+    }
+    g_object_set_data(G_OBJECT(webview), "cirrus-cb-attached-state", GINT_TO_POINTER(0));
     WebKitUserContentManager* manager = webkit_web_view_get_user_content_manager(webview);
     const char* filter_id = webkit_user_content_filter_get_identifier(content_filter);
     webkit_user_content_manager_remove_filter_by_id(manager, filter_id);
@@ -774,6 +802,7 @@ disable_webview_filters(WebKitWebView* webview)
 {
     WebKitUserContentManager* manager = webkit_web_view_get_user_content_manager(webview);
     webkit_user_content_manager_remove_all_filters(manager);
+    g_object_set_data(G_OBJECT(webview), "cirrus-cb-attached-state", GINT_TO_POINTER(1));
 }
 
 void
@@ -788,15 +817,43 @@ reload_webview_filters_using_setting_value_with_cb(
         "filter_lists: reload_webview_filters_using_setting_value_with_cb: tab_id=%lld",
         tab_id.value);
 
+    // Skip ad/tracker content filters on blank pages and local loopback dev servers
+    // (localhost / 127.0.0.1 / ::1), matching Brave Shields and avoiding EasyList CSS overhead locally.
+    if (enable_content_blockers) {
+        const char* raw_uri = webkit_web_view_get_uri(webview);
+        const std::string website = (raw_uri && *raw_uri) ? orion::Uri::parse_user_input(raw_uri).authority() : "";
+        if (website.empty() || is_local_loopback_authority(website)) {
+            enable_content_blockers = false;
+        }
+    }
+
+    const int target_state = enable_content_blockers ? 2 : 1;
+    if (GPOINTER_TO_INT(g_object_get_data(G_OBJECT(webview), "cirrus-cb-attached-state")) == target_state) {
+        if (cb) {
+            cb();
+        }
+        return;
+    }
+
     WebKitUserContentManager* manager = webkit_web_view_get_user_content_manager(webview);
+    if (!enable_content_blockers) {
+        g_object_set_data(G_OBJECT(webview), "cirrus-cb-attached-state", GINT_TO_POINTER(1));
+    }
 
     orion::gtk::WeakRefWrapper manager_weak(manager);
+    orion::gtk::WeakRefWrapper webview_weak(webview);
 
     fetch_saved_filters(webview_factory,
-    [manager_weak,enable_content_blockers,cb = std::move(cb)](std::vector<WebKitUserContentFilter*> filters){
+    [manager_weak,webview_weak,enable_content_blockers,cb = std::move(cb)](std::vector<WebKitUserContentFilter*> filters){
         auto manager_strong = manager_weak.lock();
         if (!manager_strong) return;
         WebKitUserContentManager* manager = WEBKIT_USER_CONTENT_MANAGER(manager_strong.get());
+
+        if (enable_content_blockers && !filters.empty()) {
+            if (auto wv = webview_weak.lock()) {
+                g_object_set_data(G_OBJECT(wv.get()), "cirrus-cb-attached-state", GINT_TO_POINTER(2));
+            }
+        }
 
         for (WebKitUserContentFilter* filter : filters) {
             // Unreffing the filter unconditionally at the end of the scope seems to work fine
@@ -831,13 +888,11 @@ reload_webview_filters_using_website_setting(WebViewFactory* webview_factory, We
     orion::ProfileId profile_id = webview_factory->profile_id();
     orion::gtk::WeakRefWrapper webview_weak(webview);
 
-    if (website.empty()) {
-        // New Tab: always disable filters.
-        // Each webview must start with filter disabled state because when we apply filters in on_webview_load_changed
-        // during WEBKIT_LOAD_STARTED event, it works properly. But if we apply filters in a new webview by default
-        // and then we try to disable filters in on_webview_load_changed during WEBKIT_LOAD_STARTED, the filters
-        // would always apply for the website even when they should not.
-        disable_webview_filters(webview);
+    if (website.empty() || is_local_loopback_authority(website)) {
+        // New Tab and local loopback origins: always disable ad/tracker content filters.
+        if (GPOINTER_TO_INT(g_object_get_data(G_OBJECT(webview), "cirrus-cb-attached-state")) != 1) {
+            disable_webview_filters(webview);
+        }
         return;
     }
 
@@ -863,6 +918,11 @@ reload_webview_filters_using_website_setting(WebViewFactory* webview_factory, We
 
         auto* webview_factory = factory_owner.get();
         if(!webview_factory) return;
+        const int target_state = enable_content_blockers ? 2 : 1;
+        if (GPOINTER_TO_INT(g_object_get_data(G_OBJECT(webview), "cirrus-cb-attached-state")) == target_state) {
+            return;
+        }
+        g_object_set_data(G_OBJECT(webview), "cirrus-cb-attached-state", GINT_TO_POINTER(target_state));
         reload_webview_filters_using_setting_value_with_cb(webview_factory, webview, enable_content_blockers, nullptr);
     });
 }

@@ -3960,30 +3960,27 @@ register_top_bar_color_observer(OrionWebkitWebview* self)
         "if(packed!==lastPacked){lastPacked=packed;handler.postMessage(packed);}"
         "}catch(_){}"
         "};"
-        "let lastRun=0,timer=0;"
-        "const schedule=()=>{"
+        "let timer=0;"
+        "const schedule=(delay)=>{"
         "if(document.hidden)return;"
-        "const now=performance.now();"
-        "if(now-lastRun>=140){"
-        "if(timer){clearTimeout(timer);timer=0;}"
-        "if(!raf)raf=requestAnimationFrame(()=>{raf=0;lastRun=performance.now();sample();});"
-        "}else if(!timer){"
-        "timer=setTimeout(()=>{timer=0;if(!document.hidden&&!raf)raf=requestAnimationFrame(()=>{raf=0;lastRun=performance.now();sample();});},150);"
-        "}"
+        "if(timer)clearTimeout(timer);"
+        "timer=setTimeout(()=>{"
+        "timer=0;"
+        "if(!document.hidden&&!raf)raf=requestAnimationFrame(()=>{raf=0;sample();});"
+        "},delay||260);"
         "};"
-        "window.addEventListener('scroll',schedule,{passive:true,capture:true});"
-        "window.addEventListener('scrollend',schedule,{passive:true,capture:true});"
-        "window.addEventListener('resize',schedule,{passive:true});"
-        "window.addEventListener('load',schedule,{passive:true});"
-        "document.addEventListener('visibilitychange',()=>{if(!document.hidden){lastRun=0;schedule();}});"
+        "window.addEventListener('scroll',()=>schedule(260),{passive:true,capture:true});"
+        "window.addEventListener('scrollend',()=>schedule(40),{passive:true,capture:true});"
+        "window.addEventListener('resize',()=>schedule(260),{passive:true});"
+        "window.addEventListener('load',()=>schedule(120),{passive:true});"
+        "document.addEventListener('visibilitychange',()=>{if(!document.hidden)schedule(60);});"
         "if(typeof MutationObserver!=='undefined'){"
-        "const mo=new MutationObserver(schedule);"
+        "const mo=new MutationObserver(()=>schedule(400));"
         "const opts={attributes:true,attributeFilter:['class','style','data-color-mode','data-theme','data-dark-theme','data-light-theme']};"
         "if(document.documentElement)mo.observe(document.documentElement,opts);"
         "if(document.body)mo.observe(document.body,opts);"
         "}"
-        "sample();"
-        "setTimeout(sample,180);"
+        "schedule(180);"
         "})();";
 
     WebKitUserScript* script = webkit_user_script_new_for_world(
@@ -4158,7 +4155,7 @@ register_selection_observer(OrionWebkitWebview* self)
         "const t=getSel().slice(0,512);"
         "if(force||t!==last){last=t;h.postMessage(t);}"
         "};"
-        "document.addEventListener('selectionchange',()=>send(false),{passive:true});"
+        "document.addEventListener('mousedown',(e)=>{if(e&&e.button===2)send(true);},{capture:true,passive:true});"
         "document.addEventListener('contextmenu',()=>send(true),{capture:true,passive:true});"
         "})();";
 
@@ -4415,7 +4412,6 @@ on_orion_webkit_webview_load_changed(WebKitWebView* webview, WebKitLoadEvent loa
                 self->cpp_data.last_committed_uri = uri;
             }
         }
-        sync_webview_page_background_color(webview);
     } else if (load_event == WEBKIT_LOAD_FINISHED) {
         sync_webview_page_background_color(webview);
     }

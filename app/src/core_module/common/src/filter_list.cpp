@@ -109,6 +109,46 @@ struct FilterList {
     static const size_t max_selectors_per_rule = 250;
 };
 
+static bool
+is_fast_indexed_generic_selector(std::string_view selector)
+{
+    // WebKit's CSS RuleSet hashes rules by their rightmost compound selector's #id or .class.
+    // Generic (all-domain) selectors lacking an #id or .class in their rightmost compound
+    // (e.g. a[href^="..."], div[style^="..."], [data-...]) fall into linear tag/universal
+    // buckets and slow down style recalculation on every element across every webpage.
+    size_t pos = selector.size();
+    int bracket_depth = 0;
+    int paren_depth = 0;
+    size_t rightmost_start = 0;
+    while (pos > 0) {
+        --pos;
+        const char ch = selector[pos];
+        if (ch == ']') ++bracket_depth;
+        else if (ch == '[') bracket_depth = bracket_depth > 0 ? bracket_depth - 1 : 0;
+        else if (ch == ')') ++paren_depth;
+        else if (ch == '(') paren_depth = paren_depth > 0 ? paren_depth - 1 : 0;
+        else if (bracket_depth == 0 && paren_depth == 0 &&
+                 (ch == ' ' || ch == '>' || ch == '+' || ch == '~')) {
+            rightmost_start = pos + 1;
+            break;
+        }
+    }
+    const std::string_view rightmost = selector.substr(rightmost_start);
+    bracket_depth = 0;
+    paren_depth = 0;
+    for (size_t i = 0; i < rightmost.size(); ++i) {
+        const char ch = rightmost[i];
+        if (ch == '[') ++bracket_depth;
+        else if (ch == ']') bracket_depth = bracket_depth > 0 ? bracket_depth - 1 : 0;
+        else if (ch == '(') ++paren_depth;
+        else if (ch == ')') paren_depth = paren_depth > 0 ? paren_depth - 1 : 0;
+        else if (bracket_depth == 0 && paren_depth == 0 && (ch == '#' || ch == '.')) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static FilterListItem
 cosmetic_filter_info_to_rule(const CosmeticFilterInfo& info)
 {
@@ -1163,6 +1203,9 @@ filter_list_parse_lines(
         std::vector<std::string> group_order{};
 
         for (const std::string& selector : self->generic_cosmetic_filters) {
+            if (!is_fast_indexed_generic_selector(selector)) {
+                continue;
+            }
             auto exceptions_it = self->generic_cosmetic_exceptions.find(selector);
             if (exceptions_it == self->generic_cosmetic_exceptions.end() || exceptions_it->second.empty()) {
                 normal_selectors.push_back(selector);

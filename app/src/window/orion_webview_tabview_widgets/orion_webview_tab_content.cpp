@@ -3816,9 +3816,8 @@ register_reader_data_handler(OrionWebviewTabContent* tab_content)
 {
     WebKitUserContentManager* mgr = webkit_web_view_get_user_content_manager(tab_content->content_webview);
 
-
-    WebKitUserScript* script = orion_app_get_script(orion::ScriptType::readability_js);
-    webkit_user_content_manager_add_script(mgr, script);
+    // Note: auto_reader already embeds readability.js on demand when Reader Mode runs;
+    // do NOT pre-inject 112 KB of readability.js at DOCUMENT_START on every page load.
     webkit_user_content_manager_register_script_message_handler(
         mgr,
         "readerData",
@@ -3835,9 +3834,6 @@ register_reader_epoch_handler(OrionWebviewTabContent* tab_content)
 {
     WebKitUserContentManager* mgr = webkit_web_view_get_user_content_manager(tab_content->content_webview);
 
-
-    WebKitUserScript* script = orion_app_get_script(orion::ScriptType::readability_js);
-    webkit_user_content_manager_add_script(mgr, script);
     webkit_user_content_manager_register_script_message_handler(
         mgr,
         "readerEpoch",
@@ -3854,9 +3850,6 @@ register_element_picker_handler(OrionWebviewTabContent* tab_content)
 {
     WebKitUserContentManager* mgr = webkit_web_view_get_user_content_manager(tab_content->content_webview);
 
-
-    WebKitUserScript* script = orion_app_get_script(orion::ScriptType::readability_js);
-    webkit_user_content_manager_add_script(mgr, script);
     webkit_user_content_manager_register_script_message_handler(
         mgr,
         "pickerComplete",
@@ -5183,7 +5176,6 @@ orion_webview_tab_content_web_view_obtained(OrionWebviewTabContent* self, bool r
     inject_script(self->content_webview, WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_END, orion::gtk::get_autofill_script(), AUTOFILL_WORLD);
     inject_script(self->content_webview, WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_END, orion::gtk::get_input_focus_script(), AUTOFILL_WORLD);
     inject_script(self->content_webview, WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_END, orion::gtk::get_form_submit_script(), AUTOFILL_WORLD);
-    inject_script(self->content_webview, WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START, orion::gtk::get_console_redirect_script(), CONSOLE_REDIRECT_WORLD);
     inject_script(self->content_webview, WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_END, orion::gtk::get_reader_epoch_script("readerEpoch"), READABILITY_SCRIPT_WORLD);
 
     g_object_bind_property(self, "can-go-back", self->content_webview, "can-go-back", G_BINDING_SYNC_CREATE);

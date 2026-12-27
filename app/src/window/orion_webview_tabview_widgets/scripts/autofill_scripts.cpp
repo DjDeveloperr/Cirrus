@@ -515,10 +515,13 @@ get_form_submit_script()
         let nodes = [];
         try { nodes = root.querySelectorAll('input'); } catch (e) {}
         for (const n of nodes) yield n;
-        let all = [];
-        try { all = root.querySelectorAll('*'); } catch (e) {}
-        for (const el of all) {
-            if (el.shadowRoot) yield* deepQueryInputs(el.shadowRoot, seen);
+        // Only traverse shadow roots inside forms/dialogs (never walk document.querySelectorAll('*') globally).
+        if (root !== document && root !== document.documentElement && root !== document.body) {
+            let all = [];
+            try { all = root.querySelectorAll('*'); } catch (e) {}
+            for (const el of all) {
+                if (el.shadowRoot) yield* deepQueryInputs(el.shadowRoot, seen);
+            }
         }
     }
 
@@ -534,13 +537,23 @@ get_form_submit_script()
             if (!username && type !== "password" && (type === "text" || type === "email" || (input.autocomplete || "").includes("username"))) {
                 if (input.value) username = input.value;
             }
+            if (username && password) break;
         }
 
         return { username, password };
     }
 
     function submitHandler(scope) {
-        const creds = extractCredentials(scope || document);
+        // Fast bail-out: skip credential scraping when the page has no password input and no tracked login username.
+        const root = scope || document;
+        const hasPw = !!(root.querySelector && root.querySelector('input[type="password"]'));
+        const hasTrackedUser = !!(window.__orionLastFocusedUsernameInput && window.__orionLastFocusedUsernameInput.isConnected && window.__orionLastFocusedUsernameInput.value);
+        if (!hasPw && !hasTrackedUser) return;
+
+        const creds = extractCredentials(root);
+        if (!creds.username && hasTrackedUser) {
+            creds.username = window.__orionLastFocusedUsernameInput.value;
+        }
         if (creds.username || creds.password) {
             window.webkit.messageHandlers.formSubmit.postMessage(creds);
         }
@@ -552,15 +565,18 @@ get_form_submit_script()
     }, true);
 
     document.addEventListener("click", function(e) {
-        const path = typeof e.composedPath === "function" ? e.composedPath() : [e.target];
-        const isSubmit = path.some(n =>
-            n && n.tagName && (
-                (n.tagName === "BUTTON" && ((n.type || "").toLowerCase() === "submit" || /log\s*in|sign\s*in/i.test(n.textContent || ""))) ||
-                (n.tagName === "INPUT" && (n.type || "").toLowerCase() === "submit")
-            )
-        );
-        if (isSubmit) {
-            submitHandler(document);
+        const target = e.target;
+        if (!target || !target.closest) return;
+        const btn = target.closest('button, input[type="submit"]');
+        if (!btn) return;
+        const isExplicitSubmit =
+            (btn.tagName === "INPUT" && (btn.type || "").toLowerCase() === "submit") ||
+            (btn.tagName === "BUTTON" && (
+                (btn.form && (btn.type || "submit").toLowerCase() === "submit") ||
+                /log\s*in|sign\s*in/i.test(btn.textContent || "")
+            ));
+        if (isExplicitSubmit) {
+            submitHandler(btn.form || document);
         }
     }, true);
 })();
