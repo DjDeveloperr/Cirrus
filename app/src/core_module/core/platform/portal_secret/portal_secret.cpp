@@ -27,14 +27,12 @@ handle_retrieve_response(
 
             g_variant_iter_init(&iter, secrets_dict);
             while (g_variant_iter_next(&iter, "{&sv}", &key, &value)) {
-                gsize len;
-                const guint8 *bytes = (const guint8 *)g_variant_get_fixed_array(value, &len, sizeof(guint8));
-                printf("Secret '%s' = '", key);
-                for (gsize i = 0; i < len; i++)
-                    putchar(bytes[i]);
-                printf("'\n");
+                gsize len = 0;
+                (void)g_variant_get_fixed_array(value, &len, sizeof(guint8));
+                printf("Secret '%s' = [REDACTED] (%zu bytes)\n", key, static_cast<size_t>(len));
                 g_variant_unref(value);
             }
+            g_variant_unref(secrets_dict);
         } else {
             printf("No secrets returned.\n");
         }
@@ -60,7 +58,8 @@ handle_secret_response(
     if (response_code == 0) {
         const gchar *handle_token = NULL;
         if (g_variant_lookup(response_data, "handle_token", "s", &handle_token)) {
-            printf("Secret stored successfully! Handle token: %s\n", handle_token);
+            (void)handle_token;
+            printf("Secret stored successfully (handle token: [REDACTED]).\n");
         } else {
             printf("Secret stored successfully, but no handle token returned.\n");
         }
@@ -228,7 +227,8 @@ test_portal_secret()
     g_variant_get(reply, "(&o&s)", &session_path, &session_token);
     g_variant_unref(reply);
 
-    printf("Session path: %s, token: %s\n", session_path, session_token);
+    (void)session_token;
+    printf("Session path: %s, token: [REDACTED]\n", session_path);
 
     /* ----------------------
      * Step 2: Call CreateSecret on the session

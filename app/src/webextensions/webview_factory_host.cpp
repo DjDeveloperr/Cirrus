@@ -33,16 +33,24 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <fcntl.h>
+#include <filesystem>
 #include <format>
 #include <map>
 #include <mutex>
+#include <optional>
+#include <random>
+#include <string_view>
+#include <sys/stat.h>
 #include <thread>
 #include <unordered_map>
 #include <unistd.h>
+#include <vector>
 
 #include <core/core_api.h>
 #include <core/webkit_bridge.h>
@@ -111,7 +119,7 @@ protected:
     WebKitWebContext* sync_web_context();
     WebKitUserContentFilterStore* sync_dnr_filter_store();
     void configure_spellcheck(WebKitWebContext* context);
-    WebViewRef sync_web_view_common(WebViewRef related_view);
+    WebViewRef sync_web_view_common(WebViewRef related_view, bool is_background_view = false);
     WebViewRef sync_web_view_for_content(WebViewRef related_view = nullptr);
     WebViewRef sync_web_view_for_extension_popup(orion::ExtensionId extension_id, WebViewRef related_view = nullptr);
 private:
@@ -342,7 +350,13 @@ WebExtensionWebViewFactoryImpl::initialize_platform()
         return true;
     };
 
-    bridge.evaluate_script = [pid, pmode](
+    auto is_scriptable_web_view_uri = [](const gchar* uri) -> bool {
+        if(!uri || !*uri) return false;
+        return g_ascii_strncasecmp(uri, "http://", 7) == 0
+            || g_ascii_strncasecmp(uri, "https://", 8) == 0;
+    };
+
+    bridge.evaluate_script = [pid, pmode, is_scriptable_web_view_uri](
         int64_t tab_id,
         const std::string& script,
         const std::string& script_world,
@@ -353,6 +367,10 @@ WebExtensionWebViewFactoryImpl::initialize_platform()
         WebKitWebView* wv = tc ? orion_webview_tab_content_get_webview(tc) : nullptr;
         if(!wv) {
             if(completion) completion(std::nullopt, std::string("No active WebView for tab"));
+            return;
+        }
+        if(!is_scriptable_web_view_uri(webkit_web_view_get_uri(wv))) {
+            if(completion) completion(std::nullopt, std::string("Cannot access contents of this URL"));
             return;
         }
         using EvalCb = std::function<void(std::optional<std::string>, std::optional<std::string>)>;
@@ -391,7 +409,7 @@ WebExtensionWebViewFactoryImpl::initialize_platform()
             cb_ptr);
     };
 
-    bridge.insert_css = [pid, pmode](
+    bridge.insert_css = [pid, pmode, is_scriptable_web_view_uri](
         int64_t tab_id,
         const std::string& style_id,
         const std::string& css,
@@ -402,6 +420,10 @@ WebExtensionWebViewFactoryImpl::initialize_platform()
         WebKitWebView* wv = tc ? orion_webview_tab_content_get_webview(tc) : nullptr;
         if(!wv) {
             if(completion) completion(std::string("No active WebView for tab"));
+            return;
+        }
+        if(!is_scriptable_web_view_uri(webkit_web_view_get_uri(wv))) {
+            if(completion) completion(std::string("Cannot access contents of this URL"));
             return;
         }
         const std::string js =
@@ -432,7 +454,7 @@ WebExtensionWebViewFactoryImpl::initialize_platform()
             cb_ptr);
     };
 
-    bridge.remove_css = [pid, pmode](
+    bridge.remove_css = [pid, pmode, is_scriptable_web_view_uri](
         int64_t tab_id,
         const std::string& style_id,
         std::function<void(std::optional<std::string>)> completion)
@@ -441,6 +463,10 @@ WebExtensionWebViewFactoryImpl::initialize_platform()
         WebKitWebView* wv = tc ? orion_webview_tab_content_get_webview(tc) : nullptr;
         if(!wv) {
             if(completion) completion(std::nullopt);
+            return;
+        }
+        if(!is_scriptable_web_view_uri(webkit_web_view_get_uri(wv))) {
+            if(completion) completion(std::string("Cannot access contents of this URL"));
             return;
         }
         const std::string js =
@@ -940,7 +966,7 @@ WebExtensionWebViewFactoryImpl::update_background_pages(const WebExtensionBackgr
         m_background_web_views.erase(extension_id);
     }
     for(const WebExtensionBackgroundPage& background_page : change.created) {
-        WebViewRef web_view = sync_web_view_common(nullptr);
+        WebViewRef web_view = sync_web_view_common(nullptr, /*is_background_view=*/true);
         webkit_web_view_load_uri(WEBKIT_WEB_VIEW(web_view.get()), background_page.uri.c_str());
         m_background_web_views[background_page.extension_id] = std::move(web_view);
         orion::log_debug(
@@ -973,36 +999,117 @@ not_found_response(WebKitURISchemeRequest* request)
     webkit_uri_scheme_request_finish_with_response(request, response.get());
 }
 
+static std::string
+ascii_lower(std::string_view input)
+{
+    std::string out(input);
+    for(char& c : out) {
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    return out;
+}
+
+static std::string
+serialize_uri_origin(const char* uri_str)
+{
+    if(!uri_str || !*uri_str) {
+        return {};
+    }
+    if(g_ascii_strcasecmp(uri_str, "null") == 0) {
+        return "opaque://";
+    }
+
+    UNIQUE_PTR(WebKitSecurityOrigin, webkit_security_origin_unref) origin(
+        webkit_security_origin_new_for_uri(uri_str)
+    );
+    if(origin) {
+        const gchar* proto = webkit_security_origin_get_protocol(origin.get());
+        const gchar* host = webkit_security_origin_get_host(origin.get());
+        const guint16 port = webkit_security_origin_get_port(origin.get());
+        if(proto && *proto && host && *host) {
+            std::string proto_s = ascii_lower(proto);
+            std::string host_s = ascii_lower(host);
+            std::string result = proto_s + "://" + host_s;
+            if(port > 0
+                && !((proto_s == "http" && port == 80) || (proto_s == "https" && port == 443))) {
+                result += ":" + std::to_string(port);
+            }
+            return result;
+        }
+    }
+
+    UNIQUE_PTR(GUri, g_uri_unref) parsed(g_uri_parse(uri_str, G_URI_FLAGS_NONE, nullptr));
+    if(parsed) {
+        const char* scheme = g_uri_get_scheme(parsed.get());
+        const char* host = g_uri_get_host(parsed.get());
+        const gint port = g_uri_get_port(parsed.get());
+        if(scheme && *scheme) {
+            std::string scheme_s = ascii_lower(scheme);
+            if(host && *host) {
+                std::string host_s = ascii_lower(host);
+                std::string result = scheme_s + "://" + host_s;
+                if(port > 0
+                    && !((scheme_s == "http" && port == 80) || (scheme_s == "https" && port == 443))) {
+                    result += ":" + std::to_string(port);
+                }
+                return result;
+            }
+            // Hostless schemes (file://, data:, about:, blob:) MUST produce a non-empty origin
+            // so they never appear as an uninitialized browser navigation.
+            return scheme_s + "://";
+        }
+    }
+
+    return "opaque://";
+}
+
 static WebExtensionRequestSecurityOrigin
 request_security_origin(WebKitURISchemeRequest* request)
 {
     WebKitWebView* web_view = webkit_uri_scheme_request_get_web_view(request);
-    const gchar* web_view_uri = web_view ? webkit_web_view_get_uri(web_view) : nullptr;
     const gchar* req_uri = webkit_uri_scheme_request_get_uri(request);
 
-    std::string web_view_security_origin_host;
-    if(web_view_uri && *web_view_uri) {
-        UNIQUE_PTR(WebKitSecurityOrigin, webkit_security_origin_unref) web_view_origin(
-            webkit_security_origin_new_for_uri(web_view_uri)
-        );
-        if(web_view_origin) {
-            web_view_security_origin_host = coalesce(webkit_security_origin_get_host(web_view_origin.get()), "");
+    std::string web_view_origin_serialized;
+    if(web_view) {
+        // Prefer the last committed URI recorded on WEBKIT_LOAD_COMMITTED so a main-frame
+        // navigation from https://evil.com -> chrome-extension://... cannot spoof its own origin
+        // via WebKit's provisional URI.
+        const char* committed_uri = static_cast<const char*>(
+            g_object_get_data(G_OBJECT(web_view), "orion-committed-uri"));
+        if(committed_uri && *committed_uri) {
+            web_view_origin_serialized = serialize_uri_origin(committed_uri);
+        } else {
+            const gchar* web_view_uri = webkit_web_view_get_uri(web_view);
+            if(web_view_uri && *web_view_uri
+                && (!req_uri || std::strcmp(web_view_uri, req_uri) != 0)) {
+                web_view_origin_serialized = serialize_uri_origin(web_view_uri);
+            } else {
+                const char* opener_uri = static_cast<const char*>(
+                    g_object_get_data(G_OBJECT(web_view), "orion-opener-uri"));
+                if(opener_uri && *opener_uri) {
+                    web_view_origin_serialized = serialize_uri_origin(opener_uri);
+                }
+            }
         }
     }
 
-    std::string request_security_origin_host;
-    if(req_uri && *req_uri) {
-        UNIQUE_PTR(WebKitSecurityOrigin, webkit_security_origin_unref) req_origin(
-            webkit_security_origin_new_for_uri(req_uri)
-        );
-        if(req_origin) {
-            request_security_origin_host = coalesce(webkit_security_origin_get_host(req_origin.get()), "");
+    if(web_view_origin_serialized.empty()) {
+        if(SoupMessageHeaders* hdrs = webkit_uri_scheme_request_get_http_headers(request)) {
+            if(const char* origin_hdr = soup_message_headers_get_one(hdrs, "Origin");
+               origin_hdr && *origin_hdr) {
+                web_view_origin_serialized = serialize_uri_origin(origin_hdr);
+            } else if(const char* referer_hdr = soup_message_headers_get_one(hdrs, "Referer");
+                      referer_hdr && *referer_hdr) {
+                web_view_origin_serialized = serialize_uri_origin(referer_hdr);
+            }
         }
     }
+
+    const std::string request_origin_serialized = serialize_uri_origin(req_uri);
 
     return {
-        .request_host = request_security_origin_host,
-        .web_view_host = web_view_security_origin_host,
+        .request_host = request_origin_serialized,
+        .web_view_host = web_view_origin_serialized,
     };
 }
 
@@ -1522,23 +1629,155 @@ pdf_finish_bytes_on_main(
     webkit_uri_scheme_request_finish_with_response(request, response.get());
 }
 
+struct PdfViewerSession {
+    std::string token;
+    std::string src_url;
+    std::mutex doc_mutex;
+    std::shared_ptr<CachedPdfDoc> active_doc;
+};
+
+constexpr size_t kMaxPdfBytes = 100ULL * 1024ULL * 1024ULL; // 100 MiB
+
+std::string
+generate_pdf_session_token()
+{
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::random_device rd;
+    std::string token;
+    token.reserve(32);
+    for (int i = 0; i < 4; ++i) {
+        const uint32_t v = rd();
+        for (int shift = 28; shift >= 0; shift -= 4) {
+            token.push_back(kHex[(v >> shift) & 0xFU]);
+        }
+    }
+    return token;
+}
+
+bool
+constant_time_equals(std::string_view a, std::string_view b)
+{
+    if (a.size() != b.size()) return false;
+    unsigned char diff = 0;
+    for (size_t i = 0; i < a.size(); ++i) {
+        diff |= static_cast<unsigned char>(a[i]) ^ static_cast<unsigned char>(b[i]);
+    }
+    return diff == 0;
+}
+
+std::shared_ptr<PdfViewerSession>
+get_pdf_viewer_session(WebKitWebView* web_view)
+{
+    if (!web_view) return nullptr;
+    auto* ptr = static_cast<std::shared_ptr<PdfViewerSession>*>(
+        g_object_get_data(G_OBJECT(web_view), "orion-pdf-viewer-session"));
+    return ptr ? *ptr : nullptr;
+}
+
+std::string
+pdf_cache_key(orion::ProfileId profile_id, orion::PrivateMode private_mode, const std::string& src_url)
+{
+    return std::format("{}:{}:{}",
+        profile_id.value,
+        private_mode == orion::PrivateMode::yes ? 1 : 0,
+        src_url);
+}
+
+bool
+has_pdf_magic(const uint8_t* data, size_t len)
+{
+    if (!data || len < 5) return false;
+    const size_t scan_len = std::min<size_t>(len, 1024);
+    std::string_view header(reinterpret_cast<const char*>(data), scan_len);
+    return header.find("%PDF-") != std::string_view::npos;
+}
+
+struct PdfOriginTuple {
+    std::string scheme;
+    std::string host;
+    int port = 0;
+};
+
+std::optional<PdfOriginTuple>
+extract_guri_origin(GUri* uri)
+{
+    if (!uri) return std::nullopt;
+    const char* scheme_c = g_uri_get_scheme(uri);
+    const char* host_c = g_uri_get_host(uri);
+    if (!scheme_c || !*scheme_c || !host_c || !*host_c) {
+        return std::nullopt;
+    }
+    PdfOriginTuple out;
+    out.scheme = ascii_lower(scheme_c);
+    out.host = ascii_lower(host_c);
+    int port = g_uri_get_port(uri);
+    if (port <= 0) {
+        if (out.scheme == "http") port = 80;
+        else if (out.scheme == "https") port = 443;
+    }
+    out.port = port;
+    return out;
+}
+
+bool
+response_forbids_pdf_caching(SoupMessageHeaders* resp_headers)
+{
+    if (!resp_headers) return false;
+    if (const char* cc = soup_message_headers_get_list(resp_headers, "Cache-Control"); cc && *cc) {
+        const std::string lower = ascii_lower(cc);
+        if (lower.find("no-store") != std::string::npos
+            || lower.find("private") != std::string::npos) {
+            return true;
+        }
+    }
+    if (const char* pragma = soup_message_headers_get_list(resp_headers, "Pragma"); pragma && *pragma) {
+        const std::string lower = ascii_lower(pragma);
+        if (lower.find("no-cache") != std::string::npos) {
+            return true;
+        }
+    }
+    return false;
+}
+
 void
 pdf_finish_string_on_main(
     WebKitURISchemeRequest* request,
     guint status_code,
     const char* reason,
     const char* content_type,
-    const std::string& body)
+    const std::string& body,
+    const char* cache_control = nullptr)
 {
     UNIQUE_PTR(GBytes, g_bytes_unref) bytes(g_bytes_new(body.data(), body.size()));
-    pdf_finish_bytes_on_main(request, status_code, reason, content_type, bytes.get());
+    pdf_finish_bytes_on_main(request, status_code, reason, content_type, bytes.get(), {}, cache_control);
 }
 
 std::shared_ptr<CachedPdfDoc>
-load_pdf_doc_blocking(const std::string& src_url, const std::string& cookie_header, std::string* out_error)
+load_pdf_doc_blocking(
+    const std::string& src_url,
+    const std::string& cookie_header,
+    orion::ProfileId profile_id,
+    orion::PrivateMode private_mode,
+    const std::shared_ptr<PdfViewerSession>& viewer_session,
+    std::string* out_error)
 {
-    if (auto cached = pdf_doc_cache().get(src_url)) {
-        return cached;
+    if (viewer_session) {
+        std::lock_guard<std::mutex> lock(viewer_session->doc_mutex);
+        if (viewer_session->active_doc && viewer_session->active_doc->src_url == src_url) {
+            return viewer_session->active_doc;
+        }
+    }
+
+    const bool is_private = (private_mode == orion::PrivateMode::yes);
+    const std::string cache_key = pdf_cache_key(profile_id, private_mode, src_url);
+    if (!is_private && cookie_header.empty()) {
+        if (auto cached = pdf_doc_cache().get(cache_key)) {
+            if (viewer_session) {
+                std::lock_guard<std::mutex> lock(viewer_session->doc_mutex);
+                viewer_session->active_doc = cached;
+            }
+            return cached;
+        }
     }
 
     const PopplerApi& api = poppler_api();
@@ -1547,24 +1786,116 @@ load_pdf_doc_blocking(const std::string& src_url, const std::string& cookie_head
         return nullptr;
     }
 
+    static constexpr const char kLocalPdfError[] = "Could not open local PDF.";
+    const bool is_local_file = g_ascii_strncasecmp(src_url.c_str(), "file://", 7) == 0;
+    const bool is_http_url = g_ascii_strncasecmp(src_url.c_str(), "http://", 7) == 0
+        || g_ascii_strncasecmp(src_url.c_str(), "https://", 8) == 0;
+    bool response_forbids_cache = false;
+    bool sent_auth_or_cookie = !cookie_header.empty();
+
     GBytes* raw_bytes = nullptr;
-    if (src_url.starts_with("file://")) {
-        UNIQUE_PTR(GFile, g_object_unref) file(g_file_new_for_uri(src_url.c_str()));
-        gchar* contents = nullptr;
-        gsize length = 0;
-        GError* err = nullptr;
-        if (!file || !g_file_load_contents(file.get(), nullptr, &contents, &length, nullptr, &err)) {
-            if (out_error) *out_error = err ? err->message : "Failed to read local PDF file.";
-            g_clear_error(&err);
+    if (is_local_file) {
+        // Reject raw dot-segment traversal before/after decoding
+        if (src_url.find("/../") != std::string::npos
+            || src_url.ends_with("/..")
+            || src_url.find("%2e%2e") != std::string::npos
+            || src_url.find("%2E%2E") != std::string::npos
+            || src_url.find("%2e%2E") != std::string::npos
+            || src_url.find("%2E%2e") != std::string::npos) {
+            if (out_error) *out_error = kLocalPdfError;
             return nullptr;
         }
-        raw_bytes = g_bytes_new_take(contents, length);
-    } else if (src_url.starts_with("http://") || src_url.starts_with("https://")) {
+
+        // Strip query/fragment before converting file:// URI to local path
+        std::string clean_file_uri = src_url;
+        if (size_t q = clean_file_uri.find_first_of("?#"); q != std::string::npos) {
+            clean_file_uri.resize(q);
+        }
+
+        gchar* hostname = nullptr;
+        GError* uri_err = nullptr;
+        gchar* local_path = g_filename_from_uri(clean_file_uri.c_str(), &hostname, &uri_err);
+        g_clear_error(&uri_err);
+        const bool has_remote_host = (hostname && *hostname != '\0');
+        g_free(hostname);
+        if (!local_path || has_remote_host) {
+            g_free(local_path);
+            if (out_error) *out_error = kLocalPdfError;
+            return nullptr;
+        }
+        std::string path_str(local_path);
+        g_free(local_path);
+
+        // Reject any '..' component in the decoded filesystem path
+        std::filesystem::path fs_path(path_str);
+        for (const auto& part : fs_path) {
+            if (part == "..") {
+                if (out_error) *out_error = kLocalPdfError;
+                return nullptr;
+            }
+        }
+
+        int fd = ::open(path_str.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+        if (fd < 0) {
+            if (out_error) *out_error = kLocalPdfError;
+            return nullptr;
+        }
+
+        struct stat st{};
+        if (::fstat(fd, &st) != 0
+            || !S_ISREG(st.st_mode)
+            || st.st_size <= 0
+            || static_cast<uint64_t>(st.st_size) > kMaxPdfBytes) {
+            ::close(fd);
+            if (out_error) *out_error = kLocalPdfError;
+            return nullptr;
+        }
+
+        std::vector<uint8_t> buf;
+        buf.reserve(static_cast<size_t>(st.st_size));
+        uint8_t chunk[65536];
+        bool read_ok = true;
+        while (true) {
+            const ssize_t n = ::read(fd, chunk, sizeof(chunk));
+            if (n > 0) {
+                if (buf.size() + static_cast<size_t>(n) > kMaxPdfBytes) {
+                    read_ok = false;
+                    break;
+                }
+                buf.insert(buf.end(), chunk, chunk + n);
+            } else if (n == 0) {
+                break;
+            } else if (errno == EINTR) {
+                continue;
+            } else {
+                read_ok = false;
+                break;
+            }
+        }
+        ::close(fd);
+
+        if (!read_ok || buf.empty() || !has_pdf_magic(buf.data(), buf.size())) {
+            if (out_error) *out_error = kLocalPdfError;
+            return nullptr;
+        }
+
+        raw_bytes = g_bytes_new(buf.data(), buf.size());
+    } else if (is_http_url) {
+        UNIQUE_PTR(GUri, g_uri_unref) orig_guri(g_uri_parse(src_url.c_str(), G_URI_FLAGS_NONE, nullptr));
+        auto orig_origin = extract_guri_origin(orig_guri.get());
+        if (!orig_origin) {
+            if (out_error) *out_error = "Invalid PDF URL.";
+            return nullptr;
+        }
+
         UNIQUE_PTR(SoupSession, g_object_unref) session(soup_session_new());
         soup_session_set_user_agent(
             session.get(),
             "Mozilla/5.0 (X11; Ubuntu; Linux x86_64) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/60.5 Safari/605.1.15"
         );
+
+        // Must outlive msg so the "restarted" signal callback never sees a dangling pointer.
+        PdfOriginTuple expected_origin = *orig_origin;
         UNIQUE_PTR(SoupMessage, g_object_unref) msg(soup_message_new("GET", src_url.c_str()));
         if (!msg) {
             if (out_error) *out_error = "Invalid PDF URL.";
@@ -1573,34 +1904,96 @@ load_pdf_doc_blocking(const std::string& src_url, const std::string& cookie_head
         if (!cookie_header.empty()) {
             soup_message_headers_append(soup_message_get_request_headers(msg.get()), "Cookie", cookie_header.c_str());
         }
+        if (soup_message_headers_get_one(soup_message_get_request_headers(msg.get()), "Authorization") != nullptr) {
+            sent_auth_or_cookie = true;
+        }
+
+        // Strip Cookie and Authorization headers if redirected across origins.
+        g_signal_connect(
+            msg.get(),
+            "restarted",
+            G_CALLBACK(+[](SoupMessage* m, gpointer user_data) {
+                const auto* orig = static_cast<const PdfOriginTuple*>(user_data);
+                auto cur = extract_guri_origin(soup_message_get_uri(m));
+                const bool same_origin = cur.has_value()
+                    && cur->scheme == orig->scheme
+                    && cur->host == orig->host
+                    && cur->port == orig->port;
+                if (!same_origin) {
+                    SoupMessageHeaders* req_hdrs = soup_message_get_request_headers(m);
+                    soup_message_headers_remove(req_hdrs, "Cookie");
+                    soup_message_headers_remove(req_hdrs, "Authorization");
+                }
+            }),
+            &expected_origin
+        );
+
         GError* err = nullptr;
-        raw_bytes = soup_session_send_and_read(session.get(), msg.get(), nullptr, &err);
-        if (!raw_bytes) {
+        UNIQUE_PTR(GInputStream, g_object_unref) stream(
+            soup_session_send(session.get(), msg.get(), nullptr, &err)
+        );
+        if (!stream) {
             if (out_error) *out_error = err ? err->message : "Failed to download PDF.";
             g_clear_error(&err);
             return nullptr;
         }
+
         guint status = soup_message_get_status(msg.get());
         if (status >= 400) {
-            g_bytes_unref(raw_bytes);
             if (out_error) *out_error = std::format("Server returned HTTP {}.", status);
             return nullptr;
         }
+
+        SoupMessageHeaders* resp_hdrs = soup_message_get_response_headers(msg.get());
+        response_forbids_cache = response_forbids_pdf_caching(resp_hdrs);
+        if (resp_hdrs) {
+            const goffset content_len = soup_message_headers_get_content_length(resp_hdrs);
+            if (content_len > static_cast<goffset>(kMaxPdfBytes)) {
+                if (out_error) *out_error = "PDF exceeds maximum allowed size (100 MiB).";
+                return nullptr;
+            }
+        }
+
+        std::vector<uint8_t> buf;
+        uint8_t chunk[65536];
+        while (true) {
+            GError* read_err = nullptr;
+            const gssize n = g_input_stream_read(stream.get(), chunk, sizeof(chunk), nullptr, &read_err);
+            if (n > 0) {
+                if (buf.size() + static_cast<size_t>(n) > kMaxPdfBytes) {
+                    if (out_error) *out_error = "PDF exceeds maximum allowed size (100 MiB).";
+                    return nullptr;
+                }
+                buf.insert(buf.end(), chunk, chunk + n);
+            } else if (n == 0) {
+                break;
+            } else {
+                if (out_error) *out_error = read_err ? read_err->message : "Failed to read PDF response.";
+                g_clear_error(&read_err);
+                return nullptr;
+            }
+        }
+
+        raw_bytes = g_bytes_new(buf.data(), buf.size());
     } else {
         if (out_error) *out_error = "Unsupported PDF URL scheme.";
         return nullptr;
     }
 
-    if (g_bytes_get_size(raw_bytes) == 0) {
-        g_bytes_unref(raw_bytes);
-        if (out_error) *out_error = "PDF document is empty.";
+    if (!raw_bytes || g_bytes_get_size(raw_bytes) == 0) {
+        if (raw_bytes) g_bytes_unref(raw_bytes);
+        if (out_error) *out_error = is_local_file ? kLocalPdfError : "PDF document is empty.";
         return nullptr;
     }
 
     GError* poppler_err = nullptr;
     PopplerDocumentOpaque* poppler_doc = api.document_new_from_bytes(raw_bytes, nullptr, &poppler_err);
     if (!poppler_doc) {
-        if (out_error) *out_error = poppler_err ? poppler_err->message : "Failed to parse PDF document.";
+        if (out_error) {
+            *out_error = is_local_file
+                ? std::string(kLocalPdfError)
+                : (poppler_err ? std::string(poppler_err->message) : std::string("Failed to parse PDF document."));
+        }
         g_clear_error(&poppler_err);
         g_bytes_unref(raw_bytes);
         return nullptr;
@@ -1633,7 +2026,14 @@ load_pdf_doc_blocking(const std::string& src_url, const std::string& cookie_head
         doc->page_sizes.emplace_back(w, h);
     }
 
-    pdf_doc_cache().put(src_url, doc);
+    if (viewer_session) {
+        std::lock_guard<std::mutex> lock(viewer_session->doc_mutex);
+        viewer_session->active_doc = doc;
+    }
+    // Only store public, unauthenticated, non-private PDFs in the shared cache.
+    if (!is_private && !sent_auth_or_cookie && !response_forbids_cache) {
+        pdf_doc_cache().put(cache_key, doc);
+    }
     return doc;
 }
 
@@ -1806,6 +2206,7 @@ pdf_viewer_html()
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="color-scheme" content="light dark">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' blob: data:; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; object-src 'none'; frame-ancestors 'none';">
 <title>PDF Viewer</title>
 <style>
   :root {
@@ -1999,6 +2400,8 @@ pdf_viewer_html()
   const qs = new URLSearchParams(location.search);
   const src = qs.get('src') || '';
   const encSrc = encodeURIComponent(src);
+  const token = '__ORION_PDF_TOKEN__';
+  const encToken = encodeURIComponent(token);
 
   const titleEl = document.getElementById('doc-title');
   const statusEl = document.getElementById('status');
@@ -2008,6 +2411,19 @@ pdf_viewer_html()
   const zoomLabel = document.getElementById('zoom-label');
   const searchInput = document.getElementById('search-input');
   const searchStatus = document.getElementById('search-status');
+
+  function showStatusError(heading, detail) {
+    statusEl.replaceChildren();
+    const errDiv = document.createElement('div');
+    errDiv.className = 'err';
+    errDiv.textContent = heading;
+    statusEl.appendChild(errDiv);
+    if (detail) {
+      const detailDiv = document.createElement('div');
+      detailDiv.textContent = String(detail);
+      statusEl.appendChild(detailDiv);
+    }
+  }
 
   let meta = null;
   let zoom = 1.25;
@@ -2039,13 +2455,13 @@ pdf_viewer_html()
       img.decoding = 'async';
       wrap.prepend(img);
     }
-    img.src = `orion://pdf/page?src=${encSrc}&n=${n}&scale=${renderScale}&rot=${rotation}`;
+    img.src = `orion://pdf/page?src=${encSrc}&token=${encToken}&n=${n}&scale=${renderScale}&rot=${rotation}`;
   }
 
   function rebuildPages() {
     if (!meta) return;
     if (observer) observer.disconnect();
-    viewerEl.innerHTML = '';
+    viewerEl.replaceChildren();
     zoomLabel.textContent = `${Math.round(zoom * 100)}%`;
 
     observer = new IntersectionObserver((entries) => {
@@ -2140,7 +2556,7 @@ pdf_viewer_html()
     }
     searchStatus.textContent = '…';
     try {
-      const resp = await fetch(`orion://pdf/search?src=${encSrc}&q=${encodeURIComponent(query)}`);
+      const resp = await fetch(`orion://pdf/search?src=${encSrc}&token=${encToken}&q=${encodeURIComponent(query)}`);
       const data = await resp.json();
       searchMatches = data.matches || [];
       searchMatchIdx = searchMatches.length ? 0 : -1;
@@ -2172,7 +2588,7 @@ pdf_viewer_html()
     setTimeout(() => window.print(), 250);
   });
   document.getElementById('download-btn').addEventListener('click', () => {
-    location.href = `orion://pdf/raw?src=${encSrc}`;
+    location.href = `orion://pdf/raw?src=${encSrc}&token=${encToken}`;
   });
 
   let searchTimer = 0;
@@ -2207,11 +2623,11 @@ pdf_viewer_html()
   });
 
   if (!src) {
-    statusEl.innerHTML = '<div class="err">No PDF URL provided.</div>';
+    showStatusError('No PDF URL provided.');
     return;
   }
 
-  fetch(`orion://pdf/meta?src=${encSrc}`)
+  fetch(`orion://pdf/meta?src=${encSrc}&token=${encToken}`)
     .then(async (resp) => {
       if (!resp.ok) {
         const msg = await resp.text();
@@ -2229,7 +2645,7 @@ pdf_viewer_html()
       fitToWidth();
     })
     .catch((err) => {
-      statusEl.innerHTML = `<div class="err">Could not display PDF</div><div>${String(err.message || err)}</div>`;
+      showStatusError('Could not display PDF', (err && err.message) ? err.message : err);
     });
 })();
 </script>
@@ -2249,34 +2665,91 @@ WebExtensionWebViewFactoryImpl::on_orion_scheme_request(WebKitURISchemeRequest* 
         return;
     }
 
+    WebKitWebView* web_view = webkit_uri_scheme_request_get_web_view(request);
+    if (!web_view) {
+        forbidden_response(request);
+        return;
+    }
+
     const char* after_prefix = uri_c + std::strlen("orion://pdf/");
     std::string_view rest(after_prefix);
     size_t q_pos = rest.find('?');
     std::string_view endpoint = (q_pos == std::string_view::npos) ? rest : rest.substr(0, q_pos);
+    auto params = parse_query_params(uri_c);
 
     if (endpoint == "viewer" || endpoint.empty()) {
-        pdf_finish_string_on_main(request, 200, "OK", "text/html; charset=utf-8", pdf_viewer_html());
+        auto viewer_session = std::make_shared<PdfViewerSession>();
+        viewer_session->token = generate_pdf_session_token();
+        if (auto it = params.find("src"); it != params.end()) {
+            viewer_session->src_url = it->second;
+        }
+        g_object_set_data_full(
+            G_OBJECT(web_view),
+            "orion-pdf-viewer-session",
+            new std::shared_ptr<PdfViewerSession>(viewer_session),
+            [](gpointer data) {
+                delete static_cast<std::shared_ptr<PdfViewerSession>*>(data);
+            }
+        );
+
+        std::string html = pdf_viewer_html();
+        static constexpr std::string_view kTokenPlaceholder = "__ORION_PDF_TOKEN__";
+        if (const size_t pos = html.find(kTokenPlaceholder); pos != std::string::npos) {
+            html.replace(pos, kTokenPlaceholder.size(), viewer_session->token);
+        }
+        pdf_finish_string_on_main(request, 200, "OK", "text/html; charset=utf-8", html, "no-store");
         return;
     }
 
-    auto params = parse_query_params(uri_c);
+    // Sub-endpoints (/meta, /page, /search, /raw) MUST originate from an active orion://pdf/
+    // viewer WebView, present the matching per-viewer random token, and match the viewer's own src.
+    const gchar* top_uri = webkit_web_view_get_uri(web_view);
+    if (!top_uri || !g_str_has_prefix(top_uri, "orion://pdf/")) {
+        forbidden_response(request);
+        return;
+    }
+
     auto src_it = params.find("src");
     if (src_it == params.end() || src_it->second.empty()) {
         pdf_finish_string_on_main(request, 400, "Bad Request", "text/plain; charset=utf-8", "Missing src parameter");
         return;
     }
 
-    std::string src_url = src_it->second;
+    const std::string src_url = src_it->second;
+    auto viewer_session = get_pdf_viewer_session(web_view);
+    auto tok_it = params.find("token");
+    if (!viewer_session
+        || viewer_session->src_url.empty()
+        || viewer_session->src_url != src_url
+        || tok_it == params.end()
+        || !constant_time_equals(tok_it->second, viewer_session->token)) {
+        forbidden_response(request);
+        return;
+    }
+
+    // Belt-and-suspenders: if the WebView's top-level URI carries a src param, ensure it also matches.
+    auto top_params = parse_query_params(top_uri);
+    if (auto top_src = top_params.find("src"); top_src == top_params.end() || top_src->second != src_url) {
+        forbidden_response(request);
+        return;
+    }
+
     std::string endpoint_str(endpoint);
+    const orion::ProfileId pid = profile_id();
+    const orion::PrivateMode pmode = private_mode();
 
     auto launch_worker = [request_ref = std::shared_ptr<WebKitURISchemeRequest>(
                               WEBKIT_URI_SCHEME_REQUEST(g_object_ref(request)),
                               [](WebKitURISchemeRequest* r) { g_object_unref(r); }),
                           src_url,
                           endpoint_str,
-                          params](std::string cookie_header)
+                          params,
+                          pid,
+                          pmode,
+                          viewer_session](std::string cookie_header)
     {
-        std::thread([request_ref, src_url, endpoint_str, params, cookie_header = std::move(cookie_header)]() {
+        std::thread([request_ref, src_url, endpoint_str, params, pid, pmode, viewer_session,
+                     cookie_header = std::move(cookie_header)]() {
             cirrus::apple_silicon::apply_background_thread_qos(cirrus::apple_silicon::detect_profile());
             struct MainReply {
                 std::shared_ptr<WebKitURISchemeRequest> request;
@@ -2296,18 +2769,21 @@ WebExtensionWebViewFactoryImpl::on_orion_scheme_request(WebKitURISchemeRequest* 
             reply->request = request_ref;
 
             std::string load_err;
-            auto doc = load_pdf_doc_blocking(src_url, cookie_header, &load_err);
+            auto doc = load_pdf_doc_blocking(src_url, cookie_header, pid, pmode, viewer_session, &load_err);
             if (!doc) {
                 reply->status = 502;
                 reply->reason = "Bad Gateway";
                 reply->content_type = "text/plain; charset=utf-8";
+                reply->cache_control = "no-store";
                 reply->bytes = g_bytes_new(load_err.data(), load_err.size());
             } else if (endpoint_str == "meta") {
                 std::string json = build_pdf_meta_json(*doc);
                 reply->content_type = "application/json; charset=utf-8";
+                reply->cache_control = "no-store";
                 reply->bytes = g_bytes_new(json.data(), json.size());
             } else if (endpoint_str == "raw") {
                 reply->content_type = "application/pdf";
+                reply->cache_control = "no-store";
                 std::string safe_name = doc->filename;
                 for (char& c : safe_name) {
                     if (c == '"' || c == '\\' || c == '\r' || c == '\n') c = '_';
@@ -2319,6 +2795,7 @@ WebExtensionWebViewFactoryImpl::on_orion_scheme_request(WebKitURISchemeRequest* 
                 std::string q = (q_it != params.end()) ? q_it->second : std::string();
                 std::string json = search_pdf_doc_json(doc, q);
                 reply->content_type = "application/json; charset=utf-8";
+                reply->cache_control = "no-store";
                 reply->bytes = g_bytes_new(json.data(), json.size());
             } else if (endpoint_str == "page") {
                 int page_num = 1;
@@ -2340,10 +2817,13 @@ WebExtensionWebViewFactoryImpl::on_orion_scheme_request(WebKitURISchemeRequest* 
                     reply->status = 500;
                     reply->reason = "Internal Server Error";
                     reply->content_type = "text/plain; charset=utf-8";
+                    reply->cache_control = "no-store";
                     reply->bytes = g_bytes_new(render_err.data(), render_err.size());
                 } else {
                     reply->content_type = "image/png";
-                    reply->cache_control = "private, max-age=300";
+                    reply->cache_control = (pmode == orion::PrivateMode::yes || !cookie_header.empty())
+                        ? "no-store"
+                        : "private, max-age=300";
                     reply->bytes = png;
                 }
             } else {
@@ -2369,8 +2849,15 @@ WebExtensionWebViewFactoryImpl::on_orion_scheme_request(WebKitURISchemeRequest* 
         }).detach();
     };
 
-    // If cached or local file, skip cookie lookup and launch immediately
-    if (pdf_doc_cache().get(src_url) || !src_url.starts_with("http")) {
+    // If already held by this viewer session or local file, skip cookie lookup and launch immediately.
+    bool has_session_doc = false;
+    {
+        std::lock_guard<std::mutex> lock(viewer_session->doc_mutex);
+        has_session_doc = (viewer_session->active_doc && viewer_session->active_doc->src_url == src_url);
+    }
+    const bool is_http_src = g_ascii_strncasecmp(src_url.c_str(), "http://", 7) == 0
+        || g_ascii_strncasecmp(src_url.c_str(), "https://", 8) == 0;
+    if (has_session_doc || !is_http_src) {
         launch_worker("");
         return;
     }
@@ -2592,8 +3079,10 @@ WebExtensionWebViewFactoryImpl::sync_web_context()
         );
 
         // Register orion:// URI scheme for built-in viewers (e.g. orion://pdf/)
+        // Register as local + secure (NOT cors_enabled) so untrusted web origins cannot
+        // frame, link, or fetch orion:// URLs.
         webkit_security_manager_register_uri_scheme_as_secure(security_manager, "orion");
-        webkit_security_manager_register_uri_scheme_as_cors_enabled(security_manager, "orion");
+        webkit_security_manager_register_uri_scheme_as_local(security_manager, "orion");
         webkit_web_context_register_uri_scheme(
             m_context.get(),
             "orion",
@@ -2641,20 +3130,6 @@ WebKitNetworkSession*
 WebExtensionWebViewFactoryImpl::sync_network_session()
 {
     if(!m_network_session) {
-        std::vector<std::string> base_path = WebExtensionWebViewFactory::get_profile_path_parts(
-            profile_id(),
-            private_mode()
-        );
-
-        std::vector<std::string> cookie_path = base_path;
-        cookie_path.push_back("cookies.sqlite");
-
-        std::vector<std::string> data_dir = base_path;
-        data_dir.push_back("data");
-
-        std::vector<std::string> cache_dir = base_path;
-        cache_dir.push_back("cache");
-
         static bool s_network_memory_pressure_configured = false;
         if (!s_network_memory_pressure_configured) {
             auto network_memory_pressure = create_memory_pressure_settings(/*is_network_process=*/true);
@@ -2662,22 +3137,44 @@ WebExtensionWebViewFactoryImpl::sync_network_session()
             s_network_memory_pressure_configured = true;
         }
 
-        m_network_session.reset(
-            webkit_network_session_new(
-                orion::str::join_strings(data_dir, G_DIR_SEPARATOR_S).c_str(),
-                orion::str::join_strings(cache_dir, G_DIR_SEPARATOR_S).c_str()
-            )
-        );
-        WebKitCookieManager* cookie_manager = webkit_network_session_get_cookie_manager(m_network_session.get());
-        webkit_cookie_manager_set_persistent_storage(
-            cookie_manager,
-            orion::str::join_strings(cookie_path, G_DIR_SEPARATOR_S).c_str(),
-            WebKitCookiePersistentStorage::WEBKIT_COOKIE_PERSISTENT_STORAGE_SQLITE
-        );
-        orion::register_cookie_max_age_clamp(cookie_manager, profile_id());
+        if(private_mode() == orion::PrivateMode::yes) {
+            // Use a true in-memory ephemeral session so private browsing never persists
+            // cookies, cache, storage, or favicons to disk.
+            m_network_session.reset(webkit_network_session_new_ephemeral());
+            WebKitCookieManager* cookie_manager = webkit_network_session_get_cookie_manager(m_network_session.get());
+            orion::register_cookie_max_age_clamp(cookie_manager, profile_id());
+        } else {
+            std::vector<std::string> base_path = WebExtensionWebViewFactory::get_profile_path_parts(
+                profile_id(),
+                private_mode()
+            );
 
-        WebKitWebsiteDataManager* website_data_manager = webkit_network_session_get_website_data_manager(m_network_session.get());
-        webkit_website_data_manager_set_favicons_enabled(website_data_manager, TRUE);
+            std::vector<std::string> cookie_path = base_path;
+            cookie_path.push_back("cookies.sqlite");
+
+            std::vector<std::string> data_dir = base_path;
+            data_dir.push_back("data");
+
+            std::vector<std::string> cache_dir = base_path;
+            cache_dir.push_back("cache");
+
+            m_network_session.reset(
+                webkit_network_session_new(
+                    orion::str::join_strings(data_dir, G_DIR_SEPARATOR_S).c_str(),
+                    orion::str::join_strings(cache_dir, G_DIR_SEPARATOR_S).c_str()
+                )
+            );
+            WebKitCookieManager* cookie_manager = webkit_network_session_get_cookie_manager(m_network_session.get());
+            webkit_cookie_manager_set_persistent_storage(
+                cookie_manager,
+                orion::str::join_strings(cookie_path, G_DIR_SEPARATOR_S).c_str(),
+                WebKitCookiePersistentStorage::WEBKIT_COOKIE_PERSISTENT_STORAGE_SQLITE
+            );
+            orion::register_cookie_max_age_clamp(cookie_manager, profile_id());
+
+            WebKitWebsiteDataManager* website_data_manager = webkit_network_session_get_website_data_manager(m_network_session.get());
+            webkit_website_data_manager_set_favicons_enabled(website_data_manager, TRUE);
+        }
 
         // Enable ITP (Intelligent Tracking Prevention) by default
         webkit_network_session_set_itp_enabled(m_network_session.get(), TRUE);
@@ -2734,7 +3231,7 @@ WebExtensionWebViewFactoryImpl::sync_network_session()
 // }
 
 WebViewRef 
-WebExtensionWebViewFactoryImpl::sync_web_view_common(WebViewRef related_view)
+WebExtensionWebViewFactoryImpl::sync_web_view_common(WebViewRef related_view, bool is_background_view)
 {
     auto world = parent_world().lock();
     if(!world) return nullptr;
@@ -2760,7 +3257,7 @@ WebExtensionWebViewFactoryImpl::sync_web_view_common(WebViewRef related_view)
         "enable-webaudio", TRUE,
         "enable-media-capabilities", TRUE,
         "enable-encrypted-media", TRUE,
-        "javascript-can-open-windows-automatically", TRUE,
+        "javascript-can-open-windows-automatically", FALSE,
         NULL
     );
 
@@ -2846,6 +3343,21 @@ WebExtensionWebViewFactoryImpl::sync_web_view_common(WebViewRef related_view)
             delete static_cast<orion::bridge::WebViewHost*>(data);
         });
 
+    if(is_background_view) {
+        g_object_set_data(
+            G_OBJECT(orion_webkit_webview),
+            "orion-extension-view-kind",
+            const_cast<char*>("background"));
+    }
+    if(related_view) {
+        const gchar* opener_uri = webkit_web_view_get_uri(WEBKIT_WEB_VIEW(related_view.get()));
+        g_object_set_data_full(
+            G_OBJECT(orion_webkit_webview),
+            "orion-opener-uri",
+            g_strdup((opener_uri && *opener_uri) ? opener_uri : "about:blank"),
+            g_free);
+    }
+
     configure_web_view(*web_view_bridge);
     for(const auto& [filter_id, filter] : m_dnr_filters) {
         if(filter) {
@@ -2884,7 +3396,13 @@ WebExtensionWebViewFactoryImpl::sync_web_view_for_extension_popup(orion::Extensi
     }
 
     WebViewRef web_view = sync_web_view_common(std::move(related_view));
-    webkit_web_view_load_uri(WEBKIT_WEB_VIEW(web_view.get()), popup_uri.value().c_str());
+    if(web_view) {
+        g_object_set_data(
+            G_OBJECT(web_view.get()),
+            "orion-extension-view-kind",
+            const_cast<char*>("popup"));
+        webkit_web_view_load_uri(WEBKIT_WEB_VIEW(web_view.get()), popup_uri.value().c_str());
+    }
 
     return web_view;
 }

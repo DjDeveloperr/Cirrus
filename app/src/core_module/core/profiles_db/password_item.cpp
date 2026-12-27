@@ -8,8 +8,227 @@
 
 #include <format>
 #include <regex>
+#include <string_view>
 
 namespace orion {
+
+namespace {
+
+std::string
+normalize_authority_host(std::string host)
+{
+    for (char& ch : host) {
+        if (ch >= 'A' && ch <= 'Z') {
+            ch = static_cast<char>(ch - 'A' + 'a');
+        }
+    }
+    if (!host.empty() && host.front() == '[') {
+        const auto close = host.find(']');
+        if (close != std::string::npos) {
+            host.resize(close + 1);
+        }
+    } else {
+        const auto first_colon = host.find(':');
+        if (first_colon != std::string::npos && host.rfind(':') == first_colon) {
+            host.resize(first_colon);
+        }
+    }
+    while (!host.empty() && host.back() == '.') {
+        host.pop_back();
+    }
+    return host;
+}
+
+bool
+is_ip_or_localhost_host(std::string_view host)
+{
+    if (host.empty() || host == "localhost") {
+        return true;
+    }
+    if (host.size() > 10 && host.compare(host.size() - 10, 10, ".localhost") == 0) {
+        return true;
+    }
+    if (host.find(':') != std::string_view::npos || host.find('[') != std::string_view::npos) {
+        return true;
+    }
+    bool all_ipv4_chars = true;
+    for (char ch : host) {
+        if (!((ch >= '0' && ch <= '9') || ch == '.')) {
+            all_ipv4_chars = false;
+            break;
+        }
+    }
+    return all_ipv4_chars;
+}
+
+bool
+is_multitenant_public_suffix(std::string_view domain)
+{
+    static constexpr std::string_view kMultiTenantSuffixes[] = {
+        "github.io", "gitlab.io", "pages.dev", "workers.dev",
+        "vercel.app", "now.sh", "netlify.app", "netlify.com",
+        "herokuapp.com", "herokudns.com", "appspot.com", "web.app",
+        "firebaseapp.com", "cloudfront.net", "s3.amazonaws.com", "amazonaws.com",
+        "azurewebsites.net", "azurestaticapps.net", "blob.core.windows.net", "cloudapp.net",
+        "fly.dev", "onrender.com", "railway.app", "surge.sh",
+        "glitch.me", "repl.co", "replit.dev", "ngrok.io",
+        "ngrok-free.app", "trycloudflare.com", "blogspot.com", "wordpress.com",
+        "tumblr.com", "medium.com", "substack.com", "notion.site",
+        "carrd.co", "webflow.io", "wixsite.com", "squarespace.com",
+        "myshopify.com", "github.dev", "codespaces.new", "r2.dev",
+        "b-cdn.net", "fastly.net", "akamaized.net", "edgekey.net",
+        "storage.googleapis.com", "googleapis.com", "googleusercontent.com",
+        "duckdns.org", "ddns.net", "no-ip.org", "eu.org", "us.org",
+        "uk.com", "de.com", "eu.com", "cn.com", "co.com", "priv.at",
+        "run.app", "cloudfunctions.net", "deno.dev", "val.run",
+        "hf.space", "streamlit.app", "gradio.live", "pythonanywhere.com",
+        "bitbucket.io", "codeberg.page", "neocities.org", "itch.io",
+        "sourceforge.io", "readthedocs.io", "gitbook.io",
+    };
+    for (std::string_view suffix : kMultiTenantSuffixes) {
+        if (domain == suffix) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool
+is_cc_public_suffix(std::string_view domain)
+{
+    static constexpr std::string_view kCcPublicSuffixes[] = {
+        "co.uk", "org.uk", "ac.uk", "gov.uk", "me.uk", "net.uk", "ltd.uk", "plc.uk", "sch.uk", "nhs.uk", "police.uk",
+        "com.au", "net.au", "org.au", "edu.au", "gov.au", "asn.au", "id.au",
+        "co.jp", "or.jp", "ne.jp", "ac.jp", "ad.jp", "ed.jp", "go.jp", "gr.jp", "lg.jp",
+        "com.br", "net.br", "org.br", "gov.br", "edu.br", "mil.br",
+        "co.nz", "net.nz", "org.nz", "govt.nz", "ac.nz", "school.nz",
+        "co.in", "net.in", "org.in", "ac.in", "edu.in", "gov.in", "nic.in",
+        "co.za", "org.za", "net.za", "gov.za", "edu.za", "ac.za",
+        "co.kr", "or.kr", "ne.kr", "go.kr", "ac.kr",
+        "com.cn", "net.cn", "org.cn", "gov.cn", "edu.cn",
+        "com.hk", "org.hk", "edu.hk", "gov.hk", "net.hk",
+        "com.tw", "org.tw", "edu.tw", "gov.tw", "net.tw",
+        "com.sg", "org.sg", "edu.sg", "gov.sg", "net.sg",
+        "com.my", "org.my", "net.my", "edu.my", "gov.my",
+        "com.mx", "org.mx", "gob.mx", "edu.mx", "net.mx",
+        "com.ar", "org.ar", "gov.ar", "gob.ar", "edu.ar",
+        "com.co", "org.co", "gov.co", "edu.co",
+        "com.pe", "org.pe", "gob.pe", "edu.pe",
+        "co.il", "org.il", "ac.il", "gov.il", "net.il",
+        "com.tr", "org.tr", "net.tr", "gov.tr", "edu.tr",
+        "com.ua", "org.ua", "net.ua", "gov.ua", "edu.ua",
+        "com.pl", "net.pl", "org.pl", "gov.pl", "edu.pl",
+        "co.id", "or.id", "ac.id", "go.id", "web.id", "my.id",
+        "co.th", "or.th", "ac.th", "go.th",
+        "com.vn", "org.vn", "net.vn", "gov.vn", "edu.vn",
+        "com.ph", "org.ph", "net.ph", "gov.ph", "edu.ph",
+        "com.pk", "org.pk", "net.pk", "gov.pk", "edu.pk",
+        "com.eg", "org.eg", "net.eg", "gov.eg", "edu.eg",
+        "com.ng", "org.ng", "net.ng", "gov.ng", "edu.ng",
+        "co.ke", "or.ke", "go.ke", "ac.ke",
+        "com.sa", "org.sa", "net.sa", "gov.sa", "edu.sa",
+        "co.ae", "net.ae", "org.ae", "ac.ae",
+        "co.at", "or.at", "gv.at", "ac.at",
+        "asso.fr", "gouv.fr",
+        "com.es", "org.es", "gob.es", "edu.es",
+        "com.pt", "org.pt", "edu.pt", "gov.pt",
+        "com.ru", "net.ru", "org.ru",
+        "com.gr", "org.gr", "net.gr", "edu.gr", "gov.gr",
+        "co.rs", "org.rs", "edu.rs", "gov.rs",
+        "com.ro", "com.hr", "com.bg", "com.cy", "com.mt",
+        "com.bd", "com.lk", "com.np", "com.jm", "com.tt",
+        "co.cr", "co.ve", "co.tz", "co.ug", "co.zw", "co.ma",
+        "co.im", "co.je", "co.gg",
+    };
+    for (std::string_view suffix : kCcPublicSuffixes) {
+        if (domain == suffix) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool
+is_public_suffix(std::string_view domain)
+{
+    if (domain.empty() || domain.find('.') == std::string_view::npos) {
+        return true;
+    }
+    return is_multitenant_public_suffix(domain) || is_cc_public_suffix(domain);
+}
+
+bool
+has_multitenant_suffix(std::string_view host)
+{
+    std::string_view cur = host;
+    while (!cur.empty()) {
+        if (is_multitenant_public_suffix(cur)) {
+            return true;
+        }
+        const auto dot = cur.find('.');
+        if (dot == std::string_view::npos) {
+            break;
+        }
+        cur.remove_prefix(dot + 1);
+    }
+    return false;
+}
+
+std::string
+strip_www_if_safe(const std::string& host)
+{
+    if (host.rfind("www.", 0) == 0 && host.size() > 4) {
+        std::string_view rest(host.data() + 4, host.size() - 4);
+        if (!is_public_suffix(rest)) {
+            return std::string(rest);
+        }
+    }
+    return host;
+}
+
+bool
+authority_hosts_match(const std::string& item_authority, const std::string& query_authority)
+{
+    const std::string item_raw = normalize_authority_host(item_authority);
+    const std::string query_raw = normalize_authority_host(query_authority);
+    if (item_raw.empty() || query_raw.empty()) {
+        return false;
+    }
+    if (item_raw == query_raw) {
+        return true;
+    }
+    // IP addresses, localhost, and multi-tenant hosting domains require exact host match.
+    if (is_ip_or_localhost_host(item_raw) || is_ip_or_localhost_host(query_raw)) {
+        return false;
+    }
+    if (has_multitenant_suffix(item_raw) || has_multitenant_suffix(query_raw)) {
+        return false;
+    }
+
+    const std::string item_host = strip_www_if_safe(item_raw);
+    const std::string query_host = strip_www_if_safe(query_raw);
+    if (is_public_suffix(item_host) || is_public_suffix(query_host)) {
+        return false;
+    }
+    if (item_host == query_host) {
+        return true;
+    }
+
+    // Subdomain match only when the parent domain is not itself a public suffix.
+    const std::string item_suffix = "." + item_host;
+    if (query_host.size() > item_suffix.size() &&
+        query_host.compare(query_host.size() - item_suffix.size(), item_suffix.size(), item_suffix) == 0) {
+        return true;
+    }
+    const std::string query_suffix = "." + query_host;
+    if (item_host.size() > query_suffix.size() &&
+        item_host.compare(item_host.size() - query_suffix.size(), query_suffix.size(), query_suffix) == 0) {
+        return true;
+    }
+    return false;
+}
+
+} // namespace
 
 //-------------------------------------------------------------------------
 // Password Items
@@ -158,44 +377,10 @@ ProfilesDb::get_password_item_ids(GetPasswordItemIdsQuery query, std::vector<Pas
             }
         }
 
-        // filter by authority (supports exact match, www. alias, and subdomain of stored domain)
+        // filter by authority (supports exact match, www. alias, and safe subdomain match)
         if (!query.authority.empty()) {
-            auto normalize_host = [](std::string host) {
-                const auto colon = host.find(':');
-                if (colon != std::string::npos) {
-                    host.resize(colon);
-                }
-                for (char& ch : host) {
-                    if (ch >= 'A' && ch <= 'Z') {
-                        ch = static_cast<char>(ch - 'A' + 'a');
-                    }
-                }
-                if (host.rfind("www.", 0) == 0 && host.size() > 4) {
-                    host.erase(0, 4);
-                }
-                return host;
-            };
-
             Uri uri = Uri::parse_strict(item.url.c_str());
-            const std::string item_host = normalize_host(uri.authority());
-            const std::string query_host = normalize_host(query.authority);
-
-            bool matches = !item_host.empty() && (item_host == query_host);
-            if (!matches && !item_host.empty() && item_host.find('.') != std::string::npos) {
-                const std::string suffix = "." + item_host;
-                if (query_host.size() > suffix.size() &&
-                    query_host.compare(query_host.size() - suffix.size(), suffix.size(), suffix) == 0) {
-                    matches = true;
-                }
-            }
-            if (!matches && !query_host.empty() && query_host.find('.') != std::string::npos) {
-                const std::string suffix = "." + query_host;
-                if (item_host.size() > suffix.size() &&
-                    item_host.compare(item_host.size() - suffix.size(), suffix.size(), suffix) == 0) {
-                    matches = true;
-                }
-            }
-            if (!matches) {
+            if (!authority_hosts_match(uri.authority(), query.authority)) {
                 continue;
             }
         }

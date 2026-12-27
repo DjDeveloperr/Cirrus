@@ -164,6 +164,15 @@ public:
     ) override
     {
         OpaqueWebView* webview = m_web_view;
+        if(message_handler_name.starts_with("nativeCallBridgeBackgroundScript")
+            || message_handler_name.starts_with("nativeEventBridgeBackgroundScript")) {
+            const char* view_kind = static_cast<const char*>(
+                g_object_get_data(G_OBJECT(webview), "orion-extension-view-kind"));
+            if(!view_kind || g_strcmp0(view_kind, "background") != 0) {
+                if(destroy_context) destroy_context(context);
+                return false;
+            }
+        }
         WebKitUserContentManager* user_content_manager = webkit_web_view_get_user_content_manager(WEBKIT_WEB_VIEW(webview));
         if(!webkit_user_content_manager_register_script_message_handler(
             user_content_manager, message_handler_name.c_str(),
@@ -197,7 +206,20 @@ public:
     {
         OpaqueWebView* webview = m_web_view;
         const char* uri = webkit_web_view_get_uri(WEBKIT_WEB_VIEW(webview));
+        if(!uri || !*uri) {
+            return {};
+        }
         UNIQUE_PTR(WebKitSecurityOrigin, webkit_security_origin_unref) security_origin(webkit_security_origin_new_for_uri(uri));
+        if(!security_origin) {
+            return {};
+        }
+        const char* protocol = webkit_security_origin_get_protocol(security_origin.get());
+        if(!protocol
+            || (g_ascii_strcasecmp(protocol, "chrome-extension") != 0
+                && g_ascii_strcasecmp(protocol, "moz-extension") != 0
+                && g_ascii_strcasecmp(protocol, "safari-web-extension") != 0)) {
+            return {};
+        }
         std::string security_origin_host = coalesce(webkit_security_origin_get_host(security_origin.get()), "");
         return security_origin_host;
     }
@@ -249,6 +271,14 @@ private:
     static void
     on_load_changed(WebKitWebView* web_view, WebKitLoadEvent load_event, gpointer user_data)
     {
+        if(load_event == WEBKIT_LOAD_COMMITTED) {
+            const char* committed_uri = webkit_web_view_get_uri(web_view);
+            g_object_set_data_full(
+                G_OBJECT(web_view),
+                "orion-committed-uri",
+                g_strdup(committed_uri ? committed_uri : ""),
+                g_free);
+        }
         auto* self = static_cast<GtkWebViewHost*>(user_data);
         auto world = self->m_profile_world.lock();
         auto* runtime = world ? world->runtime() : nullptr;

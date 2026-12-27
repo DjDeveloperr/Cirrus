@@ -8,6 +8,8 @@
 
 #include <vector>
 #include <algorithm>
+#include <cctype>
+#include <filesystem>
 #include <iostream>
 #include <string>
 #include <chrono>
@@ -1808,24 +1810,84 @@ struct ParsedCliArgs {
     std::vector<std::string> uris;
     bool new_window = false;
     bool private_mode = false;
+    bool had_rejected_uris = false;
     std::string activation_token;
 };
+
+static bool
+is_allowed_cli_uri(const std::string& uri, bool is_remote)
+{
+    if (uri.empty()) {
+        return false;
+    }
+    for (char c : uri) {
+        const unsigned char uc = static_cast<unsigned char>(c);
+        if (uc < 0x20 || uc == 0x7f) {
+            return false;
+        }
+    }
+
+    char* raw_scheme = g_uri_parse_scheme(uri.c_str());
+    if (!raw_scheme) {
+        return false;
+    }
+    std::string scheme(raw_scheme);
+    g_free(raw_scheme);
+
+    for (char& ch : scheme) {
+        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    }
+
+    if (scheme == "http" || scheme == "https") {
+        return uri.size() > scheme.size() + 3
+            && uri.compare(scheme.size(), 3, "://") == 0;
+    }
+
+    if (!is_remote && scheme == "about") {
+        return g_ascii_strcasecmp(uri.c_str(), "about:blank") == 0;
+    }
+
+    if (scheme == "file") {
+        std::string file_uri = uri;
+        if (const size_t cut = file_uri.find_first_of("?#"); cut != std::string::npos) {
+            file_uri.resize(cut);
+        }
+        char* local_path = g_filename_from_uri(file_uri.c_str(), nullptr, nullptr);
+        if (!local_path) {
+            return false;
+        }
+        defer([local_path] { g_free(local_path); });
+        std::error_code ec;
+        return std::filesystem::is_regular_file(local_path, ec) && !ec;
+    }
+
+    return false;
+}
 
 static std::string
 normalize_cli_target_to_uri(const std::string& raw)
 {
-    if (raw.empty()) {
+    size_t start = 0;
+    while (start < raw.size() && std::isspace(static_cast<unsigned char>(raw[start]))) {
+        ++start;
+    }
+    size_t end = raw.size();
+    while (end > start && std::isspace(static_cast<unsigned char>(raw[end - 1]))) {
+        --end;
+    }
+    if (start == end) {
         return {};
     }
+    const std::string trimmed = raw.substr(start, end - start);
 
-    if (char* scheme = g_uri_parse_scheme(raw.c_str())) {
+    if (char* scheme = g_uri_parse_scheme(trimmed.c_str())) {
         g_free(scheme);
-        return raw;
+        return trimmed;
     }
 
-    if (g_path_is_absolute(raw.c_str()) && g_file_test(raw.c_str(), G_FILE_TEST_EXISTS)) {
+    if (g_path_is_absolute(trimmed.c_str()) && g_file_test(trimmed.c_str(), G_FILE_TEST_IS_REGULAR)) {
         GError* err = nullptr;
-        char* uri = g_filename_to_uri(raw.c_str(), nullptr, &err);
+        char* uri = g_filename_to_uri(trimmed.c_str(), nullptr, &err);
         if (uri) {
             std::string out(uri);
             g_free(uri);
@@ -1834,11 +1896,11 @@ normalize_cli_target_to_uri(const std::string& raw)
         g_clear_error(&err);
     }
 
-    return "https://" + raw;
+    return "https://" + trimmed;
 }
 
 static ParsedCliArgs
-parse_cli_args(const std::vector<std::string>& args)
+parse_cli_args(const std::vector<std::string>& args, bool is_remote)
 {
     ParsedCliArgs parsed;
     constexpr std::string_view kActivationTokenPrefix = "--orion-activation-token=";
@@ -1878,7 +1940,14 @@ parse_cli_args(const std::vector<std::string>& args)
 
         std::string uri = normalize_cli_target_to_uri(arg);
         if (!uri.empty()) {
-            parsed.uris.push_back(std::move(uri));
+            if (is_allowed_cli_uri(uri, is_remote)) {
+                parsed.uris.push_back(std::move(uri));
+            } else {
+                parsed.had_rejected_uris = true;
+                orion::log_warning("%s: rejecting disallowed URI: %s",
+                    is_remote ? "on_remote_activate" : "parse_cli_args",
+                    uri.c_str());
+            }
         }
     }
 
@@ -2061,7 +2130,7 @@ orion_app_handle_window_loaded(OrionApp* self, MainWindow* win)
     auto args = std::move(self->cpp_data.pending_startup_args);
     self->cpp_data.pending_startup_args.clear();
 
-    ParsedCliArgs parsed = parse_cli_args(args);
+    ParsedCliArgs parsed = parse_cli_args(args, /*is_remote=*/false);
     if (parsed.uris.empty() && !parsed.private_mode) {
         return;
     }
@@ -2096,7 +2165,10 @@ on_remote_activate(GAction* action, GVariant* parameter, OrionApp* self)
         g_free(strv);
     }
 
-    ParsedCliArgs parsed = parse_cli_args(args);
+    ParsedCliArgs parsed = parse_cli_args(args, /*is_remote=*/true);
+    if (parsed.uris.empty() && parsed.had_rejected_uris && !parsed.new_window && !parsed.private_mode) {
+        return;
+    }
     open_parsed_cli_args(self, parsed);
 }
 

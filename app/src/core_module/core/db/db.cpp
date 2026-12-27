@@ -6,9 +6,35 @@
 #include <unordered_map>
 #include <sstream>
 
+#ifndef _WIN32
+#include <sys/stat.h>
+#endif
+
 #define ENABLE_SQL_LOG 0
 
 namespace orion {
+
+#ifndef _WIN32
+static void
+restrict_db_file_permissions(const std::string& db_path)
+{
+    if (db_path.empty() || db_path == ":memory:" || db_path.rfind("file:", 0) == 0) {
+        return;
+    }
+
+    const std::string paths[3] = {
+        db_path,
+        db_path + "-wal",
+        db_path + "-shm",
+    };
+    for (const std::string& p : paths) {
+        struct stat st{};
+        if (stat(p.c_str(), &st) == 0 && chmod(p.c_str(), 0600) != 0) {
+            log_warning("failed to set 0600 permissions on %s", p.c_str());
+        }
+    }
+}
+#endif
 
 std::shared_ptr<Db>
 Db::create()
@@ -35,10 +61,17 @@ Db::open(const std::string& path, int flags)
         RAISE(ErrorCode::open, "failed to open database %s (%s): %s", m_path.c_str(), error_name(rc).c_str(), error_message());
     }
 
+#ifndef _WIN32
+    restrict_db_file_permissions(m_path);
+#endif
+
     VERIFY(exec("PRAGMA foreign_keys = ON;"));    // enables foreign keys (they are disabled by default)
 
     if (m_path != ":memory:") {
         VERIFY(exec("PRAGMA journal_mode = WAL;"));
+#ifndef _WIN32
+        restrict_db_file_permissions(m_path);
+#endif
         // WAL + NORMAL is crash-safe and avoids per-commit fsync() stalls on NVMe/SSD.
         VERIFY(exec("PRAGMA synchronous = NORMAL;"));
         VERIFY(exec("PRAGMA busy_timeout = 5000;"));

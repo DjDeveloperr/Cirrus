@@ -3,16 +3,263 @@
 #include <core/webextensions/private/tabs_v2.h>
 #include <core/webextensions/repository.h>
 #include <core/webextensions/runtime_impl.h>
+#include <common/src/uri.h>
 
 #include <rfl/json.hpp>
 
 #include <algorithm>
+#include <cctype>
+#include <functional>
 #include <set>
 #include <sstream>
+#include <string_view>
 
 namespace WebExtensions {
 
 namespace {
+
+std::string
+to_lower_ascii(std::string_view input)
+{
+    std::string out(input);
+    std::transform(out.begin(), out.end(), out.begin(), [](unsigned char c) {
+        return static_cast<char>(std::tolower(c));
+    });
+    return out;
+}
+
+std::string
+extract_uri_host(const orion::Uri& uri)
+{
+    std::string auth = uri.authority();
+    if(const size_t at = auth.rfind('@'); at != std::string::npos) {
+        auth.erase(0, at + 1);
+    }
+    if(!auth.empty() && auth.front() == '[') {
+        if(const size_t close = auth.find(']'); close != std::string::npos) {
+            return to_lower_ascii(auth.substr(1, close - 1));
+        }
+        return to_lower_ascii(auth);
+    }
+    if(const size_t colon = auth.rfind(':'); colon != std::string::npos) {
+        auth.erase(colon);
+    }
+    return to_lower_ascii(auth);
+}
+
+bool
+wildcard_match_str(std::string_view pattern, std::string_view text)
+{
+    size_t p = 0;
+    size_t t = 0;
+    size_t star_idx = std::string_view::npos;
+    size_t match_idx = 0;
+    while(t < text.size()) {
+        if(p < pattern.size() && pattern[p] == text[t]) {
+            ++p;
+            ++t;
+        } else if(p < pattern.size() && pattern[p] == '*') {
+            star_idx = p++;
+            match_idx = t;
+        } else if(star_idx != std::string_view::npos) {
+            p = star_idx + 1;
+            t = ++match_idx;
+        } else {
+            return false;
+        }
+    }
+    while(p < pattern.size() && pattern[p] == '*') {
+        ++p;
+    }
+    return p == pattern.size();
+}
+
+bool
+url_matches_host_pattern(const std::string& pattern, const orion::Uri& target_uri)
+{
+    const std::string target_scheme = to_lower_ascii(target_uri.scheme());
+    if(target_scheme != "http" && target_scheme != "https") {
+        return false;
+    }
+    const std::string target_host = extract_uri_host(target_uri);
+    if(target_host.empty()) {
+        return false;
+    }
+    if(pattern == "<all_urls>") {
+        return true;
+    }
+    const size_t sep = pattern.find("://");
+    if(sep == std::string::npos) {
+        return false;
+    }
+    const std::string pat_scheme = to_lower_ascii(std::string_view(pattern).substr(0, sep));
+    if(pat_scheme != "*" && pat_scheme != target_scheme) {
+        return false;
+    }
+    std::string_view rest = std::string_view(pattern).substr(sep + 3);
+    const size_t slash = rest.find('/');
+    std::string_view pat_host_raw = (slash == std::string_view::npos) ? rest : rest.substr(0, slash);
+    std::string_view pat_path = (slash == std::string_view::npos) ? std::string_view("/*") : rest.substr(slash);
+
+    if(const size_t colon = pat_host_raw.rfind(':'); colon != std::string_view::npos
+        && pat_host_raw.find(']') == std::string_view::npos) {
+        pat_host_raw = pat_host_raw.substr(0, colon);
+    }
+    if(pat_host_raw.empty()) {
+        return false;
+    }
+    const std::string pat_host = to_lower_ascii(pat_host_raw);
+    bool host_matches = false;
+    if(pat_host == "*") {
+        host_matches = true;
+    } else if(pat_host.size() > 2 && pat_host.rfind("*.", 0) == 0) {
+        const std::string suffix = pat_host.substr(2);
+        if(!suffix.empty() && suffix.find('*') == std::string::npos) {
+            if(target_host == suffix) {
+                host_matches = true;
+            } else {
+                const std::string dot_suffix = "." + suffix;
+                host_matches = target_host.size() > dot_suffix.size()
+                    && target_host.compare(target_host.size() - dot_suffix.size(), dot_suffix.size(), dot_suffix) == 0;
+            }
+        }
+    } else if(pat_host.find('*') == std::string::npos) {
+        host_matches = (target_host == pat_host);
+    }
+    if(!host_matches) {
+        return false;
+    }
+
+    std::string target_path = target_uri.path().empty() ? std::string("/") : target_uri.path();
+    if(pat_path.find('?') != std::string_view::npos && !target_uri.query().empty()) {
+        target_path += "?";
+        target_path += target_uri.query();
+    }
+    return wildcard_match_str(pat_path, target_path);
+}
+
+bool
+extension_has_permission(const WebExtension& extension, const std::string& permission)
+{
+    const auto perms = extension.permissions();
+    return std::find(perms.begin(), perms.end(), permission) != perms.end();
+}
+
+bool
+extension_has_host_permission(const WebExtension& extension, const orion::Uri& target_uri)
+{
+    if(const auto& host_perms = extension.resources().manifest().host_permissions) {
+        for(const auto& pattern : *host_perms) {
+            if(url_matches_host_pattern(pattern, target_uri)) {
+                return true;
+            }
+        }
+    }
+    for(const auto& perm : extension.permissions()) {
+        if(perm == "<all_urls>" || perm.find("://") != std::string::npos) {
+            if(url_matches_host_pattern(perm, target_uri)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+bool
+is_target_active_tab(
+    orion::bridge::ProfileWorld& world,
+    const std::weak_ptr<orion::bridge::WebViewBridge>& caller_wv,
+    int64_t tab_id)
+{
+    if(auto wv = caller_wv.lock()) {
+        if(auto active = wv->web_view_active_tab_id(); active && *active == tab_id) {
+            return true;
+        }
+    }
+    for(const auto& win_live_id : world.windows().all()) {
+        const auto live_win = world.windows().to_live_window(win_live_id);
+        if(live_win.selected_tab_id.value == tab_id) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool
+validate_scripting_target_url(
+    const WebExtension& extension,
+    const std::string& tab_url,
+    bool target_is_active_tab,
+    std::string& out_error)
+{
+    if(tab_url.empty()) {
+        out_error = "Cannot access target tab URL";
+        return false;
+    }
+    const orion::Uri target_uri = orion::Uri::parse_strict(tab_url.c_str());
+    const std::string scheme = to_lower_ascii(target_uri.scheme());
+    if(scheme != "http" && scheme != "https") {
+        out_error = "Cannot access contents of restricted URL scheme";
+        return false;
+    }
+    if(extension_has_host_permission(extension, target_uri)) {
+        return true;
+    }
+    if(target_is_active_tab && extension_has_permission(extension, "activeTab")) {
+        return true;
+    }
+    out_error = "Cannot access contents of the page. Extension manifest must request permission to access the respective host.";
+    return false;
+}
+
+void
+authorize_scripting_tab(
+    std::weak_ptr<orion::bridge::ProfileWorld> profile_world,
+    std::shared_ptr<WebExtension> extension,
+    std::weak_ptr<orion::bridge::WebViewBridge> caller_wv,
+    int tab_id,
+    std::function<void()> on_allowed,
+    std::function<void(std::string)> on_denied)
+{
+    auto world = profile_world.lock();
+    if(!world || !extension) {
+        on_denied("Profile world is unavailable");
+        return;
+    }
+    const auto live_tab = world->tabs().to_live_tab(orion::TabId(tab_id));
+    if(!live_tab.uri.empty()) {
+        const bool active = is_target_active_tab(*world, caller_wv, tab_id);
+        std::string err;
+        if(!validate_scripting_target_url(*extension, live_tab.uri, active, err)) {
+            on_denied(std::move(err));
+            return;
+        }
+        on_allowed();
+        return;
+    }
+
+    world->core_api().get_tabs(
+        {orion::TabId(tab_id)},
+        [profile_world, extension = std::move(extension), caller_wv = std::move(caller_wv), tab_id,
+         on_allowed = std::move(on_allowed), on_denied = std::move(on_denied)](orion::GetTabsReply reply) {
+            auto locked = profile_world.lock();
+            if(!locked) {
+                on_denied("Profile world is unavailable");
+                return;
+            }
+            if(reply.tabs.empty()) {
+                on_denied("No tab with id: " + std::to_string(tab_id));
+                return;
+            }
+            const bool active = is_target_active_tab(*locked, caller_wv, tab_id);
+            std::string err;
+            if(!validate_scripting_target_url(*extension, reply.tabs.front().uri, active, err)) {
+                on_denied(std::move(err));
+                return;
+            }
+            on_allowed();
+        });
+}
 
 std::vector<std::string>
 expand_match_patterns(const std::vector<std::string>& matches)
@@ -154,69 +401,91 @@ ScriptingV2Impl::executeScript(
         code = wrapped.str();
     }
 
-    bridge.evaluate_script(
+    authorize_scripting_tab(
+        m_profile_world,
+        extension,
+        promise.webview(),
         tab_id,
-        code,
-        script_world,
-        source_uri,
-        [promise, tab_id](std::optional<std::string> result_json, std::optional<std::string> error) {
-            if(error && !error->empty()) {
-                promise.reject(*error);
+        [profile_world = m_profile_world, promise, tab_id,
+         code = std::move(code), script_world = std::move(script_world),
+         source_uri = std::move(source_uri)]() {
+            auto locked = profile_world.lock();
+            if(!locked || !locked->runtime()) {
+                promise.reject("Profile world is unavailable");
                 return;
             }
-            std::vector<v2::ScriptingInjectionResultStorage> storages;
-            if(result_json && !result_json->empty()) {
-                if(auto parsed = rfl::json::read<rfl::Generic>(*result_json)) {
-                    bool unpacked_frames = false;
-                    if(const auto* obj = std::get_if<rfl::Generic::Object>(&parsed->variant())) {
-                        for(const auto& [k, v] : *obj) {
-                            if(k == "__orionFrameResults") {
-                                if(const auto* arr = std::get_if<rfl::Generic::Array>(&v.variant())) {
-                                    for(const auto& item : *arr) {
-                                        v2::ScriptingInjectionResultStorage entry;
-                                        entry.frameId = 0;
-                                        if(const auto* fobj = std::get_if<rfl::Generic::Object>(&item.variant())) {
-                                            for(const auto& [fk, fv] : *fobj) {
-                                                if(fk == "frameId") {
-                                                    if(const auto* fi = std::get_if<int64_t>(&fv.variant())) {
-                                                        entry.frameId = static_cast<int>(*fi);
+            const auto& active_bridge = locked->runtime()->platform_bridge();
+            if(!active_bridge.evaluate_script) {
+                promise.reject("Script execution is unavailable in this host");
+                return;
+            }
+            active_bridge.evaluate_script(
+                tab_id,
+                code,
+                script_world,
+                source_uri,
+                [promise, tab_id](std::optional<std::string> result_json, std::optional<std::string> error) {
+                    if(error && !error->empty()) {
+                        promise.reject(*error);
+                        return;
+                    }
+                    std::vector<v2::ScriptingInjectionResultStorage> storages;
+                    if(result_json && !result_json->empty()) {
+                        if(auto parsed = rfl::json::read<rfl::Generic>(*result_json)) {
+                            bool unpacked_frames = false;
+                            if(const auto* obj = std::get_if<rfl::Generic::Object>(&parsed->variant())) {
+                                for(const auto& [k, v] : *obj) {
+                                    if(k == "__orionFrameResults") {
+                                        if(const auto* arr = std::get_if<rfl::Generic::Array>(&v.variant())) {
+                                            for(const auto& item : *arr) {
+                                                v2::ScriptingInjectionResultStorage entry;
+                                                entry.frameId = 0;
+                                                if(const auto* fobj = std::get_if<rfl::Generic::Object>(&item.variant())) {
+                                                    for(const auto& [fk, fv] : *fobj) {
+                                                        if(fk == "frameId") {
+                                                            if(const auto* fi = std::get_if<int64_t>(&fv.variant())) {
+                                                                entry.frameId = static_cast<int>(*fi);
+                                                            }
+                                                        } else if(fk == "result") {
+                                                            entry.result = fv;
+                                                        } else if(fk == "error") {
+                                                            entry.error = fv;
+                                                        }
                                                     }
-                                                } else if(fk == "result") {
-                                                    entry.result = fv;
-                                                } else if(fk == "error") {
-                                                    entry.error = fv;
                                                 }
+                                                entry.documentId = "doc-" + std::to_string(tab_id) + "-" + std::to_string(entry.frameId);
+                                                storages.push_back(std::move(entry));
                                             }
+                                            unpacked_frames = true;
                                         }
-                                        entry.documentId = "doc-" + std::to_string(tab_id) + "-" + std::to_string(entry.frameId);
-                                        storages.push_back(std::move(entry));
                                     }
-                                    unpacked_frames = true;
                                 }
+                            }
+                            if(!unpacked_frames) {
+                                v2::ScriptingInjectionResultStorage entry;
+                                entry.documentId = "doc-" + std::to_string(tab_id) + "-0";
+                                entry.frameId = 0;
+                                entry.result = std::move(*parsed);
+                                storages.push_back(std::move(entry));
                             }
                         }
                     }
-                    if(!unpacked_frames) {
+                    if(storages.empty()) {
                         v2::ScriptingInjectionResultStorage entry;
                         entry.documentId = "doc-" + std::to_string(tab_id) + "-0";
                         entry.frameId = 0;
-                        entry.result = std::move(*parsed);
                         storages.push_back(std::move(entry));
                     }
-                }
-            }
-            if(storages.empty()) {
-                v2::ScriptingInjectionResultStorage entry;
-                entry.documentId = "doc-" + std::to_string(tab_id) + "-0";
-                entry.frameId = 0;
-                storages.push_back(std::move(entry));
-            }
-            std::vector<v2::ScriptingInjectionResult> views;
-            views.reserve(storages.size());
-            for(const auto& s : storages) {
-                views.push_back(v2::from_storage(s));
-            }
-            promise.resolve(views);
+                    std::vector<v2::ScriptingInjectionResult> views;
+                    views.reserve(storages.size());
+                    for(const auto& s : storages) {
+                        views.push_back(v2::from_storage(s));
+                    }
+                    promise.resolve(views);
+                });
+        },
+        [promise](std::string err) {
+            promise.reject(err);
         });
 }
 
@@ -231,7 +500,6 @@ ScriptingV2Impl::insertCSS(
         return;
     }
     auto* runtime = world->runtime();
-    const auto& bridge = runtime->platform_bridge();
     auto extension = runtime->extension_for_id(orion::ExtensionId(promise.extension_id()));
     if(!extension) {
         promise.reject("Extension is not loaded");
@@ -269,33 +537,50 @@ ScriptingV2Impl::insertCSS(
         return;
     }
 
-    if(!bridge.insert_css || items.empty()) {
-        promise.resolve();
-        return;
-    }
+    authorize_scripting_tab(
+        m_profile_world,
+        extension,
+        promise.webview(),
+        tab_id,
+        [profile_world = m_profile_world, promise, tab_id, user_origin,
+         items = std::move(items)]() {
+            auto locked = profile_world.lock();
+            if(!locked || !locked->runtime()) {
+                promise.reject("Profile world is unavailable");
+                return;
+            }
+            const auto& active_bridge = locked->runtime()->platform_bridge();
+            if(!active_bridge.insert_css || items.empty()) {
+                promise.resolve();
+                return;
+            }
 
-    struct State {
-        size_t remaining;
-        bool settled = false;
-        v2::Promise<void> promise;
-    };
-    auto state = std::make_shared<State>(State{items.size(), false, promise});
-    for(const auto& item : items) {
-        bridge.insert_css(
-            tab_id, item.style_id, item.css, user_origin,
-            [state](std::optional<std::string> error) {
-                if(state->settled) return;
-                if(error && !error->empty()) {
-                    state->settled = true;
-                    state->promise.reject(*error);
-                    return;
-                }
-                if(--state->remaining == 0) {
-                    state->settled = true;
-                    state->promise.resolve();
-                }
-            });
-    }
+            struct State {
+                size_t remaining;
+                bool settled = false;
+                v2::Promise<void> promise;
+            };
+            auto state = std::make_shared<State>(State{items.size(), false, promise});
+            for(const auto& item : items) {
+                active_bridge.insert_css(
+                    tab_id, item.style_id, item.css, user_origin,
+                    [state](std::optional<std::string> error) {
+                        if(state->settled) return;
+                        if(error && !error->empty()) {
+                            state->settled = true;
+                            state->promise.reject(*error);
+                            return;
+                        }
+                        if(--state->remaining == 0) {
+                            state->settled = true;
+                            state->promise.resolve();
+                        }
+                    });
+            }
+        },
+        [promise](std::string err) {
+            promise.reject(err);
+        });
 }
 
 void
@@ -308,7 +593,12 @@ ScriptingV2Impl::removeCSS(
         promise.reject("Profile world is unavailable");
         return;
     }
-    const auto& bridge = world->runtime()->platform_bridge();
+    auto* runtime = world->runtime();
+    auto extension = runtime->extension_for_id(orion::ExtensionId(promise.extension_id()));
+    if(!extension) {
+        promise.reject("Extension is not loaded");
+        return;
+    }
     const int tab_id = injection.target.tabId;
 
     std::vector<std::string> style_ids;
@@ -323,33 +613,50 @@ ScriptingV2Impl::removeCSS(
         return;
     }
 
-    if(!bridge.remove_css || style_ids.empty()) {
-        promise.resolve();
-        return;
-    }
+    authorize_scripting_tab(
+        m_profile_world,
+        extension,
+        promise.webview(),
+        tab_id,
+        [profile_world = m_profile_world, promise, tab_id,
+         style_ids = std::move(style_ids)]() {
+            auto locked = profile_world.lock();
+            if(!locked || !locked->runtime()) {
+                promise.reject("Profile world is unavailable");
+                return;
+            }
+            const auto& active_bridge = locked->runtime()->platform_bridge();
+            if(!active_bridge.remove_css || style_ids.empty()) {
+                promise.resolve();
+                return;
+            }
 
-    struct State {
-        size_t remaining;
-        bool settled = false;
-        v2::Promise<void> promise;
-    };
-    auto state = std::make_shared<State>(State{style_ids.size(), false, promise});
-    for(const auto& style_id : style_ids) {
-        bridge.remove_css(
-            tab_id, style_id,
-            [state](std::optional<std::string> error) {
-                if(state->settled) return;
-                if(error && !error->empty()) {
-                    state->settled = true;
-                    state->promise.reject(*error);
-                    return;
-                }
-                if(--state->remaining == 0) {
-                    state->settled = true;
-                    state->promise.resolve();
-                }
-            });
-    }
+            struct State {
+                size_t remaining;
+                bool settled = false;
+                v2::Promise<void> promise;
+            };
+            auto state = std::make_shared<State>(State{style_ids.size(), false, promise});
+            for(const auto& style_id : style_ids) {
+                active_bridge.remove_css(
+                    tab_id, style_id,
+                    [state](std::optional<std::string> error) {
+                        if(state->settled) return;
+                        if(error && !error->empty()) {
+                            state->settled = true;
+                            state->promise.reject(*error);
+                            return;
+                        }
+                        if(--state->remaining == 0) {
+                            state->settled = true;
+                            state->promise.resolve();
+                        }
+                    });
+            }
+        },
+        [promise](std::string err) {
+            promise.reject(err);
+        });
 }
 
 void

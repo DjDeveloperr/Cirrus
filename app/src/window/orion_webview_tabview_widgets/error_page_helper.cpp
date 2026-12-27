@@ -49,14 +49,14 @@ ErrorPageBuilder::load()
     defer([html]{ g_free(html); });
 
     orion::HtmlInjector injector;
-    injector.set("Title", title)
-            .set("Description", description)
-            .set("URL", url)
+    injector.set("Title", orion::text::escape_html_text(title))
+            .set("Description", orion::text::escape_html_text(description))
+            .set("URL", orion::text::escape_html_text(url))
             .set("reloadWithoutCB-style", hide_adblocker_btn ? "style=\"display:none\"" : "")
             .set("appkit-accent-color", get_accent_color_hex(GTK_WIDGET(webView)));
 
     std::string result = injector.process(html);
-    webkit_web_view_load_alternate_html(webView, result.c_str(), url.c_str(), url.c_str());
+    webkit_web_view_load_alternate_html(webView, result.c_str(), url.c_str(), "about:blank");
 }
 
 std::string

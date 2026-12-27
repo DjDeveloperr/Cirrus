@@ -49,6 +49,7 @@
 #include <common/src/ptr_util.h>
 
 #include "util/data_util.h"
+#include "util/downloads_util.h"
 #include "util/favorites_util.h"
 #include "util/ref_util.h"
 #include "util/jsc_util.h"
@@ -2821,7 +2822,22 @@ resume_download(GSimpleAction* self, GVariant* parameter, gpointer user_data)
         downloader->set_finished_cb(finished_cb);
 
 
-        downloader->set_target_path(std::filesystem::path(download.path) / download.name); //redo this
+        const std::filesystem::path base_dir(download.path);
+        const std::string safe_name = orion::sanitize_download_filename(download.name);
+        const std::filesystem::path target_path = base_dir / safe_name;
+        if (!orion::is_download_target_contained(base_dir, target_path))
+        {
+            orion::log_error("resume_download: refusing unsafe download target \"%s\" in \"%s\"",
+                download.name.c_str(), download.path.c_str());
+            orion::UpdateDownloadQuery query{};
+            query.id = download.id;
+            query.operation_state = orion::DownloadOperationState::failed;
+            query.update_operation_state = true;
+            global_core_api->update_downloads({query}, [](orion::Error err){ VERIFY_LOG(err); });
+            return;
+        }
+
+        downloader->set_target_path(target_path.string());
         downloader->set_overwrite_existing(true);
         downloader->start_download();
         OrionApp* app = ORION_APP(g_application_get_default());

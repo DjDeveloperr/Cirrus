@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <cassert>
 #include <cctype>
+#include <random>
 
 using namespace orion;
 
@@ -71,9 +72,43 @@ security_profile_name(v2::SecurityProfile security_profile)
 }
 
 std::string
-profile_handler_name(const char* prefix, v2::SecurityProfile security_profile)
+generate_bridge_token()
 {
-    return std::string(prefix) + security_profile_name(security_profile);
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::random_device rd;
+    std::string out;
+    out.reserve(32);
+    for(int i = 0; i < 4; ++i) {
+        const uint32_t v = rd();
+        for(int shift = 28; shift >= 0; shift -= 4) {
+            out.push_back(kHex[(v >> shift) & 0xFU]);
+        }
+    }
+    return out;
+}
+
+bool
+is_extension_uri_scheme(std::string_view scheme)
+{
+    return scheme == "chrome-extension"
+        || scheme == "moz-extension"
+        || scheme == "safari-web-extension";
+}
+
+std::string_view
+strip_uri_query_and_fragment(std::string_view uri)
+{
+    const size_t pos = uri.find_first_of("?#");
+    return pos == std::string_view::npos ? uri : uri.substr(0, pos);
+}
+
+std::string
+profile_handler_name(
+    const char* prefix,
+    v2::SecurityProfile security_profile,
+    const std::string& token)
+{
+    return std::string(prefix) + security_profile_name(security_profile) + "_" + token;
 }
 
 std::vector<std::string>
@@ -266,12 +301,23 @@ NativeBridgeContext::on_native_call(const std::string& message_json)
         return std::find(permissions.begin(), permissions.end(), perm) != permissions.end();
     };
     bool handled = false;
-    if(is_v2 && clazz == "Commands") {
-        handled = static_cast<CommandsImpl*>(runtime)->handle_call(
-            promise, function, arguments_json, *web_view_bridge,
-            extension_id->value, m_script_world, m_security_profile, error);
-    } else if(is_v2 && clazz == "Cookies") {
-        if(!has_perm("cookies")) {
+    if(!is_v2) {
+        error = "Legacy v1 bridge calls are not supported";
+        handled = false;
+    } else if(clazz == "Commands") {
+        if(m_security_profile == v2::SecurityProfile::ContentScript) {
+            error = "Commands API is not available in content scripts";
+            handled = false;
+        } else {
+            handled = static_cast<CommandsImpl*>(runtime)->handle_call(
+                promise, function, arguments_json, *web_view_bridge,
+                extension_id->value, m_script_world, m_security_profile, error);
+        }
+    } else if(clazz == "Cookies") {
+        if(m_security_profile == v2::SecurityProfile::ContentScript) {
+            error = "Cookies API is not available in content scripts";
+            handled = false;
+        } else if(!has_perm("cookies")) {
             error = "Missing cookies permission";
             handled = false;
         } else {
@@ -279,8 +325,11 @@ NativeBridgeContext::on_native_call(const std::string& message_json)
                 promise, function, arguments_json, *web_view_bridge,
                 extension_id->value, m_script_world, m_security_profile, error);
         }
-    } else if(is_v2 && clazz == "DeclarativeNetRequest") {
-        if(!has_perm("declarativeNetRequest")
+    } else if(clazz == "DeclarativeNetRequest") {
+        if(m_security_profile == v2::SecurityProfile::ContentScript) {
+            error = "DeclarativeNetRequest API is not available in content scripts";
+            handled = false;
+        } else if(!has_perm("declarativeNetRequest")
             && !has_perm("declarativeNetRequestWithHostAccess")
             && !has_perm("declarativeNetRequestFeedback")) {
             error = "Missing declarativeNetRequest permission";
@@ -291,11 +340,11 @@ NativeBridgeContext::on_native_call(const std::string& message_json)
                 extension_id->value, m_script_world, m_security_profile, error);
         }
     } else {
-        const auto impls = WebExtensions::make_implementations(runtime);
         const auto impls_v2 = WebExtensions::v2::make_implementations(runtime);
-        handled = is_v2
-            ? v2::native_call_bridge_received(promise, clazz, function, arguments_json, *web_view_bridge, extension_id->value, m_script_world, m_security_profile, permissions, impls_v2, error)
-            : WebExtensions::native_call_bridge_received(promise, clazz, function, arguments_json, *web_view_bridge, extension_id->value, m_script_world, impls, error);
+        handled = v2::native_call_bridge_received(
+            promise, clazz, function, arguments_json, *web_view_bridge,
+            extension_id->value, m_script_world, m_security_profile,
+            permissions, impls_v2, error);
     }
     if(!handled) {
         error = "while calling " + clazz + "." + function + "(" + arguments_json +  "): " + error;
@@ -350,25 +399,54 @@ NativeBridgeContext::on_native_event(const std::string& message_json)
 #endif
     const bool is_v2 = payload.version.value_or(1) == 2;
     const auto permissions = permissions_for_extension(*extension_id);
+    const auto has_perm = [&](const char* perm) {
+        return std::find(permissions.begin(), permissions.end(), perm) != permissions.end();
+    };
     bool handled = false;
-    if(is_v2 && clazz == "Commands") {
-        handled = static_cast<CommandsImpl*>(runtime)->handle_event(
-            listener, event, command, registration_arguments_json, *web_view_bridge,
-            extension_id->value, m_script_world, m_security_profile, error);
-    } else if(is_v2 && clazz == "Cookies") {
-        handled = static_cast<CookiesImpl*>(runtime)->handle_event(
-            listener, event, command, registration_arguments_json, *web_view_bridge,
-            extension_id->value, m_script_world, m_security_profile, error);
-    } else if(is_v2 && clazz == "DeclarativeNetRequest") {
-        handled = static_cast<DeclarativeNetRequestImpl*>(runtime)->handle_event(
-            listener, event, command, registration_arguments_json, *web_view_bridge,
-            extension_id->value, m_script_world, m_security_profile, error);
+    if(!is_v2) {
+        error = "Legacy v1 bridge events are not supported";
+        handled = false;
+    } else if(clazz == "Commands") {
+        if(m_security_profile == v2::SecurityProfile::ContentScript) {
+            error = "Commands API is not available in content scripts";
+            handled = false;
+        } else {
+            handled = static_cast<CommandsImpl*>(runtime)->handle_event(
+                listener, event, command, registration_arguments_json, *web_view_bridge,
+                extension_id->value, m_script_world, m_security_profile, error);
+        }
+    } else if(clazz == "Cookies") {
+        if(m_security_profile == v2::SecurityProfile::ContentScript) {
+            error = "Cookies API is not available in content scripts";
+            handled = false;
+        } else if(!has_perm("cookies")) {
+            error = "Missing cookies permission";
+            handled = false;
+        } else {
+            handled = static_cast<CookiesImpl*>(runtime)->handle_event(
+                listener, event, command, registration_arguments_json, *web_view_bridge,
+                extension_id->value, m_script_world, m_security_profile, error);
+        }
+    } else if(clazz == "DeclarativeNetRequest") {
+        if(m_security_profile == v2::SecurityProfile::ContentScript) {
+            error = "DeclarativeNetRequest API is not available in content scripts";
+            handled = false;
+        } else if(!has_perm("declarativeNetRequest")
+            && !has_perm("declarativeNetRequestWithHostAccess")
+            && !has_perm("declarativeNetRequestFeedback")) {
+            error = "Missing declarativeNetRequest permission";
+            handled = false;
+        } else {
+            handled = static_cast<DeclarativeNetRequestImpl*>(runtime)->handle_event(
+                listener, event, command, registration_arguments_json, *web_view_bridge,
+                extension_id->value, m_script_world, m_security_profile, error);
+        }
     } else {
-        const auto impls = WebExtensions::make_implementations(runtime);
         const auto impls_v2 = WebExtensions::v2::make_implementations(runtime);
-        handled = is_v2
-            ? v2::native_event_bridge_received(listener, clazz, event, command, registration_arguments_json, *web_view_bridge, extension_id->value, m_script_world, m_security_profile, permissions, impls_v2, error)
-            : WebExtensions::native_event_bridge_received(listener, clazz, event, command, *web_view_bridge, extension_id->value, m_script_world, impls, error);
+        handled = v2::native_event_bridge_received(
+            listener, clazz, event, command, registration_arguments_json, *web_view_bridge,
+            extension_id->value, m_script_world, m_security_profile,
+            permissions, impls_v2, error);
     }
     if(!handled) {
         error = "while calling " + clazz + "." + event + "." + command + "(" + std::to_string(listener) +  "): " + error;
@@ -384,14 +462,34 @@ NativeBridgeContext::current_extension(
     if(m_extension_id) {
         return m_extension_id;
     }
-    std::string security_origin_host =
+    const std::string uri_str = web_view_bridge.web_view_uri();
+    if(uri_str.empty()) {
+        return std::nullopt;
+    }
+    const orion::Uri uri = orion::Uri::parse_strict(uri_str.c_str());
+    if(!is_extension_uri_scheme(uri.scheme())) {
+        return std::nullopt;
+    }
+    const std::string security_origin_host =
         web_view_bridge.web_view_security_origin_get_host();
+    if(security_origin_host.empty() || security_origin_host != uri.authority()) {
+        return std::nullopt;
+    }
     for(auto& weakref : m_extensions.value_or(WebExtensionList())) {
         auto extension = weakref.lock();
         if(!extension) {
             continue;
         }
-        if(extension->extension_id().value == security_origin_host) {
+        if(extension->extension_id().value == security_origin_host
+            && extension->resources().scheme() == uri.scheme()) {
+            if(m_security_profile == v2::SecurityProfile::BackgroundScript) {
+                const auto bg_uri = extension->background_page_uri();
+                if(!bg_uri
+                    || strip_uri_query_and_fragment(uri_str)
+                        != strip_uri_query_and_fragment(*bg_uri)) {
+                    return std::nullopt;
+                }
+            }
             return extension->extension_id();
         }
     }
@@ -954,6 +1052,8 @@ WebExtensionsRuntimeImpl::script_source_for_extension(
             window.chrome[key] = window.browser[key];
         }
     }
+    delete window.__webextensions_native_call_handler__;
+    delete window.__webextensions_native_event_handler__;
 })();
 )compat");
     return scripts;
@@ -1014,11 +1114,15 @@ WebExtensionsRuntimeImpl::configure_web_view(
         std::string native_event_handler;
     };
 
+    const std::string extension_page_token = generate_bridge_token();
+    const std::string background_script_token = generate_bridge_token();
+
     auto profile_world = m_profile_world;
     const auto add_profile_scripts =
         [profile_world, &web_view_bridge](
             WebExtension* extension,
             v2::SecurityProfile security_profile,
+            const std::string& bridge_token,
             const std::vector<std::string>& allow_list,
             const std::vector<std::string>& block_list)
     {
@@ -1029,9 +1133,9 @@ WebExtensionsRuntimeImpl::configure_web_view(
         if(!runtime) return;
         if(allow_list.empty()) return;
         const std::string native_call_handler =
-            profile_handler_name("nativeCallBridge", security_profile);
+            profile_handler_name("nativeCallBridge", security_profile, bridge_token);
         const std::string native_event_handler =
-            profile_handler_name("nativeEventBridge", security_profile);
+            profile_handler_name("nativeEventBridge", security_profile, bridge_token);
         web_view_bridge.web_view_add_script(
             allow_list, block_list,
             content_script_bridge_configuration(
@@ -1080,10 +1184,10 @@ WebExtensionsRuntimeImpl::configure_web_view(
 
         add_profile_scripts(
             extension.get(), v2::SecurityProfile::ExtensionPage,
-            extension_matches, extension_background_matches);
+            extension_page_token, extension_matches, extension_background_matches);
         add_profile_scripts(
             extension.get(), v2::SecurityProfile::BackgroundScript,
-            extension_background_matches, {});
+            background_script_token, extension_background_matches, {});
 
         auto content_scripts = extension->content_scripts();
         auto dynamic_scripts = static_cast<const ScriptingV2Impl*>(this)
@@ -1257,16 +1361,17 @@ WebExtensionsRuntimeImpl::configure_web_view(
     const auto register_profile_bridge =
         [profile_world, &web_view_bridge, &extensions,
             destroy_data, on_native_call, on_native_event](
-            v2::SecurityProfile security_profile)
+            v2::SecurityProfile security_profile,
+            const std::string& bridge_token)
     {
         auto context = std::make_shared<NativeBridgeContext>(
             web_view_bridge, extensions, profile_world,
             std::string(), std::nullopt,
             security_profile);
         const std::string call_handler =
-            profile_handler_name("nativeCallBridge", security_profile);
+            profile_handler_name("nativeCallBridge", security_profile, bridge_token);
         const std::string event_handler =
-            profile_handler_name("nativeEventBridge", security_profile);
+            profile_handler_name("nativeEventBridge", security_profile, bridge_token);
         if(!web_view_bridge.web_view_register_script_message_handler(
             call_handler, on_native_call,
             new std::shared_ptr<NativeBridgeContext>(context), destroy_data)) {
@@ -1282,8 +1387,8 @@ WebExtensionsRuntimeImpl::configure_web_view(
                 security_profile_name(security_profile));
         }
     };
-    register_profile_bridge(v2::SecurityProfile::ExtensionPage);
-    register_profile_bridge(v2::SecurityProfile::BackgroundScript);
+    register_profile_bridge(v2::SecurityProfile::ExtensionPage, extension_page_token);
+    register_profile_bridge(v2::SecurityProfile::BackgroundScript, background_script_token);
 
     for(const auto& bridge : content_script_bridges) {
         auto content_context = std::make_shared<NativeBridgeContext>(

@@ -775,10 +775,39 @@ struct DaemonCommand {
 };
 
 bool
-is_executable_file(const std::filesystem::path& p)
+is_trusted_executable_file(const std::filesystem::path& p)
 {
-    std::error_code ec;
-    return !p.empty() && std::filesystem::is_regular_file(p, ec) && ::access(p.c_str(), X_OK) == 0;
+    if (p.empty()) {
+        return false;
+    }
+    struct stat st{};
+    if (::stat(p.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) {
+        return false;
+    }
+    if (::access(p.c_str(), X_OK) != 0) {
+        return false;
+    }
+    if ((st.st_mode & (S_IWGRP | S_IWOTH)) != 0) {
+        return false;
+    }
+    const uid_t uid = ::getuid();
+    if (st.st_uid != uid && st.st_uid != 0) {
+        return false;
+    }
+    const std::filesystem::path parent = p.parent_path();
+    if (!parent.empty()) {
+        struct stat dir_st{};
+        if (::stat(parent.c_str(), &dir_st) != 0 || !S_ISDIR(dir_st.st_mode)) {
+            return false;
+        }
+        if ((dir_st.st_mode & (S_IWGRP | S_IWOTH)) != 0) {
+            return false;
+        }
+        if (dir_st.st_uid != uid && dir_st.st_uid != 0) {
+            return false;
+        }
+    }
+    return true;
 }
 
 std::filesystem::path
@@ -795,16 +824,18 @@ bool
 resolve_managed_daemon_command(DaemonCommand* out)
 {
     if (!out) return false;
-    std::error_code ec;
 
+#ifndef NDEBUG
+    std::error_code ec;
     if (const char* env_bin = std::getenv("CIRRUS_ICP_DAEMON"); env_bin && env_bin[0] != '\0') {
         std::filesystem::path p(env_bin);
-        if (is_executable_file(p)) {
+        if (std::filesystem::is_regular_file(p, ec) && ::access(p.c_str(), X_OK) == 0) {
             out->exec_path = p.string();
             out->args = {p.string()};
             return true;
         }
     }
+#endif
 
     const std::filesystem::path exe_dir = current_exe_dir();
     if (!exe_dir.empty()) {
@@ -815,13 +846,14 @@ resolve_managed_daemon_command(DaemonCommand* out)
             exe_dir / "../lib/cirrus/cirrus-keychain-daemon",
         };
         for (const auto& candidate : bundled) {
-            if (is_executable_file(candidate)) {
+            if (is_trusted_executable_file(candidate)) {
                 out->exec_path = candidate.string();
                 out->args = {candidate.string()};
                 return true;
             }
         }
 
+#ifndef NDEBUG
         // Dev workspace sibling checkout: <repo>/../iCloud-Keychain-for-Linux
         const std::filesystem::path dev_roots[] = {
             exe_dir / "../../../iCloud-Keychain-for-Linux",
@@ -830,27 +862,33 @@ resolve_managed_daemon_command(DaemonCommand* out)
         for (const auto& root : dev_roots) {
             const auto py = root / ".venv/bin/python3";
             const auto script = root / "icp_orion_daemon.py";
-            if (is_executable_file(py) && std::filesystem::is_regular_file(script, ec)) {
+            if (std::filesystem::is_regular_file(py, ec) &&
+                ::access(py.c_str(), X_OK) == 0 &&
+                std::filesystem::is_regular_file(script, ec)) {
                 out->exec_path = py.string();
                 out->args = {py.string(), script.string()};
                 return true;
             }
         }
+#endif
     }
 
     const char* home = std::getenv("HOME");
     std::vector<std::filesystem::path> system_bins;
     if (home && home[0] != '\0') {
+        system_bins.emplace_back(std::filesystem::path(home) / ".local/lib/cirrus/cirrus-keychain-daemon");
         system_bins.emplace_back(std::filesystem::path(home) / ".local/bin/cirrus-keychain-daemon");
         system_bins.emplace_back(std::filesystem::path(home) / ".local/bin/icp-orion-daemon");
     }
+    system_bins.emplace_back("/usr/local/lib/cirrus/cirrus-keychain-daemon");
+    system_bins.emplace_back("/usr/lib/cirrus/cirrus-keychain-daemon");
     system_bins.emplace_back("/usr/local/bin/cirrus-keychain-daemon");
     system_bins.emplace_back("/usr/local/bin/icp-orion-daemon");
     system_bins.emplace_back("/usr/bin/cirrus-keychain-daemon");
     system_bins.emplace_back("/usr/bin/icp-orion-daemon");
 
     for (const auto& candidate : system_bins) {
-        if (is_executable_file(candidate)) {
+        if (is_trusted_executable_file(candidate)) {
             out->exec_path = candidate.string();
             out->args = {candidate.string()};
             return true;

@@ -1,9 +1,12 @@
 #define ENABLE_VERBOSE_LOGS 0
 
 #include <gtk/gtk.h>
+#include <cerrno>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <cctype>
+#include <sys/random.h>
 #if defined(__GLIBC__)
 #include <malloc.h>
 #endif
@@ -29,6 +32,7 @@
 #include "util/action_util.h"
 #include "util/css_util.h"
 #include "util/jsc_util.h"
+#include "util/text_util.h"
 #include "util/uri_util.h"
 
 #include "data_item/back_forward_list.h"
@@ -109,6 +113,7 @@ struct _OrionWebviewTabContent
     // search() call, see FindController::updateFindUIAfterPageScroll). Set right before calling
     // search_next/search_previous so the handler can ignore that bogus count.
     gboolean find_suppress_next_result_callback;
+    gboolean showing_tls_error_page;
     std::unordered_set<std::string> current_page_resource_domains;
 #endif
 
@@ -2378,8 +2383,8 @@ fill_username_password(const AutofillQuery& data)
     webkit_web_view_evaluate_javascript(
         data.webview, js,
         -1, // NUL-terminated string
-        NULL, // source uri
-        AUTOFILL_WORLD, // dispatch inside isolated autofill world so event.detail crosses cleanly
+        AUTOFILL_WORLD, // world_name: dispatch inside isolated autofill world
+        NULL, // source_uri
         NULL, // cancellable
         fill_username_password_finish, // callback
         NULL  // user_data
@@ -2482,7 +2487,151 @@ struct AutofillCbData {
     orion::TabId tab_id;
     MainWindow* win;
     orion::PasswordItemId item_id{}; // optional, used only in on_fill_username_password_from_popover_menu
+    std::string expected_origin{};   // optional, used for post-dialog origin re-verification
 };
+
+static std::string
+normalize_host_for_autofill(std::string host)
+{
+    for (char& ch : host) {
+        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    }
+    if (!host.empty() && host.front() == '[') {
+        const auto close = host.find(']');
+        if (close != std::string::npos) {
+            host.resize(close + 1);
+        }
+    } else {
+        const auto colon = host.find(':');
+        if (colon != std::string::npos && host.rfind(':') == colon) {
+            host.resize(colon);
+        }
+    }
+    while (!host.empty() && host.back() == '.') {
+        host.pop_back();
+    }
+    return host;
+}
+
+static std::string
+webview_canonical_origin(WebKitWebView* webview)
+{
+    if (!webview) {
+        return "";
+    }
+    const char* uri_cstr = webkit_web_view_get_uri(webview);
+    if (!uri_cstr || uri_cstr[0] == '\0') {
+        return "";
+    }
+    orion::Uri parsed = orion::Uri::parse_strict(uri_cstr);
+    if (parsed.scheme().empty() || parsed.authority().empty()) {
+        return "";
+    }
+    std::string scheme = parsed.scheme();
+    std::string authority = parsed.authority();
+    for (char& ch : scheme) {
+        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    }
+    for (char& ch : authority) {
+        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    }
+    return scheme + "://" + authority;
+}
+
+static bool
+webview_has_tls_error(WebKitWebView* webview)
+{
+    if (!webview) {
+        return true;
+    }
+    const char* uri_cstr = webkit_web_view_get_uri(webview);
+    if (!uri_cstr || uri_cstr[0] == '\0') {
+        return true;
+    }
+    orion::Uri parsed = orion::Uri::parse_strict(uri_cstr);
+    if (parsed.known_scheme() == orion::Uri::Scheme::https) {
+        GTlsCertificate* cert = nullptr;
+        GTlsCertificateFlags tls_errors = G_TLS_CERTIFICATE_NO_FLAGS;
+        const gboolean has_tls = webkit_web_view_get_tls_info(webview, &cert, &tls_errors);
+        if (!has_tls || tls_errors != G_TLS_CERTIFICATE_NO_FLAGS) {
+            return true;
+        }
+    }
+    if (ORION_IS_WEBKIT_WEBVIEW(webview)) {
+        gint64 status_raw = static_cast<gint64>(orion::TlsStatus::none);
+        g_object_get(G_OBJECT(webview), "tls-status", &status_raw, nullptr);
+        if (static_cast<orion::TlsStatus>(status_raw) == orion::TlsStatus::failure) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool
+password_item_allowed_for_page(const orion::Uri& page_uri, const orion::PasswordItemDto& item)
+{
+    const auto page_scheme = page_uri.known_scheme();
+    if (page_scheme != orion::Uri::Scheme::https && page_scheme != orion::Uri::Scheme::http) {
+        return false;
+    }
+
+    orion::Uri item_uri = orion::Uri::parse_strict(item.url.c_str());
+    const auto item_scheme = item_uri.known_scheme();
+
+    if (page_scheme == orion::Uri::Scheme::http) {
+        // Never downgrade https:// (or schemeless) credentials onto plaintext http://.
+        // Only allow an exact http:// saved origin with exact host match.
+        if (item_scheme != orion::Uri::Scheme::http) {
+            return false;
+        }
+        const std::string page_host = normalize_host_for_autofill(page_uri.authority());
+        const std::string item_host = normalize_host_for_autofill(item_uri.authority());
+        return !page_host.empty() && page_host == item_host;
+    }
+
+    return item_scheme == orion::Uri::Scheme::https ||
+           item_scheme == orion::Uri::Scheme::http ||
+           item_scheme == orion::Uri::Scheme::empty;
+}
+
+static bool
+generate_csprng_password(size_t length, std::string* out_password)
+{
+    if (!out_password || length == 0) {
+        return false;
+    }
+    static constexpr char kCharset[] =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+    static constexpr size_t kCharsetLen = sizeof(kCharset) - 1; // 62
+    static constexpr unsigned int kUnbiasedLimit = 256U - (256U % kCharsetLen); // 248
+
+    std::string password;
+    password.reserve(length);
+
+    uint8_t buf[64];
+    while (password.size() < length) {
+        ssize_t n = ::getrandom(buf, sizeof(buf), 0);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return false;
+        }
+        for (ssize_t i = 0; i < n && password.size() < length; ++i) {
+            if (static_cast<unsigned int>(buf[i]) < kUnbiasedLimit) {
+                password.push_back(kCharset[static_cast<size_t>(buf[i]) % kCharsetLen]);
+            }
+        }
+    }
+
+    volatile uint8_t* p = buf;
+    for (size_t i = 0; i < sizeof(buf); ++i) {
+        p[i] = 0;
+    }
+
+    *out_password = std::move(password);
+    return true;
+}
 
 static void
 on_fill_username_password_from_popover_menu(GSimpleAction* action, GVariant* param, gpointer user_data)
@@ -2499,20 +2648,33 @@ on_fill_username_password_from_popover_menu(GSimpleAction* action, GVariant* par
     );
 
     OrionWebviewTabContent* tab_content = main_window_get_orion_webview_tab_content_by_tab_id(data->win, data->tab_id);
-    if (!tab_content) {
+    if (!tab_content || !tab_content->content_webview) {
         orion::log_warning(
             "on_fill_username_password_from_popover_menu: cannot find tab content for tab_id=%lld",
             data->tab_id.value
         );
         return;
     }
+
+    if (webview_has_tls_error(tab_content->content_webview)) {
+        orion::log_warning("on_fill_username_password_from_popover_menu: refusing autofill on page with TLS error");
+        return;
+    }
+
+    const std::string expected_origin = webview_canonical_origin(tab_content->content_webview);
+    if (expected_origin.empty()) {
+        orion::log_warning("on_fill_username_password_from_popover_menu: refusing autofill on page without valid origin");
+        return;
+    }
+    const char* initial_uri_cstr = webkit_web_view_get_uri(tab_content->content_webview);
+    orion::Uri initial_uri = orion::Uri::parse_strict(initial_uri_cstr ? initial_uri_cstr : "");
     
     orion::gtk::WeakRefWrapper webview_weak = tab_content->content_webview;
     orion::gtk::WeakRefWrapper win_weak = data->win;
     orion::ProfileId profile_id = main_window_get_current_profile_id(data->win);
 
     global_core_api->get_password_items({item_id},
-    [item_id,webview_weak,win_weak,profile_id](orion::GetPasswordItemsReply reply){
+    [item_id, webview_weak, win_weak, profile_id, expected_origin, initial_uri](orion::GetPasswordItemsReply reply){
         VERIFY_LOG(reply.err);
 
         if (reply.items.empty()) {
@@ -2522,6 +2684,10 @@ on_fill_username_password_from_popover_menu(GSimpleAction* action, GVariant* par
             return;
         }
         orion::PasswordItemDto item = reply.items[0];
+        if (!password_item_allowed_for_page(initial_uri, item)) {
+            orion::log_warning("on_fill_username_password_from_popover_menu: refusing scheme-incompatible password autofill");
+            return;
+        }
 
         auto win_strong = win_weak.lock();
         if (!win_strong) return;
@@ -2543,18 +2709,33 @@ on_fill_username_password_from_popover_menu(GSimpleAction* action, GVariant* par
                 .subtitle = std::move(subtitle),
                 .action_label = "Autofill",
             },
-            [webview_weak, profile_id, item = std::move(item)](orion::auth::UserAuthResult auth_result) {
+            [webview_weak, profile_id, expected_origin, item = std::move(item)](orion::auth::UserAuthResult auth_result) {
                 if (!auth_result.verified) {
                     return;
                 }
 
                 global_core_api->get_setting(profile_id, orion::settings::passwords::submit_form_automatically,
-                [webview_weak, item](orion::GetSettingReply<bool> setting_reply){
+                [webview_weak, expected_origin, item](orion::GetSettingReply<bool> setting_reply){
                     VERIFY_LOG(setting_reply.err);
 
                     auto webview_strong = webview_weak.lock();
                     if (!webview_strong) return;
                     WebKitWebView* webview = WEBKIT_WEB_VIEW(webview_strong.get());
+
+                    // Re-verify origin and TLS state after async authentication to prevent TOCTOU autofill.
+                    if (webview_has_tls_error(webview)) {
+                        orion::log_warning("on_fill_username_password_from_popover_menu: aborting autofill due to TLS error after auth");
+                        return;
+                    }
+                    const std::string current_origin = webview_canonical_origin(webview);
+                    if (current_origin != expected_origin) {
+                        orion::log_warning(
+                            "on_fill_username_password_from_popover_menu: origin changed after auth (%s -> %s); aborting autofill",
+                            expected_origin.c_str(),
+                            current_origin.c_str()
+                        );
+                        return;
+                    }
 
                     fill_username_password(AutofillQuery{
                         .webview = webview,
@@ -2568,39 +2749,21 @@ on_fill_username_password_from_popover_menu(GSimpleAction* action, GVariant* par
     });
 }
 
-struct SuggestNewPasswordData {
-    WebKitWebView* webview;
-    gboolean copy_to_clipboard;
-};
-
 static void
-on_suggest_new_password_finish(GObject* source_object, GAsyncResult* res, gpointer user_data)
+on_suggest_new_password(GSimpleAction* action, GVariant* param, gpointer user_data)
 {
-    auto data = static_cast<SuggestNewPasswordData*>(user_data);
-    defer([data]{ delete data; });
+    WebKitWebView* webview = WEBKIT_WEB_VIEW(user_data);
+    gboolean copy_to_clipboard = g_variant_get_boolean(param);
 
-    WebKitWebView* webview = WEBKIT_WEB_VIEW(source_object);
-
-    GError* error = NULL;
-    JSCValue* value = webkit_web_view_evaluate_javascript_finish(webview, res, &error);
-    if (error) {
-        defer([error]{ g_error_free(error); });
-        orion::log_error("on_suggest_new_password_finish: failed to run javascript: %s", error->message);
+    std::string password;
+    if (!generate_csprng_password(16, &password)) {
+        orion::log_error("on_suggest_new_password: failed to generate cryptographic random password");
         return;
     }
 
-    if (!jsc_value_is_string(value)) {
-        orion::log_error("on_suggest_new_password_finish: javascript did not return a string");
-        return;
-    }
+    orion::log_debug("on_suggest_new_password: generated CSPRNG password of length %zu", password.size());
 
-    std::string password = orion::jsc::value_to_string(value);
-
-    orion::log_debug("on_suggest_new_password_finish: generated password of length %zu",
-        password.size()
-    );
-
-    if (data->copy_to_clipboard) {
+    if (copy_to_clipboard) {
         GdkDisplay* display = gdk_display_get_default();
         GdkClipboard* clipboard = gdk_display_get_clipboard(display);
         gdk_clipboard_set_text(clipboard, password.c_str());
@@ -2616,48 +2779,21 @@ on_suggest_new_password_finish(GObject* source_object, GAsyncResult* res, gpoint
 }
 
 static void
-on_suggest_new_password(GSimpleAction* action, GVariant* param, gpointer user_data)
-{
-    WebKitWebView* webview = WEBKIT_WEB_VIEW(user_data);
-    gboolean copy_to_clipboard = g_variant_get_boolean(param);
-
-    const char* js = R"(
-        (function() {
-            const charset = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
-            const len = 16;
-            let out = "";
-
-            const arr = new Uint8Array(len);
-            crypto.getRandomValues(arr);
-
-            for (let i = 0; i < len; i++) {
-                out += charset[arr[i] % charset.length];
-            }
-            return out;   // return directly (string)
-        })();
-    )";
-
-    SuggestNewPasswordData* data = new SuggestNewPasswordData{
-        .webview = webview,
-        .copy_to_clipboard = copy_to_clipboard,
-    };
-
-    webkit_web_view_evaluate_javascript(
-        webview, js,
-        -1, // NUL-terminated string
-        NULL, // source uri
-        NULL, // default JS world
-        NULL, // cancellable
-        on_suggest_new_password_finish, // callback
-        data  // user_data
-    );
-}
-
-static void
 on_open_fill_password_dialog(GSimpleAction* action, GVariant* param, gpointer user_data)
 {
     AutofillCbData* data = static_cast<AutofillCbData*>(user_data);
     defer([data]{ delete data; });
+
+    OrionWebviewTabContent* initial_content = main_window_get_orion_webview_tab_content_by_tab_id(data->win, data->tab_id);
+    if (!initial_content || !initial_content->content_webview ||
+        webview_has_tls_error(initial_content->content_webview)) {
+        orion::log_warning("on_open_fill_password_dialog: refusing to open password dialog for tab with missing webview or TLS error");
+        return;
+    }
+    const std::string expected_origin = webview_canonical_origin(initial_content->content_webview);
+    if (expected_origin.empty()) {
+        return;
+    }
 
     FillPasswordDialogResultCb result_cb = [](std::string username, std::string password, gpointer user_data)->bool{
         AutofillCbData* data = static_cast<AutofillCbData*>(user_data);
@@ -2666,24 +2802,37 @@ on_open_fill_password_dialog(GSimpleAction* action, GVariant* param, gpointer us
         orion::log_debug("FillPasswordDialogResultCb: credentials submitted for autofill");
         
         OrionWebviewTabContent* content = main_window_get_orion_webview_tab_content_by_tab_id(data->win, data->tab_id);
-        if (!content) {
+        if (!content || !content->content_webview) {
             orion::log_warning("open_fill_password_dialog: cannot find tab content for tab_id=%lld",
                 data->tab_id.value
             );
             return false;
         }
 
+        if (webview_has_tls_error(content->content_webview) ||
+            webview_canonical_origin(content->content_webview) != data->expected_origin) {
+            orion::log_warning("open_fill_password_dialog: origin changed or TLS error active; aborting autofill");
+            return false;
+        }
+
         MainWindow* main_window = MAIN_WINDOW(gtk_widget_get_root(GTK_WIDGET(content)));
         orion::ProfileId profile_id = main_window_get_current_profile_id(main_window);
         orion::gtk::WeakRefWrapper webview_weak(content->content_webview);
+        std::string expected_origin_copy = data->expected_origin;
 
         global_core_api->get_setting(profile_id, orion::settings::passwords::submit_form_automatically,
-            [webview_weak,username,password](orion::GetSettingReply<bool> reply){
+            [webview_weak, username, password, expected_origin_copy](orion::GetSettingReply<bool> reply){
                 VERIFY_LOG(reply.err);
 
                 auto webview_strong = webview_weak.lock();
                 if (!webview_strong) return;
                 WebKitWebView* webview = WEBKIT_WEB_VIEW(webview_strong.get());
+
+                if (webview_has_tls_error(webview) ||
+                    webview_canonical_origin(webview) != expected_origin_copy) {
+                    orion::log_warning("open_fill_password_dialog: origin changed or TLS error active before fill; aborting");
+                    return;
+                }
 
                 fill_username_password(AutofillQuery{
                     .webview = webview,
@@ -2699,6 +2848,7 @@ on_open_fill_password_dialog(GSimpleAction* action, GVariant* param, gpointer us
     AutofillCbData* cb_data = new AutofillCbData{
         .tab_id = data->tab_id,
         .win = data->win,
+        .expected_origin = expected_origin,
     };
 
     FillPasswordDialog* dialog = APP_FILL_PASSWORD_DIALOG(fill_password_dialog_new(result_cb, cb_data));
@@ -2724,11 +2874,27 @@ static void
 populate_autofill_menu(GMenu* menu, WebKitWebView* webview, AutofillType type)
 {
     const char* uri_string = webkit_web_view_get_uri(WEBKIT_WEB_VIEW(webview));
-    orion::Uri uri = orion::Uri::parse_strict(uri_string);
+    orion::Uri uri = orion::Uri::parse_strict(uri_string ? uri_string : "");
 
     MainWindow* main_window = MAIN_WINDOW(gtk_widget_get_root(GTK_WIDGET(webview)));
     if (!main_window) {
         orion::log_debug("populate_autofill_menu: cannot find main window");
+        return;
+    }
+
+    if (webview_has_tls_error(webview)) {
+        orion::log_warning("populate_autofill_menu: refusing to offer credentials on page with TLS error");
+        return;
+    }
+
+    const auto page_scheme = uri.known_scheme();
+    if (page_scheme != orion::Uri::Scheme::https && page_scheme != orion::Uri::Scheme::http) {
+        orion::log_debug("populate_autofill_menu: skipping autofill for non-HTTP(S) scheme");
+        return;
+    }
+
+    const std::string expected_origin = webview_canonical_origin(webview);
+    if (expected_origin.empty()) {
         return;
     }
 
@@ -2744,11 +2910,11 @@ populate_autofill_menu(GMenu* menu, WebKitWebView* webview, AutofillType type)
     orion::gtk::WeakRefWrapper webview_weak(webview);
 
     global_core_api->get_password_item_ids(query,
-    [menu_weak,win_weak,tab_id,type,webview_weak](orion::GetPasswordItemIdsReply reply){
+    [menu_weak, win_weak, tab_id, type, webview_weak, uri, expected_origin](orion::GetPasswordItemIdsReply reply){
         VERIFY_LOG(reply.err);
 
         global_core_api->get_password_items(reply.ids,
-        [menu_weak,win_weak,tab_id,type,webview_weak](orion::GetPasswordItemsReply reply){
+        [menu_weak, win_weak, tab_id, type, webview_weak, uri, expected_origin](orion::GetPasswordItemsReply reply){
             VERIFY_LOG(reply.err);
 
             auto menu_strong = menu_weak.lock();
@@ -2763,6 +2929,18 @@ populate_autofill_menu(GMenu* menu, WebKitWebView* webview, AutofillType type)
             if (!webview_strong) return;
             WebKitWebView* webview = WEBKIT_WEB_VIEW(webview_strong.get());
 
+            if (webview_has_tls_error(webview) || webview_canonical_origin(webview) != expected_origin) {
+                return;
+            }
+
+            std::vector<orion::PasswordItemDto> filtered_items;
+            filtered_items.reserve(reply.items.size());
+            for (const orion::PasswordItemDto& item : reply.items) {
+                if (password_item_allowed_for_page(uri, item)) {
+                    filtered_items.push_back(item);
+                }
+            }
+
             GSimpleAction* action = g_simple_action_new("open-fill-password-dialog", NULL);
             AutofillCbData* cb_data = new AutofillCbData{
                 .tab_id = tab_id,
@@ -2774,7 +2952,7 @@ populate_autofill_menu(GMenu* menu, WebKitWebView* webview, AutofillType type)
             // action name already
             g_action_map_add_action(G_ACTION_MAP(win), G_ACTION(action));
 
-            if (reply.items.empty()) {
+            if (filtered_items.empty()) {
                 // no saved passwords for this particular website
                 GMenu* section = g_menu_new();
                 defer([section]{ g_object_unref(section); });
@@ -2789,7 +2967,7 @@ populate_autofill_menu(GMenu* menu, WebKitWebView* webview, AutofillType type)
                     defer([section]{ g_object_unref(section); });
                     g_menu_append_section(menu, NULL, G_MENU_MODEL(section));
 
-                    for (const orion::PasswordItemDto& item : reply.items) {
+                    for (const orion::PasswordItemDto& item : filtered_items) {
                         std::string action_name = "on-fill-username-password-from-popover-menu";
                         GSimpleAction* action = g_simple_action_new(
                             action_name.c_str(), G_VARIANT_TYPE_INT64
@@ -3397,6 +3575,338 @@ orion_webview_tab_content_reader_mode_webview_obtained(OrionWebviewTabContent* s
     gtk_widget_set_parent(GTK_WIDGET(self->reader_mode_webview), GTK_WIDGET(self));
 }
 
+static std::string
+escape_js_string_literal(std::string_view input)
+{
+    std::string out;
+    out.reserve(input.size() + 16);
+    out.push_back('"');
+    for (size_t i = 0; i < input.size(); ++i) {
+        const unsigned char ch = static_cast<unsigned char>(input[i]);
+        // Escape UTF-8 U+2028 (E2 80 A8) and U+2029 (E2 80 A9) line terminators.
+        if (ch == 0xE2 && i + 2 < input.size() &&
+            static_cast<unsigned char>(input[i + 1]) == 0x80) {
+            const unsigned char b2 = static_cast<unsigned char>(input[i + 2]);
+            if (b2 == 0xA8) {
+                out += "\\u2028";
+                i += 2;
+                continue;
+            }
+            if (b2 == 0xA9) {
+                out += "\\u2029";
+                i += 2;
+                continue;
+            }
+        }
+        switch (ch) {
+            case '\\': out += "\\\\"; break;
+            case '"':  out += "\\\""; break;
+            case '\'': out += "\\u0027"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            case '\b': out += "\\b"; break;
+            case '\f': out += "\\f"; break;
+            case '<':  out += "\\u003c"; break;
+            case '>':  out += "\\u003e"; break;
+            default:
+                if (ch < 0x20) {
+                    char buf[8];
+                    std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned int>(ch));
+                    out += buf;
+                } else {
+                    out.push_back(static_cast<char>(ch));
+                }
+                break;
+        }
+    }
+    out.push_back('"');
+    return out;
+}
+
+static bool
+is_safe_reader_attr_url(std::string_view val)
+{
+    size_t start = 0;
+    while (start < val.size() && static_cast<unsigned char>(val[start]) <= 0x20) {
+        ++start;
+    }
+    val.remove_prefix(start);
+    if (val.empty()) {
+        return true;
+    }
+    std::string scheme;
+    bool found_colon = false;
+    size_t colon_pos = 0;
+    for (size_t i = 0; i < val.size(); ++i) {
+        const unsigned char ch = static_cast<unsigned char>(val[i]);
+        if (ch == '/' || ch == '?' || ch == '#') {
+            break;
+        }
+        if (ch == '&') {
+            // Reject HTML-entity obfuscated schemes before any path delimiter.
+            return false;
+        }
+        if (ch == ':') {
+            found_colon = true;
+            colon_pos = i;
+            break;
+        }
+        if (ch > 0x20) {
+            scheme.push_back(static_cast<char>(std::tolower(ch)));
+        }
+    }
+    if (!found_colon) {
+        return true; // Relative URL
+    }
+    if (scheme == "http" || scheme == "https" || scheme == "mailto" || scheme == "tel") {
+        return true;
+    }
+    if (scheme == "data") {
+        std::string rest;
+        for (size_t i = colon_pos + 1; i < val.size() && rest.size() < 24; ++i) {
+            const unsigned char ch = static_cast<unsigned char>(val[i]);
+            if (ch > 0x20) {
+                rest.push_back(static_cast<char>(std::tolower(ch)));
+            }
+        }
+        return rest.rfind("image/png", 0) == 0 ||
+               rest.rfind("image/jpeg", 0) == 0 ||
+               rest.rfind("image/jpg", 0) == 0 ||
+               rest.rfind("image/gif", 0) == 0 ||
+               rest.rfind("image/webp", 0) == 0 ||
+               rest.rfind("image/avif", 0) == 0 ||
+               rest.rfind("image/bmp", 0) == 0 ||
+               rest.rfind("image/x-icon", 0) == 0;
+    }
+    return false;
+}
+
+static std::string
+sanitize_reader_html(std::string_view html)
+{
+    auto is_blocked_container = [](std::string_view tag) {
+        return tag == "script" || tag == "iframe" || tag == "object" || tag == "applet";
+    };
+    auto is_blocked_void = [](std::string_view tag) {
+        return tag == "embed" || tag == "base" || tag == "meta" || tag == "link";
+    };
+    auto is_url_attr = [](std::string_view attr) {
+        return attr == "href" || attr == "src" || attr == "xlink:href" ||
+               attr == "action" || attr == "formaction" || attr == "poster" ||
+               attr == "background" || attr == "data";
+    };
+
+    std::string out;
+    out.reserve(html.size());
+    const size_t n = html.size();
+    size_t i = 0;
+
+    while (i < n) {
+        if (html[i] != '<') {
+            out.push_back(html[i++]);
+            continue;
+        }
+        // Strip HTML comments.
+        if (i + 4 <= n && html.compare(i, 4, "<!--") == 0) {
+            const size_t end_comment = html.find("-->", i + 4);
+            i = (end_comment == std::string_view::npos) ? n : (end_comment + 3);
+            continue;
+        }
+        // Strip processing instructions / doctypes.
+        if (i + 1 < n && (html[i + 1] == '!' || html[i + 1] == '?')) {
+            const size_t end_tag = html.find('>', i + 2);
+            i = (end_tag == std::string_view::npos) ? n : (end_tag + 1);
+            continue;
+        }
+
+        size_t pos = i + 1;
+        bool is_closing = false;
+        if (pos < n && html[pos] == '/') {
+            is_closing = true;
+            ++pos;
+        }
+        const size_t name_start = pos;
+        while (pos < n) {
+            const unsigned char ch = static_cast<unsigned char>(html[pos]);
+            if (std::isalnum(ch) || ch == '-' || ch == ':' || ch == '_') {
+                ++pos;
+            } else {
+                break;
+            }
+        }
+        if (pos == name_start) {
+            out += "&lt;";
+            ++i;
+            continue;
+        }
+
+        std::string tag;
+        tag.reserve(pos - name_start);
+        for (size_t k = name_start; k < pos; ++k) {
+            tag.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(html[k]))));
+        }
+
+        // Find end of tag, respecting quoted attribute values.
+        size_t tag_end = pos;
+        char quote = '\0';
+        while (tag_end < n) {
+            const char c = html[tag_end];
+            if (quote != '\0') {
+                if (c == quote) {
+                    quote = '\0';
+                }
+            } else if (c == '"' || c == '\'') {
+                quote = c;
+            } else if (c == '>') {
+                break;
+            }
+            ++tag_end;
+        }
+        const size_t next_i = (tag_end < n) ? (tag_end + 1) : n;
+
+        if (is_closing) {
+            if (!is_blocked_container(tag) && !is_blocked_void(tag)) {
+                out += "</";
+                out += tag;
+                out.push_back('>');
+            }
+            i = next_i;
+            continue;
+        }
+
+        bool self_closing = false;
+        size_t attr_end = tag_end;
+        while (attr_end > pos && std::isspace(static_cast<unsigned char>(html[attr_end - 1]))) {
+            --attr_end;
+        }
+        if (attr_end > pos && html[attr_end - 1] == '/') {
+            self_closing = true;
+            --attr_end;
+        }
+
+        if (is_blocked_container(tag)) {
+            i = next_i;
+            if (!self_closing) {
+                // Skip container body until matching closing tag.
+                const std::string close_needle = "</" + tag;
+                while (i < n) {
+                    if (html[i] == '<' && i + close_needle.size() <= n) {
+                        bool match = true;
+                        for (size_t m = 0; m < close_needle.size(); ++m) {
+                            if (static_cast<char>(std::tolower(static_cast<unsigned char>(html[i + m]))) != close_needle[m]) {
+                                match = false;
+                                break;
+                            }
+                        }
+                        if (match) {
+                            const size_t after = i + close_needle.size();
+                            if (after == n || html[after] == '>' || std::isspace(static_cast<unsigned char>(html[after]))) {
+                                const size_t close_gt = html.find('>', after);
+                                i = (close_gt == std::string_view::npos) ? n : (close_gt + 1);
+                                break;
+                            }
+                        }
+                    }
+                    ++i;
+                }
+            }
+            continue;
+        }
+
+        if (is_blocked_void(tag)) {
+            i = next_i;
+            continue;
+        }
+
+        out.push_back('<');
+        out += tag;
+
+        // Parse and filter attributes.
+        size_t a = pos;
+        while (a < attr_end) {
+            while (a < attr_end && (std::isspace(static_cast<unsigned char>(html[a])) || html[a] == '/')) {
+                ++a;
+            }
+            if (a >= attr_end) {
+                break;
+            }
+            const size_t aname_start = a;
+            while (a < attr_end && !std::isspace(static_cast<unsigned char>(html[a])) && html[a] != '=' && html[a] != '/') {
+                ++a;
+            }
+            std::string attr_name;
+            attr_name.reserve(a - aname_start);
+            for (size_t k = aname_start; k < a; ++k) {
+                attr_name.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(html[k]))));
+            }
+
+            while (a < attr_end && std::isspace(static_cast<unsigned char>(html[a]))) {
+                ++a;
+            }
+            bool has_val = false;
+            std::string_view attr_val;
+            if (a < attr_end && html[a] == '=') {
+                has_val = true;
+                ++a;
+                while (a < attr_end && std::isspace(static_cast<unsigned char>(html[a]))) {
+                    ++a;
+                }
+                if (a < attr_end && (html[a] == '"' || html[a] == '\'')) {
+                    const char q = html[a++];
+                    const size_t vstart = a;
+                    while (a < attr_end && html[a] != q) {
+                        ++a;
+                    }
+                    attr_val = html.substr(vstart, a - vstart);
+                    if (a < attr_end && html[a] == q) {
+                        ++a;
+                    }
+                } else {
+                    const size_t vstart = a;
+                    while (a < attr_end && !std::isspace(static_cast<unsigned char>(html[a]))) {
+                        ++a;
+                    }
+                    attr_val = html.substr(vstart, a - vstart);
+                }
+            }
+
+            if (attr_name.empty()) {
+                continue;
+            }
+            if (attr_name.rfind("on", 0) == 0 || attr_name == "srcdoc") {
+                continue;
+            }
+            if (has_val && is_url_attr(attr_name) && !is_safe_reader_attr_url(attr_val)) {
+                continue;
+            }
+
+            out.push_back(' ');
+            out += attr_name;
+            if (has_val) {
+                out += "=\"";
+                for (char ch : attr_val) {
+                    if (ch == '"') {
+                        out += "&quot;";
+                    } else {
+                        out.push_back(ch);
+                    }
+                }
+                out.push_back('"');
+            }
+        }
+
+        if (self_closing) {
+            out += " />";
+        } else {
+            out.push_back('>');
+        }
+        i = next_i;
+    }
+
+    return out;
+}
+
 static void
 orion_webview_tab_content_load_reader_content_html_in_reader_webview(OrionWebviewTabContent* self,
     std::string&& doc, std::string&& origin_uri, std::string&& text_for_initial_offset)
@@ -3412,9 +3922,11 @@ orion_webview_tab_content_load_reader_content_html_in_reader_webview(OrionWebvie
         }
 
         std::string init_script = std::format(R"(
-            window.__epoch = '{}';
-            window.textForInitialOffset = '{}';
-        )", self->cpp_data.current_reader_epoch, text_for_initial_offset);
+            window.__epoch = {};
+            window.textForInitialOffset = {};
+        )",
+            escape_js_string_literal(self->cpp_data.current_reader_epoch),
+            escape_js_string_literal(text_for_initial_offset));
 
         self->prev_reader_init_script = webkit_user_script_new_for_world(init_script.c_str(), WEBKIT_USER_CONTENT_INJECT_TOP_FRAME,
             WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START, READABILITY_SCRIPT_WORLD, NULL, NULL);
@@ -3614,11 +4126,19 @@ handle_reader_data_received(OrionWebviewTabContent* self, JSCValue* val_with_epo
 
     auto reader_border_shadow_enabled = orion::gtk::get_enum_action_state<orion::settings::ReaderModeBorderShadowEnabled>(win, "reader-mode-border-shadow-enabled");
 
+    // Validate READER-URL scheme (allow only http:// or https://) and escape/sanitize all untrusted fields.
+    orion::Uri parsed_reader_uri = orion::Uri::parse_strict(uri.c_str());
+    const bool valid_reader_url =
+        parsed_reader_uri.known_scheme() == orion::Uri::Scheme::http ||
+        parsed_reader_uri.known_scheme() == orion::Uri::Scheme::https;
+    std::string safe_reader_url = valid_reader_url ? uri : "";
+    std::string reader_origin_uri = valid_reader_url ? uri : "about:blank";
+
     orion::str::PlaceholderMap dict = {
-        {"READER-URL", uri},
-        {"READER-TITLE", title},
-        {"READER-CONTENT", content},
-        {"READER-BYLINE", byline},
+        {"READER-URL", orion::text::escape_html_text(safe_reader_url)},
+        {"READER-TITLE", orion::text::escape_html_text(title)},
+        {"READER-CONTENT", sanitize_reader_html(content)},
+        {"READER-BYLINE", orion::text::escape_html_text(byline)},
         {"READER-BACKGROUND", background_type_to_css(background_type)},
         {"READER-FONTNAME", orion::font_name_to_css_class_name(font)},
         {"READER-FONTFAMILY", orion::font_name_to_css_font_family(font)},
@@ -3633,7 +4153,7 @@ handle_reader_data_received(OrionWebviewTabContent* self, JSCValue* val_with_epo
 
     std::string script = orion::str::parse_string_prepend_append_and_replace_placeholders(template_string, "", "", dict, true);
 
-    orion_webview_tab_content_load_reader_content_html_in_reader_webview(self, std::move(script), std::move(uri), std::move(text_for_initial_offset));
+    orion_webview_tab_content_load_reader_content_html_in_reader_webview(self, std::move(script), std::move(reader_origin_uri), std::move(text_for_initial_offset));
 
     self->cpp_data.prev_font_name = font; //sadly cannot avoid a race condition but it should be unlikely to trigger and makes for an only mild visual issue
 }
@@ -3766,7 +4286,12 @@ on_handle_certificate_warning_allow_always(VisitUnsecureWebsiteDialog* dialog, g
 
 static void
 handle_certificate_warning_received(OrionWebviewTabContent* self, JSCValue* val)
-{    
+{
+    if (!self->showing_tls_error_page) {
+        orion::log_warning("handle_certificate_warning_received: ignoring message while TLS error page is not shown");
+        return;
+    }
+
     if (!jsc_value_is_string(val)) {
         orion::log_warning("handle_certificate_warning_received: received non-string value");
         return;
@@ -4036,6 +4561,11 @@ on_webview_load_changed(WebKitWebView* self, WebKitLoadEvent event, gpointer use
     orion::log_verbose("on_webview_load_changed: tab_id=%lld event=%d", tab_id.value, event);
 
     if (event == WEBKIT_LOAD_STARTED) {
+        if (g_object_get_data(G_OBJECT(self), "orion-tls-error-page-pending") != NULL) {
+            content->showing_tls_error_page = TRUE;
+        } else {
+            content->showing_tls_error_page = FALSE;
+        }
         content->current_page_resource_domains.clear();
         g_signal_emit(content, obj_signals[SIG_CURRENT_PAGE_RESOURCES_CHANGED], 0);
     }
@@ -4055,6 +4585,12 @@ on_webview_load_changed(WebKitWebView* self, WebKitLoadEvent event, gpointer use
     }
     else if (event == WEBKIT_LOAD_COMMITTED)
     {
+        if (g_object_get_data(G_OBJECT(self), "orion-tls-error-page-pending") != NULL) {
+            g_object_set_data(G_OBJECT(self), "orion-tls-error-page-pending", NULL);
+            content->showing_tls_error_page = TRUE;
+        } else {
+            content->showing_tls_error_page = FALSE;
+        }
         content->web_process_terminated = FALSE;
         content->has_committed_load = TRUE;
         content->attempted_bf_restore = FALSE;
@@ -4292,6 +4828,11 @@ orion_webview_tab_content_load_uri(OrionWebviewTabContent* content, orion::Uri u
     }
 
     content->suppress_next_history_entry = FALSE;
+    content->showing_tls_error_page = FALSE;
+    if (content->content_webview) {
+        g_object_set_data(G_OBJECT(content->content_webview), "orion-tls-error-page-pending", NULL);
+        orion_webkit_webview_clear_crashed_uri(ORION_WEBKIT_WEBVIEW(content->content_webview));
+    }
     content->last_active_monotonic_us = g_get_monotonic_time();
 
     bool widget_obtained = false;

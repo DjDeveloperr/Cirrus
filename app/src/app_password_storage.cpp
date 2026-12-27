@@ -14,10 +14,12 @@
 
 #include <chrono>
 #include <cstdlib>
+#include <filesystem>
 #include <mutex>
 #include <set>
 #include <string>
 #include <sys/stat.h>
+#include <unistd.h>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -175,14 +177,52 @@ icp_vault_path()
     return cfg.empty() ? "" : (cfg + "/icp/vault.enc");
 }
 
+#if defined(ENABLE_WEBKIT) && ENABLE_WEBKIT
+#ifndef NDEBUG
 bool
 is_regular_file(const std::string& path)
 {
     struct stat st{};
     return !path.empty() && stat(path.c_str(), &st) == 0 && S_ISREG(st.st_mode);
 }
+#endif
 
-#if defined(ENABLE_WEBKIT) && ENABLE_WEBKIT
+bool
+is_trusted_executable_file(const std::string& path)
+{
+    if (path.empty()) {
+        return false;
+    }
+    struct stat st{};
+    if (stat(path.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) {
+        return false;
+    }
+    if (access(path.c_str(), X_OK) != 0) {
+        return false;
+    }
+    if ((st.st_mode & (S_IWGRP | S_IWOTH)) != 0) {
+        return false;
+    }
+    const uid_t uid = getuid();
+    if (st.st_uid != uid && st.st_uid != 0) {
+        return false;
+    }
+    const std::filesystem::path parent = std::filesystem::path(path).parent_path();
+    if (!parent.empty()) {
+        struct stat dir_st{};
+        if (stat(parent.c_str(), &dir_st) != 0 || !S_ISDIR(dir_st.st_mode)) {
+            return false;
+        }
+        if ((dir_st.st_mode & (S_IWGRP | S_IWOTH)) != 0) {
+            return false;
+        }
+        if (dir_st.st_uid != uid && dir_st.st_uid != 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
 std::mutex g_legacy_icp_mutex;
 bool g_legacy_icp_loaded = false;
 time_t g_legacy_icp_mtime = 0;
@@ -192,15 +232,17 @@ std::vector<PasswordItemDto> g_legacy_icp_cached;
 std::string
 find_icp_helper_path()
 {
+#ifndef NDEBUG
     const char* helper_env = std::getenv("ORION_ICP_HELPER");
     if (helper_env && helper_env[0] != '\0' && is_regular_file(helper_env)) {
         return std::string(helper_env);
     }
+#endif
 
     const std::string cfg = xdg_config_home();
     if (!cfg.empty()) {
         const std::string candidate = cfg + "/icp/orion-export";
-        if (is_regular_file(candidate)) {
+        if (is_trusted_executable_file(candidate)) {
             return candidate;
         }
     }
@@ -208,17 +250,46 @@ find_icp_helper_path()
     const std::string data = xdg_data_home();
     if (!data.empty()) {
         const std::string candidate = data + "/icp/orion-export";
-        if (is_regular_file(candidate)) {
+        if (is_trusted_executable_file(candidate)) {
             return candidate;
         }
     }
 
+    const char* home = std::getenv("HOME");
+    if (home && home[0] != '\0') {
+        const std::string local_candidates[] = {
+            std::string(home) + "/.local/lib/cirrus/orion-icp-export",
+            std::string(home) + "/.local/bin/orion-icp-export",
+        };
+        for (const auto& candidate : local_candidates) {
+            if (is_trusted_executable_file(candidate)) {
+                return candidate;
+            }
+        }
+    }
+
+    static const char* const kSystemCandidates[] = {
+        "/usr/local/lib/cirrus/orion-icp-export",
+        "/usr/lib/cirrus/orion-icp-export",
+        "/usr/local/bin/orion-icp-export",
+        "/usr/bin/orion-icp-export",
+    };
+    for (const char* candidate : kSystemCandidates) {
+        if (is_trusted_executable_file(candidate)) {
+            return std::string(candidate);
+        }
+    }
+
+#ifndef NDEBUG
     gchar* in_path = g_find_program_in_path("orion-icp-export");
     if (in_path) {
         std::string found(in_path);
         g_free(in_path);
-        return found;
+        if (is_trusted_executable_file(found)) {
+            return found;
+        }
     }
+#endif
     return "";
 }
 
@@ -248,11 +319,13 @@ load_icp_password_items_legacy_fallback()
         return g_legacy_icp_cached;
     }
 
-    const char* py_env = std::getenv("ORION_ICP_PYTHON");
     std::vector<gchar*> argv;
+#ifndef NDEBUG
+    const char* py_env = std::getenv("ORION_ICP_PYTHON");
     if (py_env && py_env[0] != '\0' && is_regular_file(py_env)) {
         argv.push_back(const_cast<gchar*>(py_env));
     }
+#endif
     argv.push_back(const_cast<gchar*>(helper.c_str()));
     argv.push_back(nullptr);
 

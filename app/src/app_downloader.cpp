@@ -1,6 +1,7 @@
 #define ENABLE_VERBOSE_LOGS 0
 
 #include "app_downloader.h"
+#include "util/downloads_util.h"
 
 #include <common/src/error.h>
 #include <common/src/file_system.h>
@@ -293,7 +294,25 @@ private:
     downloader_open_file(SoupDownloader* downloader)
     {
         auto& m_impl = downloader->m_impl;
-        GFile* file = g_file_new_for_path(downloader->m_target_path.value().c_str());
+        const std::filesystem::path target_path(downloader->m_target_path.value());
+        std::error_code ec;
+        const auto sym_status = std::filesystem::symlink_status(target_path, ec);
+        if (target_path.empty()
+            || !target_path.has_filename()
+            || target_path.filename() == "."
+            || target_path.filename() == ".."
+            || std::filesystem::is_symlink(sym_status))
+        {
+            orion::log_error("SoupDownloader: refusing unsafe target path \"%s\"", target_path.c_str());
+            if (m_impl->input_stream)
+            {
+                g_input_stream_close_async(m_impl->input_stream, G_PRIORITY_DEFAULT, NULL, NULL, NULL);
+                g_clear_object(&m_impl->input_stream);
+            }
+            downloader->finish_with_error(orion::Error(orion::ErrorCode::open, "refusing unsafe target path", __FILE__, __LINE__));
+            return;
+        }
+        GFile* file = g_file_new_for_path(target_path.c_str());
         defer([file]{ g_object_unref(file); });
         m_impl->cancellable = g_cancellable_new();
         auto* downloader_weak = new std::weak_ptr<SoupDownloader>(downloader->weak_from_this());
@@ -504,6 +523,7 @@ private:
                     g_free(unescaped_string);
                 }
             }
+            filename = sanitize_download_filename(filename);
             m_recommended_filename_cb(filename);
         }
         if(m_content_type_cb)

@@ -362,9 +362,11 @@ interface Runtime {
         [Undefined=Missing,Null=Missing] optional ConnectInfo connectInfo
     );
 
+    [Tags=Chrome,Firefox,BackgroundScript,ExtensionPage,OffscreenDocument]
+    [Permissions="nativeMessaging"]
     [Implementation=JavaScript("Runtime.connectNative")]
     function Port connectNative(
-        [Pattern="^\\w+(\\.\\w+)*$"] string application
+        [Pattern="^[a-z0-9_]+(\\.[a-z0-9_]+)*$"] string application
     );
 
     [Implementation=JavaScript("Runtime.sendMessage")]
@@ -397,24 +399,27 @@ interface Runtime {
         AnyCallback callback
     );
 
-    [Tags=Chrome]
+    [Tags=Chrome,BackgroundScript,ExtensionPage,OffscreenDocument]
+    [Permissions="nativeMessaging"]
     [Implementation=JavaScript("Runtime.sendNativeMessage")]
     function Promise<any> sendNativeMessage(
-        [Pattern="^\\w+(\\.\\w+)*$"] string application,
+        [Pattern="^[a-z0-9_]+(\\.[a-z0-9_]+)*$"] string application,
         object message
     );
 
-    [Tags=Firefox]
+    [Tags=Firefox,BackgroundScript,ExtensionPage,OffscreenDocument]
+    [Permissions="nativeMessaging"]
     [Implementation=JavaScript("Runtime.sendNativeMessage")]
     function Promise<any> sendNativeMessage(
-        [Pattern="^\\w+(\\.\\w+)*$"] string application,
+        [Pattern="^[a-z0-9_]+(\\.[a-z0-9_]+)*$"] string application,
         any message
     );
 
-    [Tags=Chrome,Firefox]
+    [Tags=Chrome,Firefox,BackgroundScript,ExtensionPage,OffscreenDocument]
+    [Permissions="nativeMessaging"]
     [Implementation=JavaScript("Runtime.sendNativeMessage")]
     function void sendNativeMessage(
-        [Pattern="^\\w+(\\.\\w+)*$"] string application,
+        [Pattern="^[a-z0-9_]+(\\.[a-z0-9_]+)*$"] string application,
         object message,
         AnyCallback callback
     );
@@ -459,6 +464,8 @@ interface Runtime {
     );
 
     [Internal]
+    [Tags=Chrome,Firefox,BackgroundScript,ExtensionPage,OffscreenDocument]
+    [Permissions="nativeMessaging"]
     function Promise<any> __sendNativeMessage(
         string application,
         any message
@@ -478,6 +485,8 @@ interface Runtime {
     );
 
     [Internal]
+    [Tags=Chrome,Firefox,BackgroundScript,ExtensionPage,OffscreenDocument]
+    [Permissions="nativeMessaging"]
     function Promise<void> __portConnectNative(
         string socket,
         string application

@@ -7,6 +7,7 @@
 #include "platform/webauthn_fido2.h"
 #include "util/jsc_util.h"
 #include "util/ref_util.h"
+#include "window/main_window/orion_window_iface.h"
 
 #include <common/src/defer.h>
 #include <common/src/log.h>
@@ -25,6 +26,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <functional>
 #include <memory>
 #include <set>
@@ -91,10 +93,113 @@ is_regular_file(const std::string& path)
     return !path.empty() && stat(path.c_str(), &st) == 0 && S_ISREG(st.st_mode);
 }
 
+#ifndef NDEBUG
 bool
 is_executable_file(const std::string& path)
 {
     return is_regular_file(path) && access(path.c_str(), X_OK) == 0;
+}
+#endif
+
+bool
+is_trusted_executable_file(const std::string& path)
+{
+    if (path.empty()) {
+        return false;
+    }
+    struct stat st{};
+    if (stat(path.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) {
+        return false;
+    }
+    if (access(path.c_str(), X_OK) != 0) {
+        return false;
+    }
+    if ((st.st_mode & (S_IWGRP | S_IWOTH)) != 0) {
+        return false;
+    }
+    const uid_t uid = getuid();
+    if (st.st_uid != uid && st.st_uid != 0) {
+        return false;
+    }
+    const std::filesystem::path parent = std::filesystem::path(path).parent_path();
+    if (!parent.empty()) {
+        struct stat dir_st{};
+        if (stat(parent.c_str(), &dir_st) != 0 || !S_ISDIR(dir_st.st_mode)) {
+            return false;
+        }
+        if ((dir_st.st_mode & (S_IWGRP | S_IWOTH)) != 0) {
+            return false;
+        }
+        if (dir_st.st_uid != uid && dir_st.st_uid != 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool
+webauthn_is_loopback_host(const std::string& host)
+{
+    return host == "localhost" || host == "127.0.0.1" || host == "::1" || host == "[::1]";
+}
+
+bool
+webauthn_is_webview_secure_context(OrionWebkitWebview* self)
+{
+    if (!self || !ORION_IS_WEBKIT_WEBVIEW(self)) {
+        return false;
+    }
+    const char* page_uri_cstr = webkit_web_view_get_uri(WEBKIT_WEB_VIEW(self));
+    if (!page_uri_cstr || page_uri_cstr[0] == '\0') {
+        return false;
+    }
+    GUri* parsed = g_uri_parse(page_uri_cstr, G_URI_FLAGS_NONE, nullptr);
+    if (!parsed) {
+        return false;
+    }
+    defer([parsed] { g_uri_unref(parsed); });
+
+    const char* scheme_cstr = g_uri_get_scheme(parsed);
+    const char* host_cstr = g_uri_get_host(parsed);
+    if (!scheme_cstr || !host_cstr || host_cstr[0] == '\0') {
+        return false;
+    }
+
+    std::string scheme;
+    for (const char* p = scheme_cstr; *p; ++p) {
+        scheme.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(*p))));
+    }
+    std::string host;
+    for (const char* p = host_cstr; *p; ++p) {
+        host.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(*p))));
+    }
+    if (!host.empty() && host.back() == '.') {
+        host.pop_back();
+    }
+
+    if (scheme == "http") {
+        return webauthn_is_loopback_host(host);
+    }
+    if (scheme != "https") {
+        return false;
+    }
+
+    GTlsCertificate* cert = nullptr;
+    GTlsCertificateFlags tls_errors = G_TLS_CERTIFICATE_NO_FLAGS;
+    const gboolean has_tls = webkit_web_view_get_tls_info(WEBKIT_WEB_VIEW(self), &cert, &tls_errors);
+    if (!has_tls || tls_errors != G_TLS_CERTIFICATE_NO_FLAGS) {
+        return false;
+    }
+
+    gint64 tls_status_raw = static_cast<gint64>(orion::TlsStatus::none);
+    g_object_get(G_OBJECT(self), "tls-status", &tls_status_raw, nullptr);
+    const auto tls_status = static_cast<orion::TlsStatus>(tls_status_raw);
+    if (tls_status == orion::TlsStatus::failure ||
+        tls_status == orion::TlsStatus::insecure ||
+        tls_status == orion::TlsStatus::none) {
+        return false;
+    }
+    return true;
 }
 
 std::string
@@ -496,7 +601,11 @@ sign_selected_passkey(std::shared_ptr<PendingGetRequest> req)
         return;
     }
 
-    // Re-verify the webview is still on the same origin before signing.
+    // Re-verify the webview is still on the same secure origin before signing.
+    if (!webauthn_is_webview_secure_context(ORION_WEBKIT_WEBVIEW(webview_ref.get()))) {
+        req->finish_error("SecurityError", "WebAuthn requires a secure context without TLS errors.");
+        return;
+    }
     const char* current_uri_cstr = webkit_web_view_get_uri(WEBKIT_WEB_VIEW(webview_ref.get()));
     const std::string current_uri = current_uri_cstr ? std::string(current_uri_cstr) : "";
     auto rechecked = webauthn_validate_origin_and_rp_id(current_uri, req->validated.rp_id);
@@ -567,6 +676,10 @@ finish_fido2_assertion_item(
         return;
     }
 
+    if (!webauthn_is_webview_secure_context(ORION_WEBKIT_WEBVIEW(webview_ref.get()))) {
+        req->finish_error("SecurityError", "WebAuthn requires a secure context without TLS errors.");
+        return;
+    }
     const char* current_uri_cstr = webkit_web_view_get_uri(WEBKIT_WEB_VIEW(webview_ref.get()));
     const std::string current_uri = current_uri_cstr ? std::string(current_uri_cstr) : "";
     auto rechecked = webauthn_validate_origin_and_rp_id(current_uri, req->validated.rp_id);
@@ -1670,6 +1783,23 @@ start_fido2_make_credential(const std::shared_ptr<Fido2CreateDialogState>& state
                         st->finished = true;
                         st->close_dialog();
 
+                        auto webview_ref = st->req->webview_weak.lock();
+                        if (!webview_ref) {
+                            st->req->finish_error("NotAllowedError", "Tab closed during security key registration.");
+                            break;
+                        }
+                        if (!webauthn_is_webview_secure_context(ORION_WEBKIT_WEBVIEW(webview_ref.get()))) {
+                            st->req->finish_error("SecurityError", "WebAuthn requires a secure context without TLS errors.");
+                            break;
+                        }
+                        const char* current_uri_cstr = webkit_web_view_get_uri(WEBKIT_WEB_VIEW(webview_ref.get()));
+                        const std::string current_uri = current_uri_cstr ? std::string(current_uri_cstr) : "";
+                        auto rechecked = webauthn_validate_origin_and_rp_id(current_uri, st->req->validated.rp_id);
+                        if (!rechecked || rechecked->origin != st->req->validated.origin) {
+                            st->req->finish_error("SecurityError", "Origin changed before security key registration completed.");
+                            break;
+                        }
+
                         const std::string cred_id_b64 = base64url_encode_bytes(result.credential_id);
                         const std::string att_obj_b64 = base64url_encode_bytes(result.attestation_object);
                         const std::string auth_data_b64 = base64url_encode_bytes(result.authenticator_data);
@@ -1983,6 +2113,15 @@ handle_webauthn_create_message(
     WebKitScriptMessageReply* reply,
     OrionWebkitWebview* self)
 {
+    if (!webauthn_is_webview_secure_context(self)) {
+        orion::log_warning("WebAuthn create: rejected insecure context or active TLS error");
+        reply_with_error(
+            reply,
+            "SecurityError",
+            "WebAuthn requires a secure context without TLS errors.");
+        return TRUE;
+    }
+
     const char* page_uri_cstr = webkit_web_view_get_uri(WEBKIT_WEB_VIEW(self));
     const std::string page_uri = page_uri_cstr ? std::string(page_uri_cstr) : "";
     const std::string requested_rp_id = get_jsc_string_prop(value, "rpId");
@@ -2111,7 +2250,7 @@ on_webauthn_message_received(
 
     const std::string action = get_jsc_string_prop(value, "action");
     if (action == "isAvailable") {
-        const bool avail = webauthn_is_available();
+        const bool avail = webauthn_is_webview_secure_context(self) && webauthn_is_available();
         reply_with_json(reply, avail ? "{\"available\":true}" : "{\"available\":false}");
         return TRUE;
     }
@@ -2122,6 +2261,15 @@ on_webauthn_message_received(
 
     if (action != "get") {
         reply_with_error(reply, "NotSupportedError", "Unsupported WebAuthn action.");
+        return TRUE;
+    }
+
+    if (!webauthn_is_webview_secure_context(self)) {
+        orion::log_warning("WebAuthn get: rejected insecure context or active TLS error");
+        reply_with_error(
+            reply,
+            "SecurityError",
+            "WebAuthn requires a secure context without TLS errors.");
         return TRUE;
     }
 
@@ -2275,13 +2423,17 @@ webauthn_validate_origin_and_rp_id(
     }
 
     const bool is_https = (scheme == "https");
-    const bool is_http_localhost = (scheme == "http" && host == "localhost");
+    const bool is_http_localhost = (scheme == "http" && webauthn_is_loopback_host(host));
     if (!is_https && !is_http_localhost) {
         return std::nullopt;
     }
 
     const gint port = g_uri_get_port(parsed);
-    std::string origin = scheme + "://" + host;
+    const std::string origin_host =
+        (host.find(':') != std::string::npos && host.front() != '[')
+            ? ("[" + host + "]")
+            : host;
+    std::string origin = scheme + "://" + origin_host;
     if (port > 0) {
         const bool is_default_port =
             (is_https && port == 443) || (!is_https && port == 80);
@@ -2294,11 +2446,12 @@ webauthn_validate_origin_and_rp_id(
     if (rp_id.empty()) {
         rp_id = host;
     } else {
-        if (!is_valid_hostname_syntax(rp_id)) {
+        const bool exact_loopback_match = webauthn_is_loopback_host(host) && rp_id == host;
+        if (!exact_loopback_match && !is_valid_hostname_syntax(rp_id)) {
             return std::nullopt;
         }
         if (rp_id != host) {
-            if (host == "localhost" ||
+            if (webauthn_is_loopback_host(host) ||
                 g_hostname_is_ip_address(host.c_str()) ||
                 g_hostname_is_ip_address(rp_id.c_str())) {
                 return std::nullopt;
@@ -2392,15 +2545,17 @@ webauthn_passkeys_store_path()
 std::string
 webauthn_find_helper_path()
 {
+#ifndef NDEBUG
     const char* env_helper = std::getenv("ORION_ICP_PASSKEYS_HELPER");
     if (env_helper && env_helper[0] != '\0' && is_executable_file(env_helper)) {
         return std::string(env_helper);
     }
+#endif
 
     const std::string cfg = xdg_config_home();
     if (!cfg.empty()) {
         const std::string candidate = cfg + "/icp/orion-passkeys";
-        if (is_executable_file(candidate)) {
+        if (is_trusted_executable_file(candidate)) {
             return candidate;
         }
     }
@@ -2408,17 +2563,46 @@ webauthn_find_helper_path()
     const std::string data = xdg_data_home();
     if (!data.empty()) {
         const std::string candidate = data + "/icp/orion-passkeys";
-        if (is_executable_file(candidate)) {
+        if (is_trusted_executable_file(candidate)) {
             return candidate;
         }
     }
 
+    const char* home = std::getenv("HOME");
+    if (home && home[0] != '\0') {
+        const std::string local_candidates[] = {
+            std::string(home) + "/.local/lib/cirrus/orion-icp-passkeys",
+            std::string(home) + "/.local/bin/orion-icp-passkeys",
+        };
+        for (const auto& candidate : local_candidates) {
+            if (is_trusted_executable_file(candidate)) {
+                return candidate;
+            }
+        }
+    }
+
+    static const char* const kSystemCandidates[] = {
+        "/usr/local/lib/cirrus/orion-icp-passkeys",
+        "/usr/lib/cirrus/orion-icp-passkeys",
+        "/usr/local/bin/orion-icp-passkeys",
+        "/usr/bin/orion-icp-passkeys",
+    };
+    for (const char* candidate : kSystemCandidates) {
+        if (is_trusted_executable_file(candidate)) {
+            return std::string(candidate);
+        }
+    }
+
+#ifndef NDEBUG
     gchar* in_path = g_find_program_in_path("orion-icp-passkeys");
     if (in_path) {
         std::string found(in_path);
         g_free(in_path);
-        return found;
+        if (is_trusted_executable_file(found)) {
+            return found;
+        }
     }
+#endif
     return "";
 }
 
@@ -2452,13 +2636,18 @@ register_webauthn_handler(OrionWebkitWebview* webview)
     static const char* const kAllowList[] = {
         "https://*/*",
         "http://localhost/*",
+        "http://127.0.0.1/*",
+        "http://[::1]/*",
         nullptr,
     };
 
-    const std::string bridge_js = get_webauthn_bridge_script();
+    const std::string bridge_js =
+        "(() => { if (window.top !== window.self) return;\n" +
+        get_webauthn_bridge_script() +
+        "\n})();";
     WebKitUserScript* script = webkit_user_script_new(
         bridge_js.c_str(),
-        WEBKIT_USER_CONTENT_INJECT_ALL_FRAMES,
+        WEBKIT_USER_CONTENT_INJECT_TOP_FRAME,
         WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START,
         kAllowList,
         nullptr);

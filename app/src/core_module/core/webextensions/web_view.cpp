@@ -1,8 +1,11 @@
 #include <core/webextensions/web_view.h>
 
+#include <algorithm>
 #include <cassert>
+#include <cctype>
 #include <chrono>
 #include <deque>
+#include <string_view>
 
 #include <core/webkit_bridge/API/bridge.h>
 #include <common/src/dispatch.h>
@@ -14,11 +17,196 @@ namespace WebExtensions {
 
 namespace {
 
+static std::string
+to_lower_ascii(std::string_view input)
+{
+    std::string out(input);
+    std::transform(out.begin(), out.end(), out.begin(), [](unsigned char c) {
+        return static_cast<char>(std::tolower(c));
+    });
+    return out;
+}
+
+static bool
+is_extension_scheme(std::string_view scheme)
+{
+    return scheme == "chrome-extension"
+        || scheme == "moz-extension"
+        || scheme == "safari-web-extension";
+}
+
+static std::string
+extract_origin_scheme(std::string_view origin)
+{
+    const size_t sep = origin.find("://");
+    if(sep == std::string_view::npos) {
+        return {};
+    }
+    return to_lower_ascii(origin.substr(0, sep));
+}
+
+static std::string
+extract_origin_authority(std::string_view origin)
+{
+    const size_t sep = origin.find("://");
+    if(sep == std::string_view::npos) {
+        return {};
+    }
+    return to_lower_ascii(origin.substr(sep + 3));
+}
+
+static std::string
+extract_origin_host(std::string_view origin)
+{
+    std::string auth = origin.find("://") != std::string_view::npos
+        ? extract_origin_authority(origin)
+        : to_lower_ascii(origin);
+    if(const size_t at = auth.rfind('@'); at != std::string::npos) {
+        auth.erase(0, at + 1);
+    }
+    if(!auth.empty() && auth.front() == '[') {
+        if(const size_t close = auth.find(']'); close != std::string::npos) {
+            return auth.substr(1, close - 1);
+        }
+        return auth;
+    }
+    if(const size_t colon = auth.rfind(':'); colon != std::string::npos) {
+        auth.erase(colon);
+    }
+    return auth;
+}
+
 static bool
 same_security_origin(const WebExtensionRequestSecurityOrigin& security_origin)
 {
-    return !security_origin.request_host.empty()
-        && security_origin.request_host == security_origin.web_view_host;
+    if(security_origin.request_host.empty() || security_origin.web_view_host.empty()) {
+        return false;
+    }
+    const std::string req_scheme = extract_origin_scheme(security_origin.request_host);
+    const std::string wv_scheme = extract_origin_scheme(security_origin.web_view_host);
+    if(req_scheme.empty() || wv_scheme.empty()) {
+        return false;
+    }
+    const std::string req_auth = extract_origin_authority(security_origin.request_host);
+    const std::string wv_auth = extract_origin_authority(security_origin.web_view_host);
+    if(req_auth.empty() || req_auth != wv_auth) {
+        return false;
+    }
+    if(req_scheme == "extension-proxy") {
+        return is_extension_scheme(wv_scheme);
+    }
+    return is_extension_scheme(req_scheme) && req_scheme == wv_scheme;
+}
+
+static bool
+wildcard_match_str(std::string_view pattern, std::string_view text)
+{
+    size_t p = 0;
+    size_t t = 0;
+    size_t star_idx = std::string_view::npos;
+    size_t match_idx = 0;
+    while(t < text.size()) {
+        if(p < pattern.size() && pattern[p] == text[t]) {
+            ++p;
+            ++t;
+        } else if(p < pattern.size() && pattern[p] == '*') {
+            star_idx = p++;
+            match_idx = t;
+        } else if(star_idx != std::string_view::npos) {
+            p = star_idx + 1;
+            t = ++match_idx;
+        } else {
+            return false;
+        }
+    }
+    while(p < pattern.size() && pattern[p] == '*') {
+        ++p;
+    }
+    return p == pattern.size();
+}
+
+static bool
+url_matches_host_pattern(const std::string& pattern, const orion::Uri& target_uri)
+{
+    const std::string target_scheme = to_lower_ascii(target_uri.scheme());
+    if(target_scheme != "http" && target_scheme != "https") {
+        return false;
+    }
+    const std::string target_host = extract_origin_host(target_uri.authority());
+    if(target_host.empty()) {
+        return false;
+    }
+    if(pattern == "<all_urls>") {
+        return true;
+    }
+    const size_t sep = pattern.find("://");
+    if(sep == std::string::npos) {
+        return false;
+    }
+    const std::string pat_scheme = to_lower_ascii(std::string_view(pattern).substr(0, sep));
+    if(pat_scheme != "*" && pat_scheme != target_scheme) {
+        return false;
+    }
+    std::string_view rest = std::string_view(pattern).substr(sep + 3);
+    const size_t slash = rest.find('/');
+    std::string_view pat_host_raw = (slash == std::string_view::npos) ? rest : rest.substr(0, slash);
+    std::string_view pat_path = (slash == std::string_view::npos) ? std::string_view("/*") : rest.substr(slash);
+
+    if(const size_t colon = pat_host_raw.rfind(':'); colon != std::string_view::npos
+        && pat_host_raw.find(']') == std::string_view::npos) {
+        pat_host_raw = pat_host_raw.substr(0, colon);
+    }
+    if(pat_host_raw.empty()) {
+        return false;
+    }
+    const std::string pat_host = to_lower_ascii(pat_host_raw);
+    bool host_matches = false;
+    if(pat_host == "*") {
+        host_matches = true;
+    } else if(pat_host.size() > 2 && pat_host.rfind("*.", 0) == 0) {
+        const std::string suffix = pat_host.substr(2);
+        if(!suffix.empty() && suffix.find('*') == std::string::npos) {
+            if(target_host == suffix) {
+                host_matches = true;
+            } else {
+                const std::string dot_suffix = "." + suffix;
+                host_matches = target_host.size() > dot_suffix.size()
+                    && target_host.compare(target_host.size() - dot_suffix.size(), dot_suffix.size(), dot_suffix) == 0;
+            }
+        }
+    } else if(pat_host.find('*') == std::string::npos) {
+        host_matches = (target_host == pat_host);
+    }
+    if(!host_matches) {
+        return false;
+    }
+
+    std::string target_path = target_uri.path().empty() ? std::string("/") : target_uri.path();
+    if(pat_path.find('?') != std::string_view::npos && !target_uri.query().empty()) {
+        target_path += "?";
+        target_path += target_uri.query();
+    }
+    return wildcard_match_str(pat_path, target_path);
+}
+
+static bool
+extension_has_host_permission(const WebExtension& extension, const orion::Uri& target_uri)
+{
+    if(const auto& host_perms = extension.resources().manifest().host_permissions) {
+        for(const auto& pattern : *host_perms) {
+            if(url_matches_host_pattern(pattern, target_uri)) {
+                return true;
+            }
+        }
+    }
+    for(const auto& perm : extension.permissions()) {
+        if(perm == "<all_urls>" || perm.find("://") != std::string::npos) {
+            if(url_matches_host_pattern(perm, target_uri)) {
+                return true;
+            }
+        }
+    }
+    return false;
 }
 
 static std::optional<orion::Uri>
@@ -28,11 +216,14 @@ decode_proxy_uri(const orion::Uri& proxy_uri)
     if(path_parts.size() < 3) {
         return std::nullopt;
     }
-    const std::string scheme = path_parts[1];
+    const std::string scheme = to_lower_ascii(path_parts[1]);
     if(scheme != "https" && scheme != "http") {
         return std::nullopt;
     }
     const std::string authority = path_parts[2];
+    if(authority.empty()) {
+        return std::nullopt;
+    }
     for(int i = 0; i < 3; ++i) {
         path_parts.pop_front();
     }
@@ -477,12 +668,13 @@ WebViewFactoryBridge::extension_resource_for_request(
 
     const bool same_origin = WebExtensions::same_security_origin(request.security_origin);
     const bool initial_navigation = request.security_origin.web_view_host.empty();
+    const std::string origin_host = WebExtensions::extract_origin_host(request.security_origin.web_view_host);
     const bool web_accessible = !same_origin && !initial_navigation
         && extension->resources().is_web_accessible_resource(
-            uri.path(), request.security_origin.web_view_host);
+            uri.path(), origin_host);
 
     if(!same_origin && !initial_navigation && !web_accessible) {
-        log_warning("WebExtensionWebView> Attempted to access non-web-accessible resource '%s' from host '%s'",
+        log_warning("WebExtensionWebView> Attempted to access non-web-accessible resource '%s' from origin '%s'",
             uri.path().c_str(), request.security_origin.web_view_host.c_str());
         return WebExtensions::scheme_response(
             WebExtensionRequestStatus::forbidden, 403, "Forbidden");
@@ -520,9 +712,19 @@ WebViewFactoryBridge::extension_proxy_for_request(
     Uri proxy_uri = Uri::parse_strict(request.uri.c_str());
     log_debug("WebExtensionProxy> Intercepted request: %s", proxy_uri.to_string().c_str());
 
-    if(!extension_for_uri(proxy_uri)) {
+    auto extension = extension_for_uri(proxy_uri);
+    if(!extension) {
         completion(WebExtensions::scheme_response(
             WebExtensionRequestStatus::not_found, 404, "Not Found"));
+        return;
+    }
+
+    if(WebExtensions::extract_origin_scheme(request.security_origin.web_view_host)
+        != extension->resources().scheme()) {
+        log_warning("WebExtensionProxy> Extension scheme mismatch for '%s'",
+            extension->extension_id().value.c_str());
+        completion(WebExtensions::scheme_response(
+            WebExtensionRequestStatus::forbidden, 403, "Forbidden"));
         return;
     }
 
@@ -532,6 +734,24 @@ WebViewFactoryBridge::extension_proxy_for_request(
             WebExtensionRequestStatus::forbidden, 403, "Forbidden"));
         return;
     }
+
+    const std::string target_scheme = WebExtensions::to_lower_ascii(target_uri->scheme());
+    if((target_scheme != "http" && target_scheme != "https") || target_uri->authority().empty()) {
+        log_warning("WebExtensionProxy> Blocked disallowed proxy target '%s'",
+            target_uri->to_string().c_str());
+        completion(WebExtensions::scheme_response(
+            WebExtensionRequestStatus::forbidden, 403, "Forbidden"));
+        return;
+    }
+
+    if(!WebExtensions::extension_has_host_permission(*extension, *target_uri)) {
+        log_warning("WebExtensionProxy> Extension '%s' lacks host permission for '%s'",
+            extension->extension_id().value.c_str(), target_uri->to_string().c_str());
+        completion(WebExtensions::scheme_response(
+            WebExtensionRequestStatus::forbidden, 403, "Forbidden"));
+        return;
+    }
+
     log_debug(
         "WebExtensionProxy> Redirected: %s -> %s",
         proxy_uri.to_string().c_str(), target_uri->to_string().c_str());

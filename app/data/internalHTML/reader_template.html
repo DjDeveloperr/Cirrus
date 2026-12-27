@@ -2,6 +2,7 @@
 <html class="paper"><head>
 	<meta name="disabled-adaptations" content="watch">
 	<meta http-equiv="Content-Type" content="text/html; charset=utf-8">
+	<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src https: http: data:; style-src 'unsafe-inline' gresource:; font-src gresource: data:; media-src https: http:; script-src 'none';">
 	<meta name="viewport" content="width=device-width, initial-scale=1">
 	<base href="%READER-URL%">
 	<title>%READER-TITLE%</title>
@@ -1073,10 +1074,6 @@
 		}
 	</style>
 	<style id="dynamic-article-content"></style>
-	<!-- For Twitter’s script to find and script world to be created (see 34937240). -->
-	<script>
-		window.isReaderPage = true;
-	</script>
 	%READER-PAPER-SHADOW-STYLE%
 	%READER-BACKGROUND-COLORS-CSS%
 </head>
@@ -1092,6 +1089,4 @@
 		</div>
 	</div>
 </body>
-<script>
-</script>
 </html>

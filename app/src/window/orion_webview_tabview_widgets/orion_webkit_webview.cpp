@@ -58,6 +58,7 @@
 #include "orion_webview_tab_content.h"
 
 static const char* ORION_SHOULD_CLICKED_LINK_OPEN_NEW_TAB_KEY = "orion-should-clicked-link-open-new-tab";
+#define AUTOFILL_WORLD "autofill-world"
 
 namespace {
     struct CppWrapper {
@@ -985,7 +986,7 @@ apply_user_agent_and_continue(
         webkit_web_view_evaluate_javascript(
             webview,
             orion::gtk::get_scrape_username_password_script().c_str(),
-            -1, NULL, NULL, NULL,
+            -1, AUTOFILL_WORLD, NULL, NULL,
             on_scrape_username_password_finish, decision_guard.get());
         // decision_guard destructs at end of scope → g_object_unref
         // on_scrape_username_password_finish will also unref via defer
@@ -1175,7 +1176,7 @@ orion_webkit_webview_decide_policy_navigation(WebKitWebView* self, WebKitPolicyD
             g_object_ref(decision);
             webkit_web_view_evaluate_javascript(self,
                 orion::gtk::get_scrape_username_password_script().c_str(),
-                -1, NULL, NULL, NULL,
+                -1, AUTOFILL_WORLD, NULL, NULL,
                 on_scrape_username_password_finish, decision);
         } else {
             use_policy_decision_with_autoplay(orion_webview, decision);
@@ -1786,9 +1787,16 @@ orion_webkit_webview_load_failed(WebKitWebView* web_view, WebKitLoadEvent load_e
             .load();
 
     } else if (error_code == 3) {
+        std::string safe_url;
+        safe_url.reserve(url.size());
+        for (unsigned char ch : url) {
+            if (ch >= 0x20) {
+                safe_url.push_back(static_cast<char>(ch));
+            }
+        }
         std::string warning = orion::text::translatef(
             "This website has an outdated security configuration, which may allow an attacker to steal personal or financial information entered into “%1$s”.",
-            failing_uri
+            safe_url.c_str()
         );
 
         CertificateErrorPageBuilder(web_view)
@@ -1883,12 +1891,19 @@ orion_webkit_webview_load_failed_with_tls_errors(
                     }
                 }
 
+                std::string safe_url;
+                safe_url.reserve(url.size());
+                for (unsigned char ch : url) {
+                    if (ch >= 0x20) {
+                        safe_url.push_back(static_cast<char>(ch));
+                    }
+                }
                 std::string warning_text = orion::text::translatef(
                     "This website may be impersonating “%1$s” to steal your personal or financial information.%2$s To learn more, you can %3$s view the certificate %4$s",
-                    url.c_str(),
-                    "<br /><br />",
-                    "<a href='javascript:CertificateWarningHandler.showCertificate()' role='button'>",
-                    "</a>."
+                    safe_url.c_str(),
+                    "\x1e",
+                    "\x1f",
+                    "\x1d"
                 );
 
                 CertificateErrorPageBuilder(current_web_view)
@@ -1903,12 +1918,19 @@ orion_webkit_webview_load_failed_with_tls_errors(
         return TRUE;
     }
 
+    std::string safe_url;
+    safe_url.reserve(url.size());
+    for (unsigned char ch : url) {
+        if (ch >= 0x20) {
+            safe_url.push_back(static_cast<char>(ch));
+        }
+    }
     std::string warning_text = orion::text::translatef(
         "This website may be impersonating “%1$s” to steal your personal or financial information.%2$s To learn more, you can %3$s view the certificate %4$s",
-        url.c_str(),
-        "<br /><br />",
-        "<a href='javascript:CertificateWarningHandler.showCertificate()' role='button'>",
-        "</a>."
+        safe_url.c_str(),
+        "\x1e",
+        "\x1f",
+        "\x1d"
     );
 
     CertificateErrorPageBuilder(web_view)
@@ -2871,6 +2893,7 @@ orion_webkit_webview_clear_crashed_uri(OrionWebkitWebview* self)
     }
     self->cpp_data.crashed_uri.clear();
     self->cpp_data.is_showing_crash_page = false;
+    self->cpp_data.loading_crash_page_now = false;
 }
 
 static void
@@ -3057,11 +3080,9 @@ orion_webkit_webview_web_process_terminated(WebKitWebView* self, WebKitWebProces
     );
 
     const char* content_uri = original_uri.empty() ? "about:blank" : original_uri.c_str();
-    const char* base_uri = original_uri.empty() ? nullptr : original_uri.c_str();
 
     orion_self->cpp_data.loading_crash_page_now = true;
-    webkit_web_view_load_alternate_html(self, html.c_str(), content_uri, base_uri);
-    orion_self->cpp_data.loading_crash_page_now = false;
+    webkit_web_view_load_alternate_html(self, html.c_str(), content_uri, "about:blank");
 }
 
 static void
@@ -4178,6 +4199,10 @@ on_crash_recovery_message(WebKitUserContentManager* /*mgr*/, JSCValue* /*value*/
     if (!self || !ORION_IS_WEBKIT_WEBVIEW(self)) {
         return;
     }
+    if (!self->cpp_data.is_showing_crash_page) {
+        orion::log_warning("on_crash_recovery_message: ignoring message while crash recovery page is not shown");
+        return;
+    }
 
     std::string target = self->cpp_data.crashed_uri;
     if (target.empty()) {
@@ -4406,7 +4431,11 @@ on_orion_webkit_webview_load_changed(WebKitWebView* webview, WebKitLoadEvent loa
         webkit_web_view_set_under_page_background_color(webview, nullptr);
 #endif
     } else if (load_event == WEBKIT_LOAD_COMMITTED) {
-        if (!self->cpp_data.is_showing_crash_page) {
+        if (self->cpp_data.loading_crash_page_now) {
+            self->cpp_data.loading_crash_page_now = false;
+        } else {
+            self->cpp_data.crashed_uri.clear();
+            self->cpp_data.is_showing_crash_page = false;
             const gchar* uri = webkit_web_view_get_uri(webview);
             if (uri && *uri && g_strcmp0(uri, "about:blank") != 0) {
                 self->cpp_data.last_committed_uri = uri;

@@ -6,6 +6,7 @@
 #include <signal.h>
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <dlfcn.h>
@@ -208,6 +209,7 @@ configure_webkit_fontconfig_fallback()
     if (ec) {
         return;
     }
+    (void)chmod(dew_dir.c_str(), 0700);
 
     std::filesystem::path out_path = dew_dir / "webkit-fonts.conf";
     std::string xml =
@@ -332,6 +334,25 @@ migrate_legacy_dew_data_if_needed()
     }
 }
 
+static bool
+is_sensitive_env_key(std::string_view key)
+{
+    std::string upper;
+    upper.reserve(key.size());
+    for (unsigned char c : key) {
+        upper.push_back(static_cast<char>(std::toupper(c)));
+    }
+    static constexpr std::string_view kSensitiveSubstrings[] = {
+        "TOKEN", "SECRET", "KEY", "PASS", "AUTH", "COOKIE", "CREDENTIAL", "SESSION",
+    };
+    for (std::string_view needle : kSensitiveSubstrings) {
+        if (upper.find(needle) != std::string_view::npos) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static orion::Error
 init(int argc, char** argv, char** envp, int* exit_status)
 {
@@ -379,8 +400,16 @@ init(int argc, char** argv, char** envp, int* exit_status)
 		orion::log_debug("\t%s", argv[i]);
 	}
 	orion::log_debug("Environment:");
-	for (char** env = envp; *env != 0; ++env) {
-		orion::log_debug("\t%s", *env);
+	for (char** env = envp; env && *env != 0; ++env) {
+		std::string_view entry(*env);
+		const size_t eq = entry.find('=');
+		if (eq != std::string_view::npos && is_sensitive_env_key(entry.substr(0, eq))) {
+			std::string redacted(entry.substr(0, eq));
+			redacted += "=[REDACTED]";
+			orion::log_debug("\t%s", redacted.c_str());
+		} else {
+			orion::log_debug("\t%s", *env);
+		}
 	}
 
 #ifndef NDEBUG
@@ -456,6 +485,19 @@ init(int argc, char** argv, char** envp, int* exit_status)
         }
     }
 #endif
+
+    // Ensure the application data directory exists with owner-only permissions (0700).
+    {
+        const std::filesystem::path app_datadir = orion::get_data_directory_path(APPLICATION_COMMAND, {});
+        if (!app_datadir.empty()) {
+            std::error_code dir_ec;
+            std::filesystem::create_directories(app_datadir, dir_ec);
+            if (!dir_ec && chmod(app_datadir.c_str(), 0700) != 0) {
+                orion::log_warning("failed to set 0700 permissions on data directory %s: %s",
+                    app_datadir.c_str(), g_strerror(errno));
+            }
+        }
+    }
 
     bool non_unique = false;
     for (int i = 1; i < argc; ++i) {

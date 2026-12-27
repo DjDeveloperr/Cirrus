@@ -47,16 +47,32 @@ CertificateErrorPageBuilder::load()
         button_text = orion::text::translatef("%1$s Visit Insecure %2$s", first.c_str(), second.c_str());
     }
 
+    // HTML-escape all dynamic warning/title text before injection, then expand ONLY
+    // the trusted internal control-byte markers (which cannot originate from user input
+    // because '&' was escaped and control bytes are stripped from URLs before formatting).
+    std::string safe_warning = orion::text::escape_html_text(warning);
+    auto replace_all = [](std::string& s, const std::string& from, const std::string& to) {
+        size_t pos = 0;
+        while ((pos = s.find(from, pos)) != std::string::npos) {
+            s.replace(pos, from.size(), to);
+            pos += to.size();
+        }
+    };
+    replace_all(safe_warning, "&#x1e;", "<br /><br />");
+    replace_all(safe_warning, "&#x1f;", "<a href='javascript:CertificateWarningHandler.showCertificate()' role='button'>");
+    replace_all(safe_warning, "&#x1d;", "</a>.");
+
     orion::HtmlInjector injector;
-    injector.set("TitleText", _("This connection is not private"))
-            .set("WarningText", warning)
+    injector.set("TitleText", orion::text::escape_html_text(_("This connection is not private")))
+            .set("WarningText", safe_warning)
             .set("SkipButton", button_text);
 
     std::string result = injector.process(html);
+    g_object_set_data(G_OBJECT(web_view), "orion-tls-error-page-pending", GINT_TO_POINTER(1));
     webkit_web_view_load_alternate_html(
         web_view,
         result.c_str(),
-        url.c_str(), // failing_uri
-        url.c_str()); // base_uri: potential security issue here, use about:blank for example instead
+        url.c_str(), // content_uri (displayed in address bar)
+        "about:blank"); // base_uri: isolate error page origin from failing site
 }
 #endif

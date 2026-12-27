@@ -19,20 +19,26 @@ cleanup_private_webkit_cache_data(orion::ProfileId profile_id)
     );
 
     std::string dir_path = orion::str::join_strings(path, G_DIR_SEPARATOR_S);
+
+    // Private browsing uses an in-memory ephemeral WebKitNetworkSession, so this
+    // directory usually does not exist; still clean up any legacy/auxiliary data
+    // if present.
+    if (!g_file_test(dir_path.c_str(), G_FILE_TEST_IS_DIR)) {
+        SUCCEED();
+    }
+
     GFile* dir = g_file_new_for_path(dir_path.c_str());
     defer([dir]{ g_object_unref(dir); });
 
-    if (g_file_test(dir_path.c_str(), G_FILE_TEST_IS_DIR)) {
-        GError* error = nullptr;
-        if (!orion::delete_recursively(dir, &error)) {
-            defer([error]{ g_error_free(error); });
-            RAISE(
-                orion::ErrorCode::io,
-                "failed to delete private profile data for profile_id=%" PRId64 ": %s",
-                profile_id.value,
-                error ? error->message : "unknown error"
-            );
-        }
+    GError* error = nullptr;
+    if (!orion::delete_recursively(dir, &error)) {
+        defer([error]{ g_error_free(error); });
+        RAISE(
+            orion::ErrorCode::io,
+            "failed to delete private profile data for profile_id=%" PRId64 ": %s",
+            profile_id.value,
+            error ? error->message : "unknown error"
+        );
     }
     SUCCEED();
 }

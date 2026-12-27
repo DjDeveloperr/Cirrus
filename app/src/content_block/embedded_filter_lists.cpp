@@ -21,6 +21,7 @@
 
 #include "util/ref_util.h"
 #include "util/file_util.h"
+#include "util/downloads_util.h"
 #include "content_block/filter_store.h"
 #include "webextensions/webview_factory_host.h"
 #include "app.h"
@@ -1549,6 +1550,24 @@ download_filter_list_finished(DownloadFilterListData* data, orion::Error err)
         return;
     }
 
+    std::error_code size_ec;
+    const auto file_status = std::filesystem::symlink_status(data->download_path, size_ec);
+    if (size_ec || !std::filesystem::is_regular_file(file_status)) {
+        orion::log_error(
+            "filter_lists: download_filter_list_finished: downloaded filter list is missing or not a regular file: name='%s' url='%s'",
+            data->metadata.name.c_str(), data->metadata.url.c_str());
+        return;
+    }
+    const uint64_t file_size = std::filesystem::file_size(data->download_path, size_ec);
+    if (size_ec || file_size == 0 || file_size > orion::kMaxFilterListBytes) {
+        orion::log_error(
+            "filter_lists: download_filter_list_finished: downloaded filter list size invalid (%llu bytes, max %llu): name='%s' url='%s'",
+            static_cast<unsigned long long>(file_size),
+            static_cast<unsigned long long>(orion::kMaxFilterListBytes),
+            data->metadata.name.c_str(), data->metadata.url.c_str());
+        return;
+    }
+
     gchar* contents = nullptr;
     gsize contents_length{};
     GError* read_error = nullptr;
@@ -1608,6 +1627,13 @@ setup_filter_lists_from_urls(
     for (const orion::FilterListDto& filter_list : filter_lists) {
         if (!filter_list.is_enabled || filter_list.url.empty()) continue;
 
+        if (!orion::is_allowed_filter_list_url(filter_list.url)) {
+            orion::log_warning(
+                "filter_lists: setup_filter_lists_from_urls: rejecting disallowed filter list URL: name='%s' url='%s'",
+                filter_list.name.c_str(), filter_list.url.c_str());
+            continue;
+        }
+
         std::shared_ptr<orion::Downloader> downloader = global_core_api->create_downloader();
         if (!downloader) {
             orion::log_error(
@@ -1617,7 +1643,7 @@ setup_filter_lists_from_urls(
         }
 
         std::string download_path = (
-            std::filesystem::path(g_get_tmp_dir())
+            orion::get_private_temp_dir()
             / ("orion-filter-list-" + orion::generate_uuid_v4())
         ).string();
         auto* data = new DownloadFilterListData{
@@ -1639,6 +1665,18 @@ setup_filter_lists_from_urls(
 
         downloader->set_target_path(download_path);
         downloader->set_uri(filter_list.url);
+        std::weak_ptr<orion::Downloader> dl_weak = downloader;
+        downloader->set_progress_cb([dl_weak](const orion::Downloader::Progress& progress) {
+            if (progress.total_received > orion::kMaxFilterListBytes
+                || progress.content_length > orion::kMaxFilterListBytes) {
+                if (auto dl = dl_weak.lock()) {
+                    orion::log_warning(
+                        "filter_lists: aborting filter list download exceeding %llu byte limit",
+                        static_cast<unsigned long long>(orion::kMaxFilterListBytes));
+                    dl->cancel();
+                }
+            }
+        });
         downloader->set_finished_cb([data](orion::Error err) {
             download_filter_list_finished(data, std::move(err));
         });

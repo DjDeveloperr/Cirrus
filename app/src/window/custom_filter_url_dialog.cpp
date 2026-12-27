@@ -7,9 +7,9 @@
 
 #include <filesystem>
 #include <memory>
-#include <regex>
 
 #include "../app.h"
+#include "../util/downloads_util.h"
 #include "cirruskit/cirrus_controls.h"
 #include "custom_filter_url_dialog.h"
 
@@ -126,13 +126,12 @@ on_cancel_button_clicked(CirrusButton*, gpointer user_data)
 static void
 on_url_entry_changed(GtkEditable* editable, gpointer user_data)
 {
-    static const std::regex url_regex(R"(^https?://.)");
     CustomFilterUrlDialog* self = CUSTOM_FILTER_URL_DIALOG(user_data);
     const char* url = gtk_editable_get_text(editable);
 
     gtk_widget_set_sensitive(
         GTK_WIDGET(self->add_button),
-        !self->is_downloading && std::regex_search(url, url_regex));
+        !self->is_downloading && orion::is_allowed_filter_list_url(url ? url : ""));
 }
 
 static void
@@ -148,10 +147,9 @@ set_downloading(CustomFilterUrlDialog* self, bool is_downloading)
     );
 
     const char* url = gtk_editable_get_text(GTK_EDITABLE(self->url_entry));
-    static const std::regex url_regex(R"(^https?://.)");
     gtk_widget_set_sensitive(
         GTK_WIDGET(self->add_button),
-        !is_downloading && std::regex_search(url, url_regex)
+        !is_downloading && orion::is_allowed_filter_list_url(url ? url : "")
     );
 }
 
@@ -225,6 +223,25 @@ on_filter_list_download_finished(
         return;
     }
 
+    std::error_code size_ec;
+    const auto file_status = std::filesystem::symlink_status(download_path, size_ec);
+    const uint64_t file_size = (!size_ec && std::filesystem::is_regular_file(file_status))
+        ? std::filesystem::file_size(download_path, size_ec)
+        : 0;
+    if (size_ec || !std::filesystem::is_regular_file(file_status)
+        || file_size == 0 || file_size > orion::kMaxFilterListBytes) {
+        std::error_code remove_error;
+        std::filesystem::remove(download_path, remove_error);
+        self->download_path.clear();
+        orion::log_warning(
+            "%s: downloaded filter list '%s' has invalid size (%llu bytes, max %llu)",
+            __func__, url.c_str(),
+            static_cast<unsigned long long>(file_size),
+            static_cast<unsigned long long>(orion::kMaxFilterListBytes));
+        show_download_error(self);
+        return;
+    }
+
     gchar* contents = nullptr;
     gsize contents_length = 0;
     GError* read_error = nullptr;
@@ -294,6 +311,12 @@ on_add_button_clicked(CirrusButton*, gpointer user_data)
         return;
     }
 
+    if (!orion::is_allowed_filter_list_url(url)) {
+        orion::log_warning("%s: rejecting disallowed filter list URL '%s'", __func__, url.c_str());
+        show_download_error(self);
+        return;
+    }
+
     std::shared_ptr<orion::Downloader> downloader = global_core_api->create_downloader();
     if (!downloader) {
         orion::log_warning("%s: failed to create filter list downloader", __func__);
@@ -302,7 +325,7 @@ on_add_button_clicked(CirrusButton*, gpointer user_data)
     }
 
     self->download_path = (
-        std::filesystem::path(g_get_tmp_dir())
+        orion::get_private_temp_dir()
         / ("orion-filter-list-" + orion::generate_uuid_v4())
     ).string();
     orion::log_debug("%s: download path set to %s", __func__, self->download_path.c_str());
@@ -313,6 +336,18 @@ on_add_button_clicked(CirrusButton*, gpointer user_data)
     std::string download_path = self->download_path;
     downloader->set_target_path(download_path);
     downloader->set_uri(url);
+    std::weak_ptr<orion::Downloader> dl_weak = downloader;
+    downloader->set_progress_cb([dl_weak](const orion::Downloader::Progress& progress) {
+        if (progress.total_received > orion::kMaxFilterListBytes
+            || progress.content_length > orion::kMaxFilterListBytes) {
+            if (auto dl = dl_weak.lock()) {
+                orion::log_warning(
+                    "custom_filter_url_dialog: aborting filter list download exceeding %llu byte limit",
+                    static_cast<unsigned long long>(orion::kMaxFilterListBytes));
+                dl->cancel();
+            }
+        }
+    });
     downloader->set_finished_cb(
         [self_weak, url, title, description, download_path](orion::Error err) mutable {
             on_filter_list_download_finished(

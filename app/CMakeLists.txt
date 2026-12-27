@@ -60,6 +60,7 @@ add_executable(${APPLICATION_COMMAND}
   src/util/tab_context_menu.cpp
   src/util/custom_uri_util.cpp
   src/util/window_observer_util.cpp
+  src/util/download_security.cpp
   src/util/downloads_util.cpp
   src/util/cookies_util.cpp
   src/util/toolbar_util.cpp
@@ -832,4 +833,33 @@ if(DEW_BUILD_TESTS)
         -fno-exceptions
     )
     add_test(NAME cirrus_icp_security_tests COMMAND cirrus_icp_security_tests)
+
+    add_executable(cirrus_security_hardening_tests
+        tests/security_hardening_tests.cpp
+        src/util/download_security.cpp
+    )
+    target_include_directories(cirrus_security_hardening_tests PRIVATE
+        src
+        src/core_module
+        src/core_module/common
+    )
+    target_compile_definitions(cirrus_security_hardening_tests PRIVATE
+        APPLICATION_COMMAND="${APPLICATION_COMMAND}"
+    )
+    set_property(TARGET cirrus_security_hardening_tests PROPERTY CXX_STANDARD 20)
+    target_compile_options(cirrus_security_hardening_tests PRIVATE
+        -Wall
+        -Wextra
+        -Wpedantic
+        -Werror
+        -Wno-unused-parameter
+        -fno-exceptions
+    )
+    target_link_libraries(cirrus_security_hardening_tests PRIVATE
+        orion_core
+        orion_common
+        PkgConfig::GTK4
+        z
+    )
+    add_test(NAME cirrus_security_hardening_tests COMMAND cirrus_security_hardening_tests)
 endif()

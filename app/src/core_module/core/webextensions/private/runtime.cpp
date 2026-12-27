@@ -43,7 +43,9 @@ is_valid_native_host_name(const std::string& name)
             continue;
         }
         prev_dot = false;
-        if(!std::isalnum(c) && c != '_') {
+        const bool is_lower = (c >= 'a' && c <= 'z');
+        const bool is_digit = (c >= '0' && c <= '9');
+        if(!is_lower && !is_digit && c != '_') {
             return false;
         }
     }
@@ -66,11 +68,102 @@ find_json_prop(const rfl::Generic::Object& obj, const std::string& key)
     return it == obj.end() ? nullptr : &it->second;
 }
 
+std::shared_ptr<WebExtension>
+find_calling_extension(
+    const std::weak_ptr<orion::bridge::ProfileWorld>& profile_world,
+    const std::string& extension_id)
+{
+    auto world = profile_world.lock();
+    auto* runtime = world ? world->runtime() : nullptr;
+    if(!runtime) return nullptr;
+    return runtime->extension_for_id(orion::ExtensionId(extension_id));
+}
+
+bool
+extension_has_permission(const WebExtension& extension, const std::string& permission)
+{
+    const auto perms = extension.permissions();
+    return std::find(perms.begin(), perms.end(), permission) != perms.end();
+}
+
+std::optional<std::string>
+extension_gecko_id(const WebExtension& extension)
+{
+    const auto& bss = extension.resources().manifest().browser_specific_settings;
+    if(!bss || bss->is_null()) return std::nullopt;
+    const auto* bss_obj = std::get_if<rfl::Generic::Object>(&bss->get());
+    if(!bss_obj) return std::nullopt;
+    const auto* gecko_val = find_json_prop(*bss_obj, "gecko");
+    if(!gecko_val) return std::nullopt;
+    const auto* gecko_obj = std::get_if<rfl::Generic::Object>(&gecko_val->get());
+    if(!gecko_obj) return std::nullopt;
+    const auto* id_val = find_json_prop(*gecko_obj, "id");
+    if(!id_val) return std::nullopt;
+    if(const auto* id_str = std::get_if<std::string>(&id_val->get()); id_str && !id_str->empty()) {
+        return *id_str;
+    }
+    return std::nullopt;
+}
+
+bool
+is_official_bitwarden_extension(
+    const std::string& extension_id,
+    const std::optional<std::string>& gecko_id)
+{
+    static constexpr const char* kOfficialBitwardenIds[] = {
+        "nngceckbapebfimnlniiiahkandclblb",
+        "{446900e4-71c2-419f-a6a7-df9c091e268b}",
+        "jbkfoedolllekgbhcbcoahefnbanhhlh",
+    };
+    for(const char* allowed : kOfficialBitwardenIds) {
+        if(extension_id == allowed || (gecko_id && *gecko_id == allowed)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool
+manifest_allows_extension(
+    const rfl::Generic::Object& obj,
+    const std::string& extension_id,
+    const std::optional<std::string>& gecko_id)
+{
+    const std::string expected_chrome_origin = "chrome-extension://" + extension_id + "/";
+    if(const auto* origins_val = find_json_prop(obj, "allowed_origins")) {
+        if(const auto* origins = std::get_if<rfl::Generic::Array>(&origins_val->get())) {
+            for(const auto& entry : *origins) {
+                if(const auto* s = std::get_if<std::string>(&entry.get())) {
+                    if(*s == expected_chrome_origin) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    if(const auto* exts_val = find_json_prop(obj, "allowed_extensions")) {
+        if(const auto* exts = std::get_if<rfl::Generic::Array>(&exts_val->get())) {
+            for(const auto& entry : *exts) {
+                if(const auto* s = std::get_if<std::string>(&entry.get())) {
+                    if(*s == extension_id || (gecko_id && *s == *gecko_id)) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    return false;
+}
+
 std::optional<NativeHostManifest>
-find_native_host_manifest(const std::string& application, std::string& error_out)
+find_native_host_manifest(
+    const std::string& application,
+    const std::string& extension_id,
+    const std::optional<std::string>& gecko_id,
+    std::string& error_out)
 {
     if(!is_valid_native_host_name(application)) {
-        error_out = "Invalid native messaging host name: " + application;
+        error_out = "Invalid native messaging host name.";
         return std::nullopt;
     }
 
@@ -90,6 +183,7 @@ find_native_host_manifest(const std::string& application, std::string& error_out
     search_dirs.emplace_back("/usr/lib64/mozilla/native-messaging-hosts", true);
 
     const std::string filename = application + ".json";
+    bool found_disallowed = false;
     for(const auto& [dir, is_mozilla_dir] : search_dirs) {
         const std::filesystem::path candidate = dir / filename;
         std::error_code ec;
@@ -109,6 +203,12 @@ find_native_host_manifest(const std::string& application, std::string& error_out
         const auto* obj = std::get_if<rfl::Generic::Object>(&parsed->get());
         if(!obj) {
             continue;
+        }
+        if(const auto* name_val = find_json_prop(*obj, "name")) {
+            const auto* name_str = std::get_if<std::string>(&name_val->get());
+            if(!name_str || *name_str != application) {
+                continue;
+            }
         }
         if(const auto* type_val = find_json_prop(*obj, "type")) {
             const auto* type_str = std::get_if<std::string>(&type_val->get());
@@ -133,6 +233,10 @@ find_native_host_manifest(const std::string& application, std::string& error_out
             continue;
         }
 #endif
+        if(!manifest_allows_extension(*obj, extension_id, gecko_id)) {
+            found_disallowed = true;
+            continue;
+        }
         NativeHostManifest manifest;
         manifest.name = application;
         manifest.executable_path = exe_path.string();
@@ -142,7 +246,9 @@ find_native_host_manifest(const std::string& application, std::string& error_out
         return manifest;
     }
 
-    error_out = "Specified native messaging host not found.";
+    error_out = found_disallowed
+        ? "Access to the specified native messaging host is forbidden."
+        : "Specified native messaging host not found.";
     return std::nullopt;
 }
 
@@ -916,43 +1022,60 @@ RuntimeImpl::__sendNativeMessage(
     v2::Promise<rfl::Generic> promise, const std::string& application,
     const rfl::Generic& message)
 {
-    // Preserve Safari-Bitwarden local clipboard fallback when the message is a
-    // clipboard command; all other messages (including Bitwarden desktop
-    // biometric unlock, 1Password, KeePassXC-Browser, etc.) route through the
-    // standard Linux Native Messaging Host protocol.
+    const std::string extension_id = promise.extension_id();
+    auto extension = find_calling_extension(m_profile_world, extension_id);
+    if(!extension || !extension_has_permission(*extension, "nativeMessaging")) {
+        promise.reject("Missing nativeMessaging permission");
+        return;
+    }
+    if(!is_valid_native_host_name(application)) {
+        promise.reject("Invalid native messaging host name.");
+        return;
+    }
+    const std::optional<std::string> gecko_id = extension_gecko_id(*extension);
+
+    // Preserve Safari-Bitwarden local clipboard fallback ONLY for the official
+    // Bitwarden extension when the message is a clipboard command; all other
+    // messages route through the standard Linux Native Messaging Host protocol.
     if(application == "com.bitwarden.desktop") {
         if(const auto* object = std::get_if<rfl::Generic::Object>(&message.get())) {
             if(const auto* command_val = find_json_prop(*object, "command")) {
                 if(const auto* command = std::get_if<std::string>(&command_val->get())) {
-                    if(*command == "copyToClipboard") {
-                        auto profile_world = m_profile_world.lock();
-                        const auto* data_val = find_json_prop(*object, "data");
-                        const auto* text = data_val ? std::get_if<std::string>(&data_val->get()) : nullptr;
-                        if(!text) {
-                            promise.reject("Invalid clipboard text");
+                    if(*command == "copyToClipboard" || *command == "readFromClipboard") {
+                        if(!is_official_bitwarden_extension(extension_id, gecko_id)) {
+                            promise.reject("Access to the specified native messaging host is forbidden.");
                             return;
                         }
-                        auto bridge = profile_world ? profile_world->clipboard_bridge().lock() : nullptr;
-                        const auto error = bridge
-                            ? bridge->write_from_core(*text)
-                            : std::optional<std::string>("clipboard is unavailable");
-                        if(error) promise.reject(*error);
-                        else promise.resolve();
-                        return;
-                    }
-                    if(*command == "readFromClipboard") {
-                        auto profile_world = m_profile_world.lock();
-                        auto bridge = profile_world ? profile_world->clipboard_bridge().lock() : nullptr;
-                        if(!bridge) {
-                            promise.reject("clipboard is unavailable");
-                        } else {
-                            bridge->read_from_core(
-                                [promise](std::optional<std::string> text, std::optional<std::string> error) mutable {
-                                    if(error) promise.reject(*error);
-                                    else promise.resolve(rfl::Generic(text.value_or("")));
-                                });
+                        if(*command == "copyToClipboard") {
+                            auto profile_world = m_profile_world.lock();
+                            const auto* data_val = find_json_prop(*object, "data");
+                            const auto* text = data_val ? std::get_if<std::string>(&data_val->get()) : nullptr;
+                            if(!text) {
+                                promise.reject("Invalid clipboard text");
+                                return;
+                            }
+                            auto bridge = profile_world ? profile_world->clipboard_bridge().lock() : nullptr;
+                            const auto error = bridge
+                                ? bridge->write_from_core(*text)
+                                : std::optional<std::string>("clipboard is unavailable");
+                            if(error) promise.reject(*error);
+                            else promise.resolve();
+                            return;
                         }
-                        return;
+                        if(*command == "readFromClipboard") {
+                            auto profile_world = m_profile_world.lock();
+                            auto bridge = profile_world ? profile_world->clipboard_bridge().lock() : nullptr;
+                            if(!bridge) {
+                                promise.reject("clipboard is unavailable");
+                            } else {
+                                bridge->read_from_core(
+                                    [promise](std::optional<std::string> text, std::optional<std::string> error) mutable {
+                                        if(error) promise.reject(*error);
+                                        else promise.resolve(rfl::Generic(text.value_or("")));
+                                    });
+                            }
+                            return;
+                        }
                     }
                 }
             }
@@ -964,13 +1087,12 @@ RuntimeImpl::__sendNativeMessage(
     return;
 #else
     std::string error;
-    auto manifest = find_native_host_manifest(application, error);
+    auto manifest = find_native_host_manifest(application, extension_id, gecko_id, error);
     if(!manifest) {
         promise.reject(error);
         return;
     }
 
-    const std::string extension_id = promise.extension_id();
     const std::string payload_json = rfl::json::write(message);
     std::thread([manifest = std::move(*manifest), extension_id, payload_json, promise]() mutable {
         std::string spawn_error;
@@ -1093,13 +1215,30 @@ RuntimeImpl::__portConnectNative(
         return;
     }
 
+    const std::string extension_id = promise.extension_id();
+    auto extension = find_calling_extension(m_profile_world, extension_id);
+    if(!extension || !extension_has_permission(*extension, "nativeMessaging")) {
+        v2::RuntimeInternalMessageSenderStorage sender;
+        sender.socket = socket;
+        __portOnDisconnect.notify_extension(extension_id, v2::from_storage(sender));
+        promise.reject("Missing nativeMessaging permission");
+        return;
+    }
+    if(!is_valid_native_host_name(application)) {
+        v2::RuntimeInternalMessageSenderStorage sender;
+        sender.socket = socket;
+        __portOnDisconnect.notify_extension(extension_id, v2::from_storage(sender));
+        promise.reject("Invalid native messaging host name.");
+        return;
+    }
+
 #if defined(_WIN32)
     promise.reject("runtime.connectNative is not supported on this platform");
     return;
 #else
-    const std::string extension_id = promise.extension_id();
+    const std::optional<std::string> gecko_id = extension_gecko_id(*extension);
     std::string error;
-    auto manifest = find_native_host_manifest(application, error);
+    auto manifest = find_native_host_manifest(application, extension_id, gecko_id, error);
     if(!manifest) {
         v2::RuntimeInternalMessageSenderStorage sender;
         sender.socket = socket;

@@ -15,6 +15,12 @@
 
 namespace {
 
+constexpr uint64_t kMaxZipEntries = 4096;
+constexpr uint64_t kMaxZipEntryBytes = 64ULL * 1024ULL * 1024ULL;
+constexpr uint64_t kMaxZipTotalBytes = 256ULL * 1024ULL * 1024ULL;
+constexpr uint64_t kMaxZipCompressionRatio = 100;
+constexpr uint64_t kZipRatioCheckMinBytes = 1024ULL * 1024ULL;
+
 bool
 is_ignored_macos_segment(const std::string& segment)
 {
@@ -237,7 +243,8 @@ extract_directory_to_memory(const std::filesystem::path& root_dir, Zipper::Node*
     root->file_data.clear();
 
     std::error_code ec;
-    int file_count = 0;
+    uint64_t file_count = 0;
+    uint64_t total_bytes = 0;
     std::filesystem::recursive_directory_iterator it(
         root_dir,
         std::filesystem::directory_options::skip_permission_denied,
@@ -295,6 +302,22 @@ extract_directory_to_memory(const std::filesystem::path& root_dir, Zipper::Node*
                 entry_path.string().c_str(), ec.message().c_str());
         }
 
+        if (file_count >= kMaxZipEntries) {
+            root->children.clear();
+            RAISE(ErrorCode::io, "directory '%s' exceeds maximum allowed entry count (%llu)",
+                root_dir.string().c_str(), static_cast<unsigned long long>(kMaxZipEntries));
+        }
+        if (size > kMaxZipEntryBytes) {
+            root->children.clear();
+            RAISE(ErrorCode::io, "file '%s' exceeds maximum allowed size (%llu bytes)",
+                entry_path.string().c_str(), static_cast<unsigned long long>(kMaxZipEntryBytes));
+        }
+        if (size > kMaxZipTotalBytes - total_bytes) {
+            root->children.clear();
+            RAISE(ErrorCode::io, "directory '%s' exceeds maximum total size (%llu bytes)",
+                root_dir.string().c_str(), static_cast<unsigned long long>(kMaxZipTotalBytes));
+        }
+
         std::ifstream input(entry_path, std::ios::binary);
         if (!input) {
             RAISE(ErrorCode::io, "failed to open file '%s'", entry_path.string().c_str());
@@ -308,12 +331,13 @@ extract_directory_to_memory(const std::filesystem::path& root_dir, Zipper::Node*
             }
         }
 
+        total_bytes += size;
         insert_path(root, rel_path.generic_string(), std::move(buffer), false);
         file_count++;
     }
 
-    log_verbose("Zipper::extract_directory_to_memory: %s (files: %d)",
-        root_dir.string().c_str(), file_count);
+    log_verbose("Zipper::extract_directory_to_memory: %s (files: %llu)",
+        root_dir.string().c_str(), static_cast<unsigned long long>(file_count));
     SUCCEED();
 }
 
@@ -370,11 +394,20 @@ Zipper::extract_to_memory(const std::string& zip_path, Node* root)
     if (num_entries < 0) {
         return create_error(zip_get_error(archive), "failed to enumerate entries in '%s'", zip_path.c_str());
     }
+    if (static_cast<uint64_t>(num_entries) > kMaxZipEntries) {
+        RAISE(ErrorCode::io, "zip archive '%s' has %lld entries, exceeding maximum allowed (%llu)",
+            zip_path.c_str(),
+            static_cast<long long>(num_entries),
+            static_cast<unsigned long long>(kMaxZipEntries));
+    }
+
+    uint64_t total_uncompressed_bytes = 0;
 
     for (zip_uint64_t i = 0; i < static_cast<zip_uint64_t>(num_entries); i++) {
         struct zip_stat st{};
         zip_stat_init(&st);
         if (zip_stat_index(archive, i, 0, &st) != 0) {
+            root->children.clear();
             return create_error(zip_get_error(archive), "failed to stat entry at index %zu", i);
         }
 
@@ -388,23 +421,95 @@ Zipper::extract_to_memory(const std::string& zip_path, Node* root)
             continue;
         }
 
-        zip_file_t* file = zip_fopen_index(archive, i, 0);
-        if (!file) {
-            return create_error(zip_get_error(archive), "failed to open file: %s", name.c_str());
+        if (st.valid & ZIP_STAT_SIZE) {
+            if (st.size > kMaxZipEntryBytes) {
+                root->children.clear();
+                RAISE(ErrorCode::io, "zip entry '%s' size (%llu bytes) exceeds maximum allowed (%llu bytes)",
+                    name.c_str(),
+                    static_cast<unsigned long long>(st.size),
+                    static_cast<unsigned long long>(kMaxZipEntryBytes));
+            }
+            if (st.size > kMaxZipTotalBytes - total_uncompressed_bytes) {
+                root->children.clear();
+                RAISE(ErrorCode::io, "zip archive '%s' exceeds maximum total uncompressed size (%llu bytes)",
+                    zip_path.c_str(),
+                    static_cast<unsigned long long>(kMaxZipTotalBytes));
+            }
+            if ((st.valid & ZIP_STAT_COMP_SIZE) && st.comp_size > 0
+                && st.size >= kZipRatioCheckMinBytes
+                && (st.size / st.comp_size) > kMaxZipCompressionRatio) {
+                root->children.clear();
+                RAISE(ErrorCode::io, "zip entry '%s' exceeds maximum compression ratio (%llu:1)",
+                    name.c_str(),
+                    static_cast<unsigned long long>(kMaxZipCompressionRatio));
+            }
         }
 
-        std::vector<uint8_t> buffer(st.size);
-        zip_int64_t bytes_read = 0;
-        if (!buffer.empty()) {
-            bytes_read = zip_fread(file, buffer.data(), buffer.size());
+        zip_file_t* file = zip_fopen_index(archive, i, 0);
+        if (!file) {
+            root->children.clear();
+            return create_error(zip_get_error(archive), "failed to open file: %s", name.c_str());
         }
+        defer([&file, &zip_path] {
+            if (file) {
+                int err = zip_fclose(file);
+                if (err != 0) {
+                    ZIP_ERROR(err, "failed to close file: %s", zip_path.c_str());
+                }
+                file = nullptr;
+            }
+        });
+
+        std::vector<uint8_t> buffer;
+        if ((st.valid & ZIP_STAT_SIZE) && st.size > 0) {
+            buffer.reserve(static_cast<size_t>(std::min<uint64_t>(st.size, 1024ULL * 1024ULL)));
+        }
+
+        uint8_t chunk[65536];
+        while (true) {
+            const zip_int64_t bytes_read = zip_fread(file, chunk, sizeof(chunk));
+            if (bytes_read < 0) {
+                root->children.clear();
+                RAISE(ErrorCode::io, "failed to read file from zip: %s", name.c_str());
+            }
+            if (bytes_read == 0) {
+                break;
+            }
+
+            const uint64_t chunk_len = static_cast<uint64_t>(bytes_read);
+            if (chunk_len > kMaxZipEntryBytes - static_cast<uint64_t>(buffer.size())) {
+                root->children.clear();
+                RAISE(ErrorCode::io, "zip entry '%s' exceeds maximum allowed size (%llu bytes)",
+                    name.c_str(), static_cast<unsigned long long>(kMaxZipEntryBytes));
+            }
+            if (chunk_len > kMaxZipTotalBytes - total_uncompressed_bytes) {
+                root->children.clear();
+                RAISE(ErrorCode::io, "zip archive '%s' exceeds maximum total uncompressed size (%llu bytes)",
+                    zip_path.c_str(), static_cast<unsigned long long>(kMaxZipTotalBytes));
+            }
+            const uint64_t new_entry_size = static_cast<uint64_t>(buffer.size()) + chunk_len;
+            if ((st.valid & ZIP_STAT_COMP_SIZE) && st.comp_size > 0
+                && new_entry_size >= kZipRatioCheckMinBytes
+                && (new_entry_size / st.comp_size) > kMaxZipCompressionRatio) {
+                root->children.clear();
+                RAISE(ErrorCode::io, "zip entry '%s' exceeds maximum compression ratio (%llu:1)",
+                    name.c_str(), static_cast<unsigned long long>(kMaxZipCompressionRatio));
+            }
+
+            buffer.insert(buffer.end(), chunk, chunk + bytes_read);
+            total_uncompressed_bytes += chunk_len;
+        }
+
         int err = zip_fclose(file);
+        file = nullptr;
         if (err != 0) {
             ZIP_ERROR(err, "failed to close file: %s", zip_path.c_str());
         }
 
-        if (bytes_read < 0 || static_cast<zip_uint64_t>(bytes_read) != st.size) {
-            RAISE(ErrorCode::io, "failed to read file from zip: %s (expected %zu bytes, got %zd bytes)", name.c_str(), st.size, bytes_read);
+        if ((st.valid & ZIP_STAT_SIZE) && static_cast<uint64_t>(buffer.size()) != st.size) {
+            root->children.clear();
+            RAISE(ErrorCode::io, "failed to read file from zip: %s (expected %llu bytes, got %zu bytes)",
+                name.c_str(), static_cast<unsigned long long>(st.size), buffer.size());
         }
 
         insert_path(root, name, std::move(buffer), false);

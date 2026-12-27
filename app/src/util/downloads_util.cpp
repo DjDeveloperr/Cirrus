@@ -28,7 +28,6 @@ namespace {
 
 namespace orion {
 
-
 static void find_valid_target(FindValidTargetData* data);
 
 static void
@@ -123,9 +122,18 @@ find_valid_target(FindValidTargetData* data)
     }
     else
     {
-        std::string suffix = (data->index?std::format("({})", data->index):"");
-        GFile* file = g_file_new_for_path(
-            (data->path/insert_suffix_into_filename(data->filename, suffix)).string().c_str());
+        const std::string safe_filename = sanitize_download_filename(data->filename);
+        const std::string suffix = (data->index ? std::format("({})", data->index) : "");
+        const std::filesystem::path candidate = data->path / insert_suffix_into_filename(safe_filename, suffix);
+        if (!is_download_target_contained(data->path, candidate))
+        {
+            orion::log_error("refusing unsafe download target \"%s\" in path \"%s\"",
+                candidate.c_str(), data->path.c_str());
+            data->cb(false, "");
+            delete data;
+            return;
+        }
+        GFile* file = g_file_new_for_path(candidate.string().c_str());
         g_file_create_async(file, G_FILE_CREATE_NONE, G_PRIORITY_DEFAULT, NULL, file_creation_callback, data);
     }
 }
@@ -162,6 +170,7 @@ on_download_path_file_dialog_finished(GObject* dialog, GAsyncResult* result, gpo
 void
 get_download_destination(orion::ProfileId id, std::string recommended_filename, DownloadDestinationCallback&& cb)
 {
+    recommended_filename = sanitize_download_filename(recommended_filename);
     global_core_api->get_setting(id, settings::general::file_download_location, 
         [cb = std::move(cb), id = std::move(id), filename = std::move(recommended_filename)](GetSettingReply<settings::FileDownloadLocation> reply)
         {
@@ -370,8 +379,7 @@ on_download_decide_destination(WebKitDownload* download, const gchar* suggested_
 
 
     orion::gtk::WeakRefWrapper download_weak(download);
-    //TODO: FIXME: validate filename somehow?
-    std::string filename = suggested_filename?(strlen(suggested_filename)?suggested_filename:"unknown"):"unknown";
+    std::string filename = sanitize_download_filename(suggested_filename ? suggested_filename : "");
     const gchar* uri = webkit_uri_response_get_uri(response);
 
     GIcon* icon = g_content_type_get_icon(webkit_uri_response_get_mime_type(response));

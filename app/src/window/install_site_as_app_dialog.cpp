@@ -92,10 +92,42 @@ sanitize_desktop_value(const std::string& s)
     std::string out;
     out.reserve(s.size());
     for (char c : s) {
-        if (c == '\r' || c == '\n') out.push_back(' ');
+        const unsigned char uc = static_cast<unsigned char>(c);
+        if (uc < 0x20 || uc == 0x7f) out.push_back(' ');
         else out.push_back(c);
     }
     return out;
+}
+
+bool
+is_valid_webapp_http_url(const std::string& url)
+{
+    if (url.empty()) {
+        return false;
+    }
+    for (char c : url) {
+        const unsigned char uc = static_cast<unsigned char>(c);
+        if (uc < 0x20 || uc == 0x7f) {
+            return false;
+        }
+    }
+    GUri* parsed = g_uri_parse(url.c_str(), G_URI_FLAGS_NONE, nullptr);
+    if (!parsed) {
+        return false;
+    }
+    defer([parsed] { g_uri_unref(parsed); });
+    const char* scheme = g_uri_get_scheme(parsed);
+    const char* host = g_uri_get_host(parsed);
+    if (!scheme || !host || host[0] == '\0') {
+        return false;
+    }
+    const bool is_http = g_ascii_strcasecmp(scheme, "http") == 0;
+    const bool is_https = g_ascii_strcasecmp(scheme, "https") == 0;
+    if (!is_http && !is_https) {
+        return false;
+    }
+    const size_t scheme_len = is_https ? 5 : 4;
+    return url.size() > scheme_len + 3 && url.compare(scheme_len, 3, "://") == 0;
 }
 
 std::string
@@ -105,13 +137,14 @@ escape_desktop_exec_arg(const std::string& arg)
     out.reserve(arg.size() + 8);
     out.push_back('"');
     for (char c : arg) {
-        if (c == '"' || c == '`' || c == '$' || c == '\\') {
+        const unsigned char uc = static_cast<unsigned char>(c);
+        if (uc < 0x20 || uc == 0x7f) {
+            continue;
+        } else if (c == '"' || c == '`' || c == '$' || c == '\\') {
             out.push_back('\\');
             out.push_back(c);
         } else if (c == '%') {
             out += "%%";
-        } else if (c == '\r' || c == '\n') {
-            continue;
         } else {
             out.push_back(c);
         }
@@ -236,6 +269,12 @@ on_create_clicked(CirrusButton*, gpointer user_data)
         url = "https://" + url;
     }
 
+    if (!is_valid_webapp_http_url(url)) {
+        gtk_label_set_text(self->error_label, _("Only http:// and https:// URLs can be installed as web apps."));
+        gtk_widget_set_visible(GTK_WIDGET(self->error_label), TRUE);
+        return;
+    }
+
     std::string slug = make_webapp_slug(name, url);
     std::string app_slug = "cirrus-webapp-" + slug;
 
@@ -283,7 +322,7 @@ on_create_clicked(CirrusButton*, gpointer user_data)
         << "Type=Application\n"
         << "Name=" << clean_name << "\n"
         << "Comment=Web app for " << clean_url << "\n"
-        << "Exec=" << APPLICATION_COMMAND << " --new-window " << exec_url << "\n"
+        << "Exec=" << APPLICATION_COMMAND << " --new-window -- " << exec_url << "\n"
         << "Icon=" << icon_field << "\n"
         << "Terminal=false\n"
         << "Categories=Network;WebBrowser;\n"

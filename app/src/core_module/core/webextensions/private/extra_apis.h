@@ -18,6 +18,7 @@
 #include <set>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace WebExtensions {
@@ -170,6 +171,188 @@ cookie_path_matches(const std::string& cookie_path, const std::string& req_path)
     if(path.size() > cookie_path.size()
         && path.compare(0, cookie_path.size(), cookie_path) == 0) {
         return cookie_path.back() == '/' || path[cookie_path.size()] == '/';
+    }
+    return false;
+}
+
+inline bool
+wildcard_match_str(std::string_view pattern, std::string_view text)
+{
+    size_t p = 0;
+    size_t t = 0;
+    size_t star_p = std::string_view::npos;
+    size_t star_t = 0;
+    while(t < text.size()) {
+        if(p < pattern.size() && pattern[p] == '*') {
+            star_p = p++;
+            star_t = t;
+        } else if(p < pattern.size() && pattern[p] == text[t]) {
+            ++p;
+            ++t;
+        } else if(star_p != std::string_view::npos) {
+            p = star_p + 1;
+            t = ++star_t;
+        } else {
+            return false;
+        }
+    }
+    while(p < pattern.size() && pattern[p] == '*') {
+        ++p;
+    }
+    return p == pattern.size();
+}
+
+inline bool
+url_matches_host_pattern(const std::string& pattern, const orion::Uri& target_uri)
+{
+    const std::string target_scheme = to_lower_ascii(target_uri.scheme());
+    if(target_scheme != "http" && target_scheme != "https") {
+        return false;
+    }
+    const std::string target_host = to_lower_ascii(uri_host(target_uri));
+    if(target_host.empty()) {
+        return false;
+    }
+    const std::string target_path = target_uri.path().empty() ? "/" : target_uri.path();
+
+    if(pattern == "<all_urls>") {
+        return true;
+    }
+
+    const size_t scheme_end = pattern.find("://");
+    if(scheme_end == std::string::npos) {
+        return false;
+    }
+    const std::string pat_scheme = to_lower_ascii(pattern.substr(0, scheme_end));
+    if(pat_scheme == "*") {
+        // Matches http and https
+    } else if(pat_scheme != target_scheme) {
+        return false;
+    }
+
+    const std::string rest = pattern.substr(scheme_end + 3);
+    const size_t slash = rest.find('/');
+    std::string pat_host = to_lower_ascii(slash == std::string::npos ? rest : rest.substr(0, slash));
+    const std::string pat_path = (slash == std::string::npos) ? std::string("/") : rest.substr(slash);
+
+    if(pat_host.empty()) {
+        return false;
+    }
+    if(pat_host.front() != '[') {
+        if(const size_t colon = pat_host.rfind(':'); colon != std::string::npos) {
+            pat_host.erase(colon);
+        }
+    }
+
+    bool host_ok = false;
+    if(pat_host == "*") {
+        host_ok = true;
+    } else if(pat_host.size() > 2 && pat_host[0] == '*' && pat_host[1] == '.') {
+        const std::string suffix = pat_host.substr(2);
+        if(target_host == suffix) {
+            host_ok = true;
+        } else if(target_host.size() > suffix.size()
+            && target_host.compare(target_host.size() - suffix.size(), suffix.size(), suffix) == 0
+            && target_host[target_host.size() - suffix.size() - 1] == '.') {
+            host_ok = true;
+        }
+    } else {
+        host_ok = (target_host == pat_host);
+    }
+
+    if(!host_ok) {
+        return false;
+    }
+    return wildcard_match_str(pat_path, target_path);
+}
+
+inline bool
+extension_has_permission(const WebExtension& extension, const std::string& perm)
+{
+    const auto perms = extension.permissions();
+    return std::find(perms.begin(), perms.end(), perm) != perms.end();
+}
+
+inline bool
+extension_has_host_permission_for_url(const WebExtension& extension, const orion::Uri& target_uri)
+{
+    const std::string scheme = to_lower_ascii(target_uri.scheme());
+    if(scheme != "http" && scheme != "https") {
+        return false;
+    }
+    if(uri_host(target_uri).empty()) {
+        return false;
+    }
+    if(extension.resources().manifest().host_permissions) {
+        for(const auto& pat : *extension.resources().manifest().host_permissions) {
+            if(url_matches_host_pattern(pat, target_uri)) {
+                return true;
+            }
+        }
+    }
+    for(const auto& perm : extension.permissions()) {
+        if(perm == "<all_urls>" || perm.find("://") != std::string::npos) {
+            if(url_matches_host_pattern(perm, target_uri)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+inline std::string
+sanitize_cookie_domain(const std::string& raw_domain)
+{
+    std::string d = to_lower_ascii(raw_domain);
+    while(!d.empty() && d.front() == '.') {
+        d.erase(d.begin());
+    }
+    if(d.empty()) {
+        return {};
+    }
+    for(unsigned char c : d) {
+        if(c <= 0x20 || c == '/' || c == '?' || c == '#' || c == '@') {
+            return {};
+        }
+    }
+    return d;
+}
+
+inline bool
+extension_has_host_permission_for_domain(const WebExtension& extension, const std::string& raw_domain)
+{
+    const std::string clean = sanitize_cookie_domain(raw_domain);
+    if(clean.empty()) {
+        return false;
+    }
+    const std::string https_str = "https://" + clean + "/";
+    if(extension_has_host_permission_for_url(extension, orion::Uri::parse_strict(https_str.c_str()))) {
+        return true;
+    }
+    const std::string http_str = "http://" + clean + "/";
+    return extension_has_host_permission_for_url(extension, orion::Uri::parse_strict(http_str.c_str()));
+}
+
+inline bool
+extension_has_host_permission_for_cookie(const WebExtension& extension, const WebExtensionCookie& c)
+{
+    const std::string clean = sanitize_cookie_domain(c.domain);
+    if(clean.empty()) {
+        return false;
+    }
+    std::string path = c.path.empty() ? std::string("/") : c.path;
+    if(path.front() != '/') {
+        path.insert(path.begin(), '/');
+    }
+    const std::string https_str = "https://" + clean + path;
+    if(extension_has_host_permission_for_url(extension, orion::Uri::parse_strict(https_str.c_str()))) {
+        return true;
+    }
+    if(!c.secure) {
+        const std::string http_str = "http://" + clean + path;
+        if(extension_has_host_permission_for_url(extension, orion::Uri::parse_strict(http_str.c_str()))) {
+            return true;
+        }
     }
     return false;
 }
@@ -534,6 +717,8 @@ public:
             : nullptr;
         if(!details) details = &empty_obj;
 
+        auto extension = runtime ? runtime->extension_for_id(orion::ExtensionId(extension_id)) : nullptr;
+
         if(function == "get") {
             v2::Promise<rfl::Generic> promise(
                 extension_id, webview, promise_id, script_world, security_profile);
@@ -543,17 +728,25 @@ public:
                 promise.reject("cookies.get requires details.url and details.name");
                 return true;
             }
+            if(!extension || !extra_detail::extension_has_permission(*extension, "cookies")) {
+                promise.reject("No host permissions for cookies API");
+                return true;
+            }
+            const orion::Uri parsed_url = orion::Uri::parse_strict(url->c_str());
+            if(!extra_detail::extension_has_host_permission_for_url(*extension, parsed_url)) {
+                promise.reject("No host permissions for cookies at url: " + *url);
+                return true;
+            }
             if(!runtime || !runtime->platform_bridge().cookies_get_all) {
                 promise.resolve(rfl::Generic());
                 return true;
             }
-            const orion::Uri parsed_url = orion::Uri::parse_strict(url->c_str());
             const std::string req_host = extra_detail::uri_host(parsed_url);
             const std::string req_path = parsed_url.path().empty() ? "/" : parsed_url.path();
             const bool is_https = extra_detail::to_lower_ascii(parsed_url.scheme()) == "https";
             runtime->platform_bridge().cookies_get_all(
                 url,
-                [promise, name = *name, req_host, req_path, is_https](
+                [promise, extension, name = *name, req_host, req_path, is_https](
                     std::vector<WebExtensionCookie> cookies,
                     std::optional<std::string> err) mutable {
                     if(err) {
@@ -566,6 +759,7 @@ public:
                         if(c.secure && !is_https) continue;
                         if(!extra_detail::cookie_domain_matches(c.domain, c.host_only, req_host)) continue;
                         if(!extra_detail::cookie_path_matches(c.path, req_path)) continue;
+                        if(!extra_detail::extension_has_host_permission_for_cookie(*extension, c)) continue;
                         if(!best || c.path.size() > best->path.size()) {
                             best = &c;
                         }
@@ -582,8 +776,8 @@ public:
         if(function == "getAll") {
             v2::Promise<std::vector<rfl::Generic>> promise(
                 extension_id, webview, promise_id, script_world, security_profile);
-            if(!runtime || !runtime->platform_bridge().cookies_get_all) {
-                promise.resolve(std::vector<rfl::Generic>{});
+            if(!extension || !extra_detail::extension_has_permission(*extension, "cookies")) {
+                promise.reject("No host permissions for cookies API");
                 return true;
             }
             const auto url = extra_detail::get_string_prop(*details, "url");
@@ -592,9 +786,26 @@ public:
             const auto path = extra_detail::get_string_prop(*details, "path");
             const auto secure = extra_detail::get_bool_prop(*details, "secure");
             const auto session = extra_detail::get_bool_prop(*details, "session");
+            if(url && !url->empty()) {
+                const orion::Uri parsed_url = orion::Uri::parse_strict(url->c_str());
+                if(!extra_detail::extension_has_host_permission_for_url(*extension, parsed_url)) {
+                    promise.reject("No host permissions for cookies at url: " + *url);
+                    return true;
+                }
+            }
+            if(domain && !domain->empty()) {
+                if(!extra_detail::extension_has_host_permission_for_domain(*extension, *domain)) {
+                    promise.reject("No host permissions for cookies on domain: " + *domain);
+                    return true;
+                }
+            }
+            if(!runtime || !runtime->platform_bridge().cookies_get_all) {
+                promise.resolve(std::vector<rfl::Generic>{});
+                return true;
+            }
             runtime->platform_bridge().cookies_get_all(
                 url,
-                [promise, url, name, domain, path, secure, session](
+                [promise, extension, url, name, domain, path, secure, session](
                     std::vector<WebExtensionCookie> cookies,
                     std::optional<std::string> err) mutable {
                     if(err) {
@@ -612,6 +823,7 @@ public:
                     }
                     std::vector<rfl::Generic> out;
                     for(const auto& c : cookies) {
+                        if(!extra_detail::extension_has_host_permission_for_cookie(*extension, c)) continue;
                         if(name && c.name != *name) continue;
                         if(domain && !extra_detail::cookie_domain_matches(c.domain, false, *domain)
                             && extra_detail::to_lower_ascii(c.domain) != extra_detail::to_lower_ascii(*domain)) {
@@ -640,19 +852,32 @@ public:
                 promise.reject("cookies.set requires details.url");
                 return true;
             }
+            if(!extension || !extra_detail::extension_has_permission(*extension, "cookies")) {
+                promise.reject("No host permissions for cookies API");
+                return true;
+            }
+            const orion::Uri parsed_url = orion::Uri::parse_strict(url->c_str());
+            if(!extra_detail::extension_has_host_permission_for_url(*extension, parsed_url)) {
+                promise.reject("No host permissions for cookies at url: " + *url);
+                return true;
+            }
             if(!runtime || !runtime->platform_bridge().cookies_set) {
                 promise.reject("cookies.set bridge is unavailable");
                 return true;
             }
-            const orion::Uri parsed_url = orion::Uri::parse_strict(url->c_str());
             WebExtensionCookie cookie;
             cookie.name = extra_detail::get_string_prop(*details, "name").value_or("");
             cookie.value = extra_detail::get_string_prop(*details, "value").value_or("");
+            const std::string req_host = extra_detail::uri_host(parsed_url);
             if(auto dom = extra_detail::get_string_prop(*details, "domain"); dom && !dom->empty()) {
+                if(!extra_detail::cookie_domain_matches(*dom, false, req_host)) {
+                    promise.reject("Failed to set cookie: domain does not match url host");
+                    return true;
+                }
                 cookie.domain = *dom;
                 cookie.host_only = false;
             } else {
-                cookie.domain = extra_detail::uri_host(parsed_url);
+                cookie.domain = req_host;
                 cookie.host_only = true;
             }
             if(auto p = extra_detail::get_string_prop(*details, "path"); p && !p->empty()) {
@@ -671,6 +896,10 @@ public:
                 cookie.session = true;
             }
             cookie.store_id = extra_detail::get_string_prop(*details, "storeId").value_or("0");
+            if(!extra_detail::extension_has_host_permission_for_cookie(*extension, cookie)) {
+                promise.reject("No host permissions for cookie domain: " + cookie.domain);
+                return true;
+            }
 
             auto self_world = m_profile_world;
             runtime->platform_bridge().cookies_set(
@@ -684,12 +913,24 @@ public:
                     }
                     if(saved) {
                         const rfl::Generic cookie_obj = extra_detail::cookie_to_generic(*saved);
-                        if(!self_world.expired()) {
+                        if(auto w = self_world.lock()) {
                             rfl::Generic::Object change;
                             change["removed"] = false;
                             change["cookie"] = cookie_obj;
                             change["cause"] = std::string("explicit");
-                            onChanged.notify(rfl::Generic(std::move(change)));
+                            const rfl::Generic change_val(std::move(change));
+                            if(auto* rt = w->runtime()) {
+                                if(auto exts = rt->get_extensions()) {
+                                    for(const auto& weak_ext : *exts) {
+                                        if(auto ext = weak_ext.lock()) {
+                                            if(extra_detail::extension_has_permission(*ext, "cookies")
+                                                && extra_detail::extension_has_host_permission_for_cookie(*ext, *saved)) {
+                                                onChanged.notify_extension(ext->extension_id().value, change_val);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         }
                         promise.resolve(cookie_obj);
                     } else {
@@ -709,6 +950,15 @@ public:
                 promise.reject("cookies.remove requires details.url and details.name");
                 return true;
             }
+            if(!extension || !extra_detail::extension_has_permission(*extension, "cookies")) {
+                promise.reject("No host permissions for cookies API");
+                return true;
+            }
+            const orion::Uri parsed_url = orion::Uri::parse_strict(url->c_str());
+            if(!extra_detail::extension_has_host_permission_for_url(*extension, parsed_url)) {
+                promise.reject("No host permissions for cookies at url: " + *url);
+                return true;
+            }
             if(!runtime || !runtime->platform_bridge().cookies_remove) {
                 promise.resolve(rfl::Generic());
                 return true;
@@ -726,18 +976,31 @@ public:
                     removed["url"] = url;
                     removed["name"] = name;
                     removed["storeId"] = store_id;
-                    if(!self_world.expired()) {
-                        const orion::Uri parsed_url = orion::Uri::parse_strict(url.c_str());
+                    if(auto w = self_world.lock()) {
+                        const orion::Uri p_url = orion::Uri::parse_strict(url.c_str());
                         WebExtensionCookie stub;
                         stub.name = name;
-                        stub.domain = extra_detail::uri_host(parsed_url);
-                        stub.path = parsed_url.path().empty() ? "/" : parsed_url.path();
+                        stub.domain = extra_detail::uri_host(p_url);
+                        stub.path = p_url.path().empty() ? "/" : p_url.path();
+                        stub.secure = extra_detail::to_lower_ascii(p_url.scheme()) == "https";
                         stub.store_id = store_id;
                         rfl::Generic::Object change;
                         change["removed"] = true;
                         change["cookie"] = extra_detail::cookie_to_generic(stub);
                         change["cause"] = std::string("explicit");
-                        onChanged.notify(rfl::Generic(std::move(change)));
+                        const rfl::Generic change_val(std::move(change));
+                        if(auto* rt = w->runtime()) {
+                            if(auto exts = rt->get_extensions()) {
+                                for(const auto& weak_ext : *exts) {
+                                    if(auto ext = weak_ext.lock()) {
+                                        if(extra_detail::extension_has_permission(*ext, "cookies")
+                                            && extra_detail::extension_has_host_permission_for_cookie(*ext, stub)) {
+                                            onChanged.notify_extension(ext->extension_id().value, change_val);
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                     promise.resolve(rfl::Generic(std::move(removed)));
                 });
