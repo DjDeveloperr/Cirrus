@@ -1491,19 +1491,7 @@ menu main_menu {
             }
 
             submenu {
-              label: _("Spelling and Grammar");
-
-              section {
-                item {
-                  label: _("Show Spelling and Grammar");
-                  action: "win.show-spelling-and-grammar";
-                }
-
-                item {
-                  label: _("Check Document Now");
-                  action: "win.check-document-now";
-                }
-              }
+              label: _("Spelling");
 
               section {
                 item {
@@ -1511,121 +1499,14 @@ menu main_menu {
                   action: "win.check-spelling-while-typing";
                   role: "check";
                 }
-                item {
-                  label: _("Check Grammar With Spelling");
-                  action: "win.check-grammar-with-spelling";
-                  role: "check";
-                }
-                item {
-                  label: _("Correct Spelling Automatically");
-                  action: "win.correct-spelling-automatically";
-                  role: "check";
-                }
-              }
-            }
-
-            submenu {
-              label: _("Substitions"); // TODO: this is probably Mac-specific
-        
-              section {
-                item {
-                  label: _("Show Substitutions");
-                  action: "win.show-substitutions";
-                }
-              }
-
-              section {
-                item {
-                  label: _("Smart Copy/Paste");
-                  action: "win.smart-copy-paste";
-                  role: "check";
-                }
-                item {
-                  label: _("Smart Quotes");
-                  action: "win.smart-quotes";
-                  role: "check";
-                }
-                item {
-                  label: _("Smart Dashes");
-                  action: "win.smart-dashes";
-                  role: "check";
-                }
-                item {
-                  label: _("Smart Links");
-                  action: "win.smart-links";
-                  role: "check";
-                }
-                item {
-                  label: _("Data Detectors");
-                  action: "win.data-detectors";
-                  role: "check";
-                }
-                item {
-                  label: _("Text Replacement");
-                  action: "win.text-replacement";
-                  role: "check";
-                }
-              }
-            }
-
-            submenu {
-              label: _("Transformations"); // TODO: in-place text transformations
-
-              section {
-                item {
-                  label: _("Make Upper Case");
-                  action: "win.make-upper-case";
-                }
-                item {
-                  label: _("Make Lower Case");
-                  action: "win.make-lower-case";
-                }
-                item {
-                  label: _("Capitalize");
-                  action: "win.capitalize";
-                }
-              }
-            }
-
-            submenu {
-              label: _("Speech");
-
-              section {
-                item {
-                  label: _("Start Speaking");
-                  action: "win.start-speaking";
-                }
-                item {
-                  label: _("Stop Speaking");
-                  action: "win.stop-speaking";
-                }
               }
             }
           }
 
           section {
-            submenu {
-              label: _("AutoFill");
-
-              section {
-                item {
-                  label: _("Contact…"); // TODO: this is probably implemented as a system dialog
-                  action: "win.auotfill-contact";
-                }
-                item {
-                  label: _("Passwords…"); // TODO: this action opens a system dialog on Mac (Keychain dialog)
-                  action: "win.autofill-passwords";
-                }
-              }
-            }
-
             item {
-              label: _("Start Dictation…");
-              action: "win.start-dictation";
-            }
-            item {
-              label: _("Emoji & Symbols");
-              action: "win.emoji-and-symbols";
+              label: _("AutoFill Passwords…");
+              action: "win.autofill-passwords";
             }
           }
         }

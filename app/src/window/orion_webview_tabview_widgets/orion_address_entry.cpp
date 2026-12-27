@@ -1983,7 +1983,7 @@ start_live_suggest_request(OrionAddressEntry* self, const std::string& query_tex
     if (!self->state->soup_session) {
         self->state->soup_session = soup_session_new();
         soup_session_set_timeout(self->state->soup_session, 2);
-        soup_session_set_user_agent(self->state->soup_session, "Mozilla/5.0 (X11; Linux) Orion/0.6");
+        soup_session_set_user_agent(self->state->soup_session, "Mozilla/5.0 (X11; Linux) Cirrus/" APPLICATION_VERSION);
     }
 
     gchar* escaped = g_uri_escape_string(query_text.c_str(), nullptr, TRUE);

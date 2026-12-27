@@ -79,6 +79,7 @@ add_executable(${APPLICATION_COMMAND}
   src/util/settings_util.cpp
   src/util/debounce_util.cpp
   src/util/uri_util.cpp
+  src/util/update_check.cpp
   src/util/jsc_util.cpp
   src/util/scroll_util.cpp
   src/util/mpris_service.cpp
@@ -799,4 +800,20 @@ if(DEW_BUILD_TESTS)
     )
     target_link_libraries(gtk_egl_compat_tests PRIVATE ${CMAKE_DL_LIBS})
     add_test(NAME gtk_egl_compat_tests COMMAND gtk_egl_compat_tests)
+
+    add_executable(cirrus_update_check_tests
+        tests/update_check_tests.cpp
+        src/util/update_check.cpp
+    )
+    target_include_directories(cirrus_update_check_tests PRIVATE src)
+    set_property(TARGET cirrus_update_check_tests PROPERTY CXX_STANDARD 20)
+    target_compile_options(cirrus_update_check_tests PRIVATE
+        -Wall
+        -Wextra
+        -Wpedantic
+        -Werror
+        -Wno-unused-parameter
+        -fno-exceptions
+    )
+    add_test(NAME cirrus_update_check_tests COMMAND cirrus_update_check_tests)
 endif()

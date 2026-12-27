@@ -2,7 +2,7 @@ using Gtk 4.0;
 using Adw 1;
 
 template $SoftwareUpdateDialog: Adw.Dialog {
-  content-width: 460;
+  content-width: 480;
   title: _("Software Update");
   name: "software-update-dialog";
   styles ["cirrus-sheet-host"]
@@ -35,7 +35,7 @@ template $SoftwareUpdateDialog: Adw.Dialog {
         hexpand: true;
         valign: center;
 
-        Label {
+        Label title_label {
           label: _("A new version of Cirrus is available!");
           halign: start;
           xalign: 0;
@@ -43,8 +43,8 @@ template $SoftwareUpdateDialog: Adw.Dialog {
           styles ["cirrus-row-title", "bold-text"]
         }
 
-        Label {
-          label: _("Cirrus <NEW_VERSION> is now available—you have <OLD_VERSION>. Would you like to download it now?"); // TODO: replace with actual versions
+        Label subtitle_label {
+          label: _("A newer version of Cirrus is ready to download.");
           halign: start;
           xalign: 0;
           wrap: true;
@@ -70,34 +70,21 @@ template $SoftwareUpdateDialog: Adw.Dialog {
         }
 
         ScrolledWindow {
-          // TODO: load page with actual release notes (WebKit view)
           hexpand: true;
-          min-content-height: 200;
+          min-content-height: 180;
           max-content-height: 260;
+          hscrollbar-policy: never;
 
-          Label {
-            label: _("WebKit web page with release notes");
-            halign: center;
-            valign: center;
+          Label notes_label {
+            label: _("See the release page on GitHub for full details.");
+            halign: start;
+            valign: start;
+            xalign: 0;
+            yalign: 0;
             wrap: true;
-            justify: center;
+            selectable: true;
             styles ["cirrus-row-subtitle"]
           }
-        }
-      }
-    }
-
-    Box options_card_host {
-      orientation: vertical;
-      hexpand: true;
-
-      Box options_card_content {
-        orientation: vertical;
-        hexpand: true;
-
-        CheckButton {
-          label: _("Automatically check for updates");
-          halign: start;
         }
       }
     }

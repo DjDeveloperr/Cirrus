@@ -3,7 +3,7 @@ using Adw 1;
 
 template $CheckForUpdatesDialog: Adw.Dialog {
   content-width: 420;
-  title: _("Updating Cirrus");
+  title: _("Check for Updates");
   name: "check-for-updates-dialog";
   styles ["cirrus-sheet-host"]
 
@@ -30,7 +30,7 @@ template $CheckForUpdatesDialog: Adw.Dialog {
         halign: center;
       }
 
-      Label {
+      Label headline_label {
         label: _("Checking for Updates…");
         justify: center;
         styles ["cirrus-row-title", "bold-text"]
@@ -46,10 +46,11 @@ template $CheckForUpdatesDialog: Adw.Dialog {
         spacing: 10;
         hexpand: true;
 
-        Label {
-          label: _("Checking for updates...");
+        Label status_label {
+          label: _("Checking GitHub Releases for Cirrus updates…");
           halign: start;
           xalign: 0;
+          wrap: true;
           styles ["cirrus-row-subtitle"]
         }
 

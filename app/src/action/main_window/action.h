@@ -483,6 +483,14 @@ void export_button_to_file(GSimpleAction* self, GVariant* parameter, gpointer us
 void programmable_button_action(GSimpleAction* self, GVariant* parameter, gpointer user_data);
 void run_javascript_code(GSimpleAction* self, GVariant* parameter, gpointer user_data);
 
+void open_help_page(GSimpleAction* self, GVariant* parameter, gpointer user_data);
+void open_troubleshoot_website_issues_page(GSimpleAction* self, GVariant* parameter, gpointer user_data);
+void open_feedback_page(GSimpleAction* self, GVariant* parameter, gpointer user_data);
+void open_discord_page(GSimpleAction* self, GVariant* parameter, gpointer user_data);
+void open_release_notes_page(GSimpleAction* self, GVariant* parameter, gpointer user_data);
+void bring_all_to_front(GSimpleAction* self, GVariant* parameter, gpointer user_data);
+void validate_html(GSimpleAction* self, GVariant* parameter, gpointer user_data);
+
 #ifndef NDEBUG
 void test_action(GSimpleAction* self, GVariant* parameter, gpointer user_data);
 #endif

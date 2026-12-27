@@ -106,7 +106,7 @@ static std::vector<ActionCallback> action_callbacks
 	ACTION(about_orion),
 	ACTION(get_orion_plus),
 	ACTION(popular_extensions),
-	// TODO: ACTION(check_for_updates),
+	ACTION(check_for_updates),
 	ACTION(settings),
 	ACTION(task_manager),
 	STATELESS_INT64_ACTION(orion_settings_on_page),
@@ -267,12 +267,21 @@ static std::vector<ActionCallback> action_callbacks
     STATEFUL_ACTION(disable_javascript, false),
     STATEFUL_ACTION(disable_images, false),
 	ACTION(view_source),
+    ACTION(validate_html),
     STATEFUL_RADIO_ACTION(user_agent, "automatic"),
     ACTION(copy_debug_info_to_clipboard),
+
+    // Main Menu: Help
+    ACTION(open_help_page),
+    ACTION(open_troubleshoot_website_issues_page),
+    ACTION(open_feedback_page),
+    ACTION(open_discord_page),
+    ACTION(open_release_notes_page),
 
 	// Main Menu: Window
 	ACTION(minimize),
 	ACTION(fill),
+    ACTION(bring_all_to_front),
 	// TODO: ACTION(center),
 	// TODO: ACTION(move_left),
 	// TODO: ACTION(move_right),

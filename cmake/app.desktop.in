@@ -1,8 +1,23 @@
 [Desktop Entry]
-Comment=${APPLICATION_SUMMARY}
-Exec=${APPLICATION_COMMAND}
-Icon=${APPLICATION_ID}
+Version=1.0
 Name=${APPLICATION_NAME}
+GenericName=Web Browser
+Comment=${APPLICATION_SUMMARY}
+Exec=${APPLICATION_COMMAND} %U
+Icon=${APPLICATION_ID}
 Terminal=false
 Type=Application
 Categories=Network;WebBrowser;
+MimeType=text/html;text/xml;application/xhtml+xml;x-scheme-handler/http;x-scheme-handler/https;application/x-mimearchive;x-scheme-handler/about;x-scheme-handler/unknown;
+Keywords=web;browser;internet;webkit;safari;liquid-glass;
+StartupNotify=true
+StartupWMClass=${APPLICATION_ID}
+Actions=new-window;new-private-window;
+
+[Desktop Action new-window]
+Name=New Window
+Exec=${APPLICATION_COMMAND} --new-window
+
+[Desktop Action new-private-window]
+Name=New Private Window
+Exec=${APPLICATION_COMMAND} --private-window

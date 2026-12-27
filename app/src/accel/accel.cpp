@@ -175,8 +175,13 @@ register_ctrl_num_accels(OrionApp* app)
 {
     for (int i = 1; i <= 9; i++) {
         std::string action_name = "win.handle-ctrl-num-" + std::to_string(i);
-        std::string accel = "<Control>" + std::to_string(i);
-        set_accel_for_action(app, action_name.c_str(), std::vector<std::string>{accel}, GTK_PHASE_CAPTURE);
+        std::string ctrl_accel = "<Control>" + std::to_string(i);
+        std::string alt_accel = "<Alt>" + std::to_string(i);
+        set_accel_for_action(
+            app,
+            action_name.c_str(),
+            std::vector<std::string>{ctrl_accel, alt_accel},
+            GTK_PHASE_CAPTURE);
     }
 }
 

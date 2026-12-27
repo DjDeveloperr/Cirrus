@@ -9123,6 +9123,87 @@ run_javascript_code(GSimpleAction* self, GVariant* parameter, gpointer user_data
     }
 }
 
+static void
+open_cirrus_help_url(gpointer user_data, const char* url)
+{
+    MainWindow* win = MAIN_WINDOW(user_data);
+    OrionWebviewTabView* view = main_window_get_webview_tab_view(win);
+    if (view && url && *url) {
+        orion_webview_tab_view_new_tab_with_uri(view, url);
+    }
+}
+
+void
+open_help_page(GSimpleAction* self, GVariant* parameter, gpointer user_data)
+{
+    open_cirrus_help_url(user_data, "https://github.com/DjDeveloperr/Cirrus#readme");
+}
+
+void
+open_troubleshoot_website_issues_page(GSimpleAction* self, GVariant* parameter, gpointer user_data)
+{
+    open_cirrus_help_url(user_data, "https://github.com/DjDeveloperr/Cirrus/issues");
+}
+
+void
+open_feedback_page(GSimpleAction* self, GVariant* parameter, gpointer user_data)
+{
+    open_cirrus_help_url(user_data, "https://github.com/DjDeveloperr/Cirrus/issues/new");
+}
+
+void
+open_discord_page(GSimpleAction* self, GVariant* parameter, gpointer user_data)
+{
+    open_cirrus_help_url(user_data, "https://github.com/DjDeveloperr/Cirrus/discussions");
+}
+
+void
+open_release_notes_page(GSimpleAction* self, GVariant* parameter, gpointer user_data)
+{
+    open_cirrus_help_url(user_data, "https://github.com/DjDeveloperr/Cirrus/releases");
+}
+
+void
+bring_all_to_front(GSimpleAction* self, GVariant* parameter, gpointer user_data)
+{
+    MainWindow* active_win = MAIN_WINDOW(user_data);
+    GtkApplication* app = gtk_window_get_application(GTK_WINDOW(active_win));
+    if (!app) {
+        return;
+    }
+    for (GList* l = gtk_application_get_windows(app); l != nullptr; l = l->next) {
+        if (GTK_IS_WINDOW(l->data) && l->data != active_win) {
+            gtk_window_present(GTK_WINDOW(l->data));
+        }
+    }
+    gtk_window_present(GTK_WINDOW(active_win));
+}
+
+void
+validate_html(GSimpleAction* self, GVariant* parameter, gpointer user_data)
+{
+    MainWindow* win = MAIN_WINDOW(user_data);
+    OrionWebviewTabView* view = main_window_get_webview_tab_view(win);
+    if (!view) {
+        return;
+    }
+    OrionWebviewTabContent* content = orion_webview_tab_view_get_current_tab_content(view);
+    if (!content) {
+        return;
+    }
+    const std::string raw_uri = orion_webview_tab_content_get_uri(content).uri();
+    if (raw_uri.empty()) {
+        return;
+    }
+    gchar* escaped = g_uri_escape_string(raw_uri.c_str(), nullptr, TRUE);
+    if (!escaped) {
+        return;
+    }
+    std::string validator_url = std::string("https://validator.w3.org/nu/?doc=") + escaped;
+    g_free(escaped);
+    orion_webview_tab_view_new_tab_with_uri(view, validator_url.c_str());
+}
+
 #ifndef NDEBUG
 void
 test_action(GSimpleAction* self, GVariant* parameter, gpointer user_data)

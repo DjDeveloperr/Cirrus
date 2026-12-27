@@ -3457,7 +3457,7 @@ main_window_show_link_overlay(MainWindow* window, const char* url)
     gtk_label_set_text(window->link_label, url);
     if (!window->is_displaying_link_overlay)
     {
-        gtk_revealer_set_transition_duration(window->link_overlay_revealer, 0);//How long to show
+        gtk_revealer_set_transition_duration(window->link_overlay_revealer, 110);
         gtk_revealer_set_reveal_child(window->link_overlay_revealer, TRUE);
         window->is_displaying_link_overlay = TRUE;
     }
@@ -3468,7 +3468,7 @@ main_window_hide_link_overlay(MainWindow* window)
 {
     if (window->is_displaying_link_overlay)
     {
-        gtk_revealer_set_transition_duration(window->link_overlay_revealer, 500);//How long to hide
+        gtk_revealer_set_transition_duration(window->link_overlay_revealer, 180);
         gtk_revealer_set_reveal_child(window->link_overlay_revealer, FALSE);
 
         window->is_displaying_link_overlay = FALSE;

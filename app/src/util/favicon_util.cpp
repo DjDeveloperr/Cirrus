@@ -44,7 +44,7 @@ shared_favicon_soup_session()
     if (!session) {
         session = soup_session_new();
         soup_session_set_timeout(session, 6);
-        soup_session_set_user_agent(session, "Mozilla/5.0 (X11; Linux) Orion/0.6");
+        soup_session_set_user_agent(session, "Mozilla/5.0 (X11; Linux) Cirrus/" APPLICATION_VERSION);
     }
     return session;
 }
