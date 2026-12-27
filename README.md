@@ -16,7 +16,7 @@ A native macOS Tahoe Liquid Glass WebKit browser for Linux with GTK4, libadwaita
 
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache%202.0-B84A62?style=flat&labelColor=5E192A)](LICENSE)
 [![Platform: Linux, x86_64 and aarch64](https://img.shields.io/badge/Platform-Linux%20x86__64%20%7C%20aarch64-B84A62?style=flat&labelColor=5E192A&logo=linux&logoColor=white)](#requirements)
-[![GitHub Stars](https://img.shields.io/github/stars/DjDeveloperr/dew?label=Stars&color=B84A62&labelColor=5E192A&style=flat&logo=github)](https://github.com/DjDeveloperr/dew/stargazers)
+[![GitHub Stars](https://img.shields.io/github/stars/DjDeveloperr/Cirrus?label=Stars&color=B84A62&labelColor=5E192A&style=flat&logo=github)](https://github.com/DjDeveloperr/Cirrus/stargazers)
 
 [![C++20](https://img.shields.io/badge/C%2B%2B20-00599C?style=flat&logo=cplusplus&logoColor=white)](https://isocpp.org/)
 [![GTK 4](https://img.shields.io/badge/GTK%204-4A86CF?style=flat&logo=gtk&logoColor=white)](https://www.gtk.org/)
@@ -28,8 +28,9 @@ A native macOS Tahoe Liquid Glass WebKit browser for Linux with GTK4, libadwaita
 
 <div align="center">
 
-[**Repository**](https://github.com/DjDeveloperr/dew) ·
-[**Report an issue**](https://github.com/DjDeveloperr/dew/issues) ·
+[**Repository**](https://github.com/DjDeveloperr/Cirrus) ·
+[**Releases**](https://github.com/DjDeveloperr/Cirrus/releases) ·
+[**Report an issue**](https://github.com/DjDeveloperr/Cirrus/issues) ·
 [**iCloud Keychain for Linux**](https://github.com/DjDeveloperr/iCloud-Keychain-for-Linux) ·
 [**Development guide**](Development.md)
 
@@ -40,13 +41,9 @@ A native macOS Tahoe Liquid Glass WebKit browser for Linux with GTK4, libadwaita
 ## Status
 
 > [!NOTE]
-> This is DoublOne Orion for Linux, maintained by DoublOne Studios.
-> It is **beta / pre-release software** (`0.6.0` beta and newer): core browsing
-> features work, and several features expected of a production browser are
-> still missing or in progress. Flatpak bundles for x86_64 and aarch64 are
-> published on
-> [GitHub Releases](https://github.com/DoublOne-Studios/orion-linux/releases).
-> It is not yet recommended as your primary browser.
+> Cirrus is **pre-release software** (`0.1.0` and newer), built on DoublOne Orion for Linux.
+> Linux `x86_64` and `arm64` Flatpak bundles and native tarballs are published on
+> [GitHub Releases](https://github.com/DjDeveloperr/Cirrus/releases).
 
 ## Contents
 
@@ -323,23 +320,23 @@ Per the in-tree tracker (`app/src/core_module/docs/webextensions_api_tracker/`):
 
 Set up Flatpak first if you haven't ([flatpak.org/setup](https://flatpak.org/setup/);
 on Ubuntu: `sudo apt install flatpak`). Then download the Flatpak bundle for your
-architecture from [GitHub Releases](https://github.com/DoublOne-Studios/orion-linux/releases),
+architecture from [GitHub Releases](https://github.com/DjDeveloperr/Cirrus/releases),
 install and run it:
 
 ```
 flatpak remote-add --if-not-exists --user flathub https://dl.flathub.org/repo/flathub.flatpakrepo
 flatpak install --user flathub org.gnome.Platform//51
-flatpak install --user orion-linux-0.6.0-x86_64.flatpak
-flatpak run com.doublone.Orion
+flatpak install --user cirrus-0.1.0-linux-x86_64.flatpak
+flatpak run dev.djdeveloperr.Cirrus
 ```
 
-Use the `aarch64` bundle on 64-bit ARM machines. The first two commands
+Use the `arm64` bundle on 64-bit ARM machines. The first two commands
 install the GNOME 51 runtime the bundle runs on; skip them if you already
-have it. If this is your first Flatpak app, log out and back in once so Orion
+have it. If this is your first Flatpak app, log out and back in once so Cirrus
 appears in your app menu with its icon.
 
 To update, install the newer bundle the same way; your profile is kept. To
-uninstall: `flatpak uninstall --user com.doublone.Orion` (add `--delete-data`
+uninstall: `flatpak uninstall --user dev.djdeveloperr.Cirrus` (add `--delete-data`
 to also remove your profile).
 
 ## Building from source
@@ -357,8 +354,8 @@ Clone the repository and its submodules. Skip the WebKit submodule unless you
 plan to build WebKit yourself:
 
 ```
-git clone https://github.com/DoublOne-Studios/orion-linux.git
-cd orion-linux
+git clone https://github.com/DjDeveloperr/Cirrus.git
+cd Cirrus
 git config submodule.third_party/WebKit.update none
 git submodule update --init --recursive
 ```
@@ -366,16 +363,17 @@ git submodule update --init --recursive
 ### Quick start: system WebKitGTK (recommended)
 
 Links against your distribution's WebKitGTK, so it builds in minutes rather
-than hours. On Ubuntu:
+than hours. On Ubuntu 26.04+:
 
 ```
 sudo apt install -y git g++ make cmake ninja-build pkg-config python3 python3-gi golang zip gettext \
-  libgtk-4-dev libadwaita-1-dev libsecret-1-dev libsoup-3.0-dev libfontconfig-dev \
+  libgtk-4-dev libadwaita-1-dev libsecret-1-dev libsoup-3.0-dev libfontconfig-dev libpango1.0-dev \
+  libdrm-dev libpam0g-dev libwayland-dev wayland-protocols \
   libbz2-dev libwebp-dev libglib2.0-dev libcurl4-openssl-dev libssl-dev libwebkitgtk-6.0-dev
 
 cmake --preset linux-system-webkit-release
 cmake --build --preset linux-system-webkit-release
-./build/linux-system-webkit-release/app/oriongtk
+./build/linux-system-webkit-release/app/cirrus
 ```
 
 ### Flatpak bundle
@@ -387,8 +385,8 @@ runtime, so no WebKit build is needed:
 sudo apt install -y flatpak cmake ninja-build appstream appstream-compose
 cmake --preset flatpak-system-webkit-release
 cmake --build --preset flatpak-system-webkit-release
-flatpak install --user install/flatpak-system-webkit-release/oriongtk.flatpak
-flatpak run com.doublone.Orion
+flatpak install --user install/flatpak-system-webkit-release/cirrus.flatpak
+flatpak run dev.djdeveloperr.Cirrus
 ```
 
 ### Building WebKit from source

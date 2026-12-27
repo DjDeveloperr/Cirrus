@@ -13,14 +13,14 @@ set(APPLICATION_NAME "Cirrus")
 
 # Note: When the version string is in the form "0.1.0-dev", GNOME Software will only show "0.1.0" and the description
 # of Release Notes will be displayed as empty.
-set(APPLICATION_VERSION "0.6.0")
+set(APPLICATION_VERSION "0.1.0")
 
-set(APPLICATION_IS_BETA FALSE)
+set(APPLICATION_IS_BETA TRUE)
 
 set(APPLICATION_SUMMARY "Cirrus — Liquid Glass WebKit browser for Linux")
 
-set(APPLICATION_HOMEPAGE "https://github.com/DjDeveloperr/dew")
-set(APPLICATION_BUGTRACKER "https://github.com/DjDeveloperr/dew/issues")
+set(APPLICATION_HOMEPAGE "https://github.com/DjDeveloperr/Cirrus")
+set(APPLICATION_BUGTRACKER "https://github.com/DjDeveloperr/Cirrus/issues")
 
 set(APPICATION_SCREENSHOTS
     "https://storage.googleapis.com/prod-kagi-lab-kagi-cms/Orion_StartPage_system.png"

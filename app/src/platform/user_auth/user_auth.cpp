@@ -15,7 +15,9 @@
 #include <openssl/sha.h>
 #include <poll.h>
 #include <pwd.h>
+#if defined(CIRRUS_HAVE_PAM) && CIRRUS_HAVE_PAM
 #include <security/pam_appl.h>
+#endif
 #include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -110,6 +112,7 @@ std::array<uint8_t, 32> get_app_param()
 // PAM Linux account password verification
 // ============================================================================
 
+#if defined(CIRRUS_HAVE_PAM) && CIRRUS_HAVE_PAM
 struct PamConvPayload {
     const std::string* password = nullptr;
 };
@@ -163,6 +166,7 @@ int pam_conversation_cb(int num_msg,
     *resp = responses;
     return PAM_SUCCESS;
 }
+#endif // defined(CIRRUS_HAVE_PAM) && CIRRUS_HAVE_PAM
 
 // ============================================================================
 // Paired FIDO/U2F hardware key storage (~/.config/orion-auth/fido-keys.json)
@@ -1698,6 +1702,12 @@ bool verify_linux_password(const std::string& password, std::string* error_out)
         return false;
     }
 
+#if !(defined(CIRRUS_HAVE_PAM) && CIRRUS_HAVE_PAM)
+    if (error_out) {
+        *error_out = "Linux PAM password authentication is unavailable in this sandboxed build.";
+    }
+    return false;
+#else
     const std::string username = get_current_username();
     if (username.empty()) {
         if (error_out) {
@@ -1752,6 +1762,7 @@ bool verify_linux_password(const std::string& password, std::string* error_out)
         }
     }
     return false;
+#endif
 }
 
 bool probe_attached_hardware_key(HardwareKeyDeviceInfo* info_out, std::string* error_out)

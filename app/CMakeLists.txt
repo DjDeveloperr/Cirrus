@@ -5,6 +5,7 @@ project(${APPLICATION_COMMAND})
 include(FetchContent)
 include(ExternalProject)
 include(GNUInstallDirs)
+include(CheckIncludeFile)
 
 set(CMAKE_PREFIX_PATH
 	${CMAKE_PREFIX_PATH}
@@ -12,6 +13,8 @@ set(CMAKE_PREFIX_PATH
 )
 
 list(APPEND CMAKE_INSTALL_RPATH
+    "$ORIGIN/../lib"
+    "$ORIGIN/../lib64"
     "${CMAKE_INSTALL_PREFIX}"
     "${CMAKE_INSTALL_PREFIX}/lib64"
     "${CMAKE_INSTALL_PREFIX}/lib"
@@ -324,7 +327,15 @@ pkg_check_modules(LIBCRYPTO REQUIRED IMPORTED_TARGET libcrypto)
 pkg_check_modules(WAYLAND_CLIENT IMPORTED_TARGET wayland-client)
 pkg_check_modules(WAYLAND_PROTOCOLS wayland-protocols)
 find_program(WAYLAND_SCANNER NAMES wayland-scanner)
-find_library(PAM_LIBRARY NAMES pam REQUIRED)
+find_library(PAM_LIBRARY NAMES pam)
+check_include_file("security/pam_appl.h" CIRRUS_HAS_PAM_HEADER)
+if(PAM_LIBRARY AND CIRRUS_HAS_PAM_HEADER)
+    set(CIRRUS_HAVE_PAM 1)
+    message(STATUS "PAM support enabled (${PAM_LIBRARY})")
+else()
+    set(CIRRUS_HAVE_PAM 0)
+    message(STATUS "PAM support disabled (libpam or security/pam_appl.h not found)")
+endif()
 
 
 set(WEBKIT_SOURCE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/core_module/third_party/WebKit)
@@ -372,10 +383,16 @@ target_link_libraries(${APPLICATION_COMMAND}
     PRIVATE PkgConfig::PANGOFC
     PRIVATE PkgConfig::LIBDRM
     PRIVATE PkgConfig::LIBCRYPTO
-    PRIVATE ${PAM_LIBRARY}
     PRIVATE ${CMAKE_DL_LIBS}
     orion_core
 )
+
+if(CIRRUS_HAVE_PAM)
+    target_link_libraries(${APPLICATION_COMMAND} PRIVATE ${PAM_LIBRARY})
+    target_compile_definitions(${APPLICATION_COMMAND} PRIVATE CIRRUS_HAVE_PAM=1)
+else()
+    target_compile_definitions(${APPLICATION_COMMAND} PRIVATE CIRRUS_HAVE_PAM=0)
+endif()
 
 target_link_options(${APPLICATION_COMMAND}
     PRIVATE
@@ -680,6 +697,22 @@ add_dependencies(${APPLICATION_COMMAND} dummy-gresource-c-ui)
 add_dependencies(${APPLICATION_COMMAND} webextensions)
 
 install(TARGETS ${APPLICATION_COMMAND})
+
+if(NOT FLATPAK_BUILD)
+    configure_file(${CMAKE_CURRENT_SOURCE_DIR}/../cmake/app.desktop.in
+        ${CMAKE_CURRENT_BINARY_DIR}/${APPLICATION_ID}.desktop)
+    install(
+        FILES ${CMAKE_CURRENT_BINARY_DIR}/${APPLICATION_ID}.desktop
+        DESTINATION ${CMAKE_INSTALL_DATADIR}/applications
+    )
+    foreach(_icon_sz IN ITEMS 16 32 64 128 256)
+        install(
+            FILES ${CMAKE_CURRENT_SOURCE_DIR}/../cmake/app_icon_${_icon_sz}.png
+            DESTINATION ${CMAKE_INSTALL_DATADIR}/icons/hicolor/${_icon_sz}x${_icon_sz}/apps
+            RENAME ${APPLICATION_ID}.png
+        )
+    endforeach()
+endif()
 
 # Third-party notices for assets compiled into the binary (MIT: the notice must ship with it)
 install(

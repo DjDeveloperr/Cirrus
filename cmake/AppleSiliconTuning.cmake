@@ -4,6 +4,8 @@ include(CheckCXXCompilerFlag)
 set(CIRRUS_APPLE_SILICON "AUTO" CACHE STRING
     "Apple Silicon ARM64 Linux ISA tuning mode: AUTO, ON, or OFF")
 set_property(CACHE CIRRUS_APPLE_SILICON PROPERTY STRINGS AUTO ON OFF)
+option(CIRRUS_PORTABLE_ARM64
+    "Build portable ARM64 release binaries compatible with both 4 KiB and 16 KiB page kernels" OFF)
 
 set(CIRRUS_ARM64_COMPILE_FLAGS "")
 set(CIRRUS_ARM64_LINK_FLAGS "")
@@ -29,7 +31,11 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$" AND CMAKE_CXX_COMPIL
     set(_cirrus_march_candidates "")
     set(_cirrus_mtune_candidates "")
 
-    if(CIRRUS_APPLE_SILICON_DETECTED)
+    if(CIRRUS_PORTABLE_ARM64)
+        set(CIRRUS_APPLE_SILICON_DETECTED OFF)
+        list(APPEND _cirrus_march_candidates "-march=armv8-a+crc")
+        list(APPEND CIRRUS_ARM64_LINK_FLAGS "-Wl,-z,max-page-size=16384")
+    elseif(CIRRUS_APPLE_SILICON_DETECTED)
         if(_cirrus_dt_compat MATCHES "apple,(t8142|t6050|t6051)")
             set(CIRRUS_APPLE_SILICON_GEN "M5")
             list(APPEND _cirrus_march_candidates
@@ -97,7 +103,9 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$" AND CMAKE_CXX_COMPIL
         list(APPEND CIRRUS_ARM64_COMPILE_FLAGS "${_cirrus_selected_mtune}")
     endif()
 
-    if(CIRRUS_APPLE_SILICON_DETECTED)
+    if(CIRRUS_PORTABLE_ARM64)
+        message(STATUS "Cirrus portable ARM64 Linux tuning: compile=[${CIRRUS_ARM64_COMPILE_FLAGS}] link=[${CIRRUS_ARM64_LINK_FLAGS}]")
+    elseif(CIRRUS_APPLE_SILICON_DETECTED)
         # Align ELF LOAD segments cleanly for 16 KiB Apple Silicon Linux pages.
         list(APPEND CIRRUS_ARM64_LINK_FLAGS "-Wl,-z,max-page-size=16384")
         message(STATUS "Cirrus Apple Silicon Linux tuning (${CIRRUS_APPLE_SILICON_GEN}): compile=[${CIRRUS_ARM64_COMPILE_FLAGS}] link=[${CIRRUS_ARM64_LINK_FLAGS}]")

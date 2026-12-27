@@ -1,0 +1,265 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing git tag to publish (leave empty for artifact-only dry run)'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+jobs:
+  native:
+    name: Native Linux (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    container: ubuntu:26.04
+    env:
+      DEBIAN_FRONTEND: noninteractive
+      LANG: C.UTF-8
+      LC_ALL: C.UTF-8
+
+    steps:
+      - name: Install build dependencies
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            git ca-certificates g++ make cmake ninja-build pkg-config \
+            python3 python3-gi gir1.2-gtk-4.0 gir1.2-adw-1 \
+            golang zip gettext util-linux tar gzip binutils \
+            libgtk-4-dev libadwaita-1-dev libsecret-1-dev libsoup-3.0-dev \
+            libfontconfig-dev libpango1.0-dev libdrm-dev libpam0g-dev \
+            libwayland-dev wayland-protocols \
+            libbz2-dev libwebp-dev libglib2.0-dev libcurl4-openssl-dev \
+            libssl-dev libwebkitgtk-6.0-dev
+
+      - name: Skip unused submodules
+        run: |
+          git config --global submodule.third_party/WebKit.update none
+          git config --global submodule.third_party/libbacktrace.update none
+          git config --global submodule.third_party/unifdef.update none
+          git config --global submodule.app/third_party/libsecret/libsecret.update none
+          git config --global submodule.app/src/core_module/third_party/vcpkg.update none
+
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Resolve release version
+        id: meta
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            version="${GITHUB_REF_NAME#v}"
+          elif [[ -n "${{ inputs.tag }}" ]]; then
+            version="${{ inputs.tag }}"
+            version="${version#v}"
+          else
+            version="$(sed -n 's/^set(APPLICATION_VERSION "\(.*\)")/\1/p' Manifest.cmake)"
+          fi
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+
+      - name: Configure
+        run: |
+          cmake -S . -B build/release -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX="$PWD/install/release" \
+            -DCMAKE_INSTALL_LIBDIR=lib \
+            -DCMAKE_INSTALL_RPATH='$ORIGIN:$ORIGIN/../lib' \
+            -DORION_COMMON_USE_GLIB=ON \
+            -DORION_SYSTEM_WEBKIT=ON \
+            -DDEW_BUILD_TESTS=ON \
+            -DCIRRUS_PORTABLE_ARM64=ON \
+            -DGO_EXECUTABLE="$(which go)"
+
+      - name: Build
+        run: cmake --build build/release -j "$(nproc)"
+
+      - name: Run unit tests
+        run: ctest --test-dir build/release --output-on-failure
+
+      - name: Stage and package tarball
+        id: pkg
+        run: |
+          version="${{ steps.meta.outputs.version }}"
+          pkg_dir="cirrus-${version}-linux-${{ matrix.arch }}"
+          rm -rf "$pkg_dir"
+          cmake --install build/release --prefix "$PWD/$pkg_dir"
+          mkdir -p "$pkg_dir/lib"
+          for d in "$PWD/install/release/lib" "$PWD/install/release/lib64"; do
+            if [ -d "$d" ]; then
+              find "$d" -maxdepth 1 \( -name '*.so' -o -name '*.so.*' \) -exec cp -a {} "$pkg_dir/lib/" \;
+            fi
+          done
+          rm -rf "$PWD/install/release"
+          # Remove dev headers, static archives, cmake configs, and gdb helper from runtime tarball
+          rm -rf "$pkg_dir/include" "$pkg_dir/lib/cmake" "$pkg_dir/lib64/cmake" "$pkg_dir/bin/app.gdbserver.sh"
+          find "$pkg_dir" -type f -name '*.a' -delete
+          find "$pkg_dir/bin" -type f -exec strip --strip-unneeded {} + || true
+          find "$pkg_dir" -type f \( -name '*.so' -o -name '*.so.*' \) -exec strip --strip-unneeded {} + || true
+          # Verify relocatable RPATH & dynamic linkage (with build install prefix removed)
+          readelf -d "$pkg_dir/bin/cirrus" | grep -E 'RUNPATH|RPATH'
+          ldd "$pkg_dir/bin/cirrus"
+          if ldd "$pkg_dir/bin/cirrus" | grep -q 'not found'; then
+            echo "ERROR: unresolved shared library in $pkg_dir/bin/cirrus" >&2
+            exit 1
+          fi
+          cp LICENSE NOTICE "$pkg_dir/"
+          cat > "$pkg_dir/INSTALL.txt" <<'EOF'
+          Cirrus Browser (Native Linux Binary)
+          ====================================
+          Requirements: GTK >= 4.18, libadwaita >= 1.7, WebKitGTK 6.0, libsecret, libdrm.
+
+          To run in place:
+            ./bin/cirrus
+
+          To install for your user (~/.local):
+            cp -a bin lib share ~/.local/
+          EOF
+          tarball="${pkg_dir}.tar.gz"
+          tar -czf "$tarball" "$pkg_dir"
+          echo "asset=${tarball}" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cirrus-native-${{ matrix.arch }}
+          path: ${{ steps.pkg.outputs.asset }}
+          if-no-files-found: error
+
+  flatpak:
+    name: Flatpak (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    env:
+      PRESET: flatpak-system-webkit-release
+      LANG: C.UTF-8
+      LC_ALL: C.UTF-8
+
+    steps:
+      - name: Install Flatpak build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y flatpak cmake ninja-build appstream appstream-compose util-linux git
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+
+      - name: Skip unused submodules
+        run: |
+          git config --global submodule.third_party/WebKit.update none
+          git config --global submodule.third_party/libbacktrace.update none
+          git config --global submodule.third_party/unifdef.update none
+          git config --global submodule.app/third_party/libsecret/libsecret.update none
+          git config --global submodule.app/src/core_module/third_party/vcpkg.update none
+
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Resolve release version
+        id: meta
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            version="${GITHUB_REF_NAME#v}"
+          elif [[ -n "${{ inputs.tag }}" ]]; then
+            version="${{ inputs.tag }}"
+            version="${version#v}"
+          else
+            version="$(sed -n 's/^set(APPLICATION_VERSION "\(.*\)")/\1/p' Manifest.cmake)"
+          fi
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+
+      - name: Configure Flatpak (installs GNOME 51 runtime and SDK)
+        run: cmake --preset "$PRESET"
+
+      - name: Build Flatpak bundle
+        run: cmake --build --preset "$PRESET"
+
+      - name: Package Flatpak bundle
+        id: bundle
+        run: |
+          version="${{ steps.meta.outputs.version }}"
+          asset="cirrus-${version}-linux-${{ matrix.arch }}.flatpak"
+          cp "install/$PRESET/cirrus.flatpak" "$asset"
+          echo "asset=${asset}" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cirrus-flatpak-${{ matrix.arch }}
+          path: ${{ steps.bundle.outputs.asset }}
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Pre-Release
+    needs: [native, flatpak]
+    if: startsWith(github.ref, 'refs/tags/v') || inputs.tag != ''
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS
+        working-directory: release-assets
+        run: |
+          ls -la
+          sha256sum cirrus-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create or update GitHub Pre-Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            tag="${GITHUB_REF_NAME}"
+          else
+            tag="${{ inputs.tag }}"
+          fi
+          version="${tag#v}"
+
+          cat > release-notes.md <<EOF
+          ## Cirrus ${version} (Pre-Release)
+
+          Native macOS Tahoe Liquid Glass WebKit browser for Linux (**x86_64** & **arm64**).
+
+          ### Downloads
+          - **Flatpak (recommended for most Linux distros):**
+            \`\`\`bash
+            flatpak remote-add --if-not-exists --user flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+            flatpak install --user flathub org.gnome.Platform//51
+            flatpak install --user cirrus-${version}-linux-x86_64.flatpak   # or arm64
+            flatpak run dev.djdeveloperr.Cirrus
+            \`\`\`
+          - **Native Linux tarball** (\`cirrus-${version}-linux-x86_64.tar.gz\` / \`cirrus-${version}-linux-arm64.tar.gz\`):
+            Requires system GTK >= 4.18, libadwaita >= 1.7, and WebKitGTK 6.0 (built with 16 KiB ELF page alignment on arm64 for Apple Silicon Linux compatibility).
+
+          ### Highlights
+          - Pure-GPU **CirrusKit** Liquid Glass UI across toolbar, tabs, popovers, sheets, Settings, Website Settings, Customize Toolbar, Find Bar, Omnibox, and Task Manager
+          - Native Apple Silicon Linux (M1–M5) tuning, 16 KiB page alignment, and GTK <4.24 \`EGL_RENDERABLE_TYPE\` WebKitGTK HW-accel shim
+          - Adaptive VRR refresh pacing, MPRIS2 media controls, sleeping tabs, WebAuthn FIDO2 / iCloud Passkeys, and Wayland content-type hints
+          EOF
+
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release edit "$tag" --prerelease --title "Cirrus ${version} (Pre-Release)" --notes-file release-notes.md
+          else
+            gh release create "$tag" --prerelease --title "Cirrus ${version} (Pre-Release)" --notes-file release-notes.md
+          fi
+          gh release upload "$tag" release-assets/* --clobber

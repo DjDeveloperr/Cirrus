@@ -1,0 +1,75 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-test:
+    name: Build & Test (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    container: ubuntu:26.04
+    env:
+      DEBIAN_FRONTEND: noninteractive
+      LANG: C.UTF-8
+      LC_ALL: C.UTF-8
+
+    steps:
+      - name: Install build dependencies
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            git ca-certificates g++ make cmake ninja-build pkg-config \
+            python3 python3-gi gir1.2-gtk-4.0 gir1.2-adw-1 \
+            golang zip gettext util-linux \
+            libgtk-4-dev libadwaita-1-dev libsecret-1-dev libsoup-3.0-dev \
+            libfontconfig-dev libpango1.0-dev libdrm-dev libpam0g-dev \
+            libwayland-dev wayland-protocols \
+            libbz2-dev libwebp-dev libglib2.0-dev libcurl4-openssl-dev \
+            libssl-dev libwebkitgtk-6.0-dev
+
+      - name: Skip unused submodules
+        run: |
+          git config --global submodule.third_party/WebKit.update none
+          git config --global submodule.third_party/libbacktrace.update none
+          git config --global submodule.third_party/unifdef.update none
+          git config --global submodule.app/third_party/libsecret/libsecret.update none
+          git config --global submodule.app/src/core_module/third_party/vcpkg.update none
+
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Configure
+        run: |
+          cmake -S . -B build/ci -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX="$PWD/install/ci" \
+            -DCMAKE_INSTALL_LIBDIR=lib \
+            -DCMAKE_INSTALL_RPATH='$ORIGIN:$ORIGIN/../lib' \
+            -DORION_COMMON_USE_GLIB=ON \
+            -DORION_SYSTEM_WEBKIT=ON \
+            -DDEW_BUILD_TESTS=ON \
+            -DCIRRUS_PORTABLE_ARM64=ON \
+            -DGO_EXECUTABLE="$(which go)"
+
+      - name: Build
+        run: cmake --build build/ci -j "$(nproc)"
+
+      - name: Run unit tests
+        run: ctest --test-dir build/ci --output-on-failure

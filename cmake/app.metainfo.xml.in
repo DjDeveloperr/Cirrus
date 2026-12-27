@@ -24,10 +24,11 @@
 	<releases>
 		<release version="${APPLICATION_VERSION}" date="${APPLICATION_BUILD_DATE}">
 			<description>
-				<p>Orion for Linux 0.6.0 beta, maintained and released by DoublOne Studios.</p>
+				<p>Cirrus 0.1.0 pre-release — native macOS Tahoe Liquid Glass WebKit browser for Linux (x86_64 &amp; arm64).</p>
 				<ul>
-					<li>Updates the Linux interface to the Orion 0.6 design.</li>
-					<li>Searches opened in a new tab now switch to that results tab.</li>
+					<li>Pure-GPU CirrusKit Liquid Glass UI across chrome, popovers, sheets, Settings, and Task Manager.</li>
+					<li>Native Apple Silicon Linux (M1–M5) tuning, 16 KiB page alignment, and GTK &lt;4.24 EGL compatibility shim.</li>
+					<li>MPRIS2 media controls, WebAuthn FIDO2/iCloud Passkeys, sleeping tabs, and adaptive VRR pacing.</li>
 				</ul>
 			</description>
 		</release>

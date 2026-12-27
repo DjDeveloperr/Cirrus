@@ -46,9 +46,11 @@ if(NOT EXISTS ${FLATPAK_BINARY_DIR} OR NOT EXISTS ${FLATPAK_INSTALL_DIR})
         COMMAND flatpak build --share=network ${FLATPAK_INSTALL_DIR} cmake -G Ninja
             -DCMAKE_BUILD_TYPE=${CMAKE_BUILD_TYPE}
             -DCMAKE_INSTALL_PREFIX=/app
+            -DCMAKE_INSTALL_LIBDIR=lib
             -DENABLE_WEBKIT=${ENABLE_WEBKIT}
             # Use the runtime's WebKitGTK (org.gnome.Platform ships webkitgtk-6.0) instead of building WebKit
             -DORION_SYSTEM_WEBKIT=${ORION_SYSTEM_WEBKIT}
+            -DCIRRUS_PORTABLE_ARM64=ON
             # When adding/changing/removing CMake variables here, always delete build/<preset> directory to ensure
             # that the changes take effect. Otherwise, CMake cache will not be updated and the changes will be ignored.
             -DORION_COMMON_USE_GLIB=${ORION_COMMON_USE_GLIB}
@@ -107,6 +109,7 @@ add_custom_target(flatpak-export ALL
         --talk-name=org.freedesktop.portal.Secret
         --talk-name=org.freedesktop.portal.Camera  # webcam access attempt
         --talk-name=org.freedesktop.portal.Desktop # webcam access attempt
+        --own-name=org.mpris.MediaPlayer2.cirrus
         #--talk-name=org.freedesktop.portal.ScreenCast
         #When commenting out permissions its requiered to delete build dir for changes to take effect
         #--socket=cups
