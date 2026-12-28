@@ -902,7 +902,7 @@ run_web_search(MainWindow* win, const std::string& query_text, bool new_tab)
             MainWindow* win = MAIN_WINDOW(win_obj.get());
 
             orion::settings::SearchEngine engine = reply.err
-                ? orion::settings::SearchEngine::kagi
+                ? orion::settings::SearchEngine::google
                 : reply.value;
             if (engine == orion::settings::SearchEngine::none) {
                 AdwDialog* dialog = set_default_search_engine_dialog_new(ORION_WINDOW(win));
@@ -911,7 +911,7 @@ run_web_search(MainWindow* win, const std::string& query_text, bool new_tab)
             }
             orion::SearchEngineInfo info{};
             if (orion::get_search_engine_info(engine, &info)) {
-                orion::get_search_engine_info(orion::settings::SearchEngine::kagi, &info);
+                orion::get_search_engine_info(orion::settings::SearchEngine::google, &info);
             }
             orion::Uri uri = orion::get_search_uri(info.search_uri_template, query_text);
             open_url(win, uri.uri(), new_tab);

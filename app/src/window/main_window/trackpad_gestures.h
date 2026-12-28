@@ -129,8 +129,8 @@ private:
     void stop_rubber_spring();
     void reset_rubberband_immediately();
 
-    gboolean handle_pinch_begin();
-    gboolean handle_pinch_update(double scale);
+    gboolean handle_pinch_begin(bool ctrl_held);
+    gboolean handle_pinch_update(double scale, bool ctrl_held);
     gboolean handle_pinch_end();
     AdwTabPage* pick_overview_page_at_cursor() const;
     void select_overview_pinch_target_and_close();
@@ -209,17 +209,24 @@ private:
     bool m_pinch_started_in_overview = false;
     bool m_pinch_native_mag_seen = false;
     bool m_pinch_fallback_active = false;
+    bool m_pinch_ctrl_zoom = false;
+    bool m_pinch_layout_zoom_active = false;
     bool m_pinch_overview_tracking = false;
     bool m_pinch_overview_triggered = false;
     bool m_applying_fallback_mag = false;
     int m_pinch_event_count = 0;
     double m_pinch_start_mag = 1.0;
+    double m_pinch_start_zoom_level = 1.0;
     double m_pinch_max_scale = 1.0;
     double m_pinch_visual_scale = 1.0;
     guint m_pinch_anim_tick_id = 0;
     gint64 m_pinch_anim_start_us = 0;
     double m_pinch_anim_start_scale = 1.0;
     GWeakRef m_pinch_target_page_ref;
+
+    // Ctrl + scroll zoom accumulator (for smooth touchpad Ctrl+scroll)
+    double m_ctrl_scroll_accum_y = 0.0;
+    gint64 m_ctrl_scroll_last_us = 0;
 
     // Zoom HUD timer
     guint m_zoom_hud_timer_id = 0;

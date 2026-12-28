@@ -152,14 +152,19 @@ constexpr guint kSwipeInactivityTimeoutMs = 500;
 // Two-finger pinch-to-zoom & Tab Overview tuning
 constexpr double kMagnificationMin = 1.0;
 constexpr double kMagnificationMax = 3.0;
+constexpr double kLayoutZoomMin = 0.50;
+constexpr double kLayoutZoomMax = 3.00;
 constexpr double kMagnificationSnapThreshold = 1.04;
 constexpr double kMagnificationActiveThreshold = 1.02;
-constexpr double kPinchFallbackOutScale = 1.08;
-constexpr double kPinchFallbackInScale = 0.94;
+constexpr double kLayoutZoomSnapEpsilon = 0.03;
+constexpr double kPinchFallbackOutScale = 1.02;
+constexpr double kPinchFallbackInScale = 0.98;
+constexpr double kCtrlScrollStepPx = 42.0;
+constexpr gint64 kCtrlScrollResetUs = 350000;
 constexpr double kPinchOverviewTrackStartScale = 0.965;
 constexpr double kPinchOverviewOpenScale = 0.89;
 constexpr double kPinchOverviewReleaseOpenScale = 0.978;
-constexpr double kPinchOverviewMaxOutScale = 1.06;
+constexpr double kPinchOverviewMaxOutScale = 1.04;
 constexpr double kPinchOverviewCloseScale = 1.12;
 constexpr double kPinchOverviewReleaseCloseScale = 1.06;
 constexpr gint64 kPinchResetDurationUs = 90000;
@@ -1507,6 +1512,11 @@ void TrackpadGestures::on_scroll_decelerate(
 {
     auto* self = static_cast<TrackpadGestures*>(user_data);
     if (self->m_disposed || self->m_pinch_active || !self->can_handle_page_gesture()) return;
+    if (self->m_ctrl_scroll_last_us != 0 &&
+        (g_get_monotonic_time() - self->m_ctrl_scroll_last_us) <= kCtrlScrollResetUs)
+    {
+        return;
+    }
     if (!self->m_widgets.liquid_glass_view) return;
     if (self->m_rubber_active || self->m_rubber_tick_id != 0) return;
     if (!self->m_probe_ready || self->m_probe_overscroll_y_blocked) return;
@@ -1531,6 +1541,51 @@ gboolean TrackpadGestures::on_scroll(
 {
     auto* self = static_cast<TrackpadGestures*>(user_data);
     if (self->m_disposed || self->m_pinch_active) return FALSE;
+
+    // Ctrl + mouse wheel or Ctrl + two-finger touchpad scroll zooms the page cleanly (50%-300%)
+    if (GdkEvent* ev = gtk_event_controller_get_current_event(GTK_EVENT_CONTROLLER(ctrl));
+        ev && gdk_event_get_event_type(ev) == GDK_SCROLL)
+    {
+        const GdkModifierType mods = gdk_event_get_modifier_state(ev);
+        const bool ctrl_only = (mods & GDK_CONTROL_MASK) &&
+            !(mods & (GDK_ALT_MASK | GDK_SUPER_MASK | GDK_META_MASK));
+        if (ctrl_only && self->can_handle_page_gesture()) {
+            if (gdk_scroll_event_is_stop(ev)) {
+                self->m_ctrl_scroll_accum_y = 0.0;
+                return TRUE;
+            }
+            if (gdk_scroll_event_get_unit(ev) == GDK_SCROLL_UNIT_WHEEL ||
+                gdk_scroll_event_get_direction(ev) != GDK_SCROLL_SMOOTH)
+            {
+                if (dy < 0.0) {
+                    main_window_zoom_in(self->m_widgets.window);
+                } else if (dy > 0.0) {
+                    main_window_zoom_out(self->m_widgets.window);
+                }
+                self->m_ctrl_scroll_accum_y = 0.0;
+                return TRUE;
+            }
+            const gint64 now_us = g_get_monotonic_time();
+            if (self->m_ctrl_scroll_last_us == 0 || (now_us - self->m_ctrl_scroll_last_us) > kCtrlScrollResetUs) {
+                self->m_ctrl_scroll_accum_y = 0.0;
+            }
+            self->m_ctrl_scroll_last_us = now_us;
+            if ((self->m_ctrl_scroll_accum_y > 0.0 && dy < 0.0) ||
+                (self->m_ctrl_scroll_accum_y < 0.0 && dy > 0.0)) {
+                self->m_ctrl_scroll_accum_y = 0.0;
+            }
+            self->m_ctrl_scroll_accum_y += dy;
+            while (self->m_ctrl_scroll_accum_y <= -kCtrlScrollStepPx) {
+                main_window_zoom_in(self->m_widgets.window);
+                self->m_ctrl_scroll_accum_y += kCtrlScrollStepPx;
+            }
+            while (self->m_ctrl_scroll_accum_y >= kCtrlScrollStepPx) {
+                main_window_zoom_out(self->m_widgets.window);
+                self->m_ctrl_scroll_accum_y -= kCtrlScrollStepPx;
+            }
+            return TRUE;
+        }
+    }
 
     if (!self->is_touchpad_scroll_event(GTK_EVENT_CONTROLLER(ctrl))) {
         return FALSE;
@@ -1937,12 +1992,15 @@ gboolean TrackpadGestures::on_pinch_event(
     if (is_overview_controller && !overview_open) return FALSE;
     if (!is_overview_controller && overview_open) return FALSE;
 
+    const GdkModifierType mods = gdk_event_get_modifier_state(event);
+    const bool ctrl_held = (mods & GDK_CONTROL_MASK) != 0;
+
     GdkTouchpadGesturePhase phase = gdk_touchpad_event_get_gesture_phase(event);
     switch (phase) {
         case GDK_TOUCHPAD_GESTURE_PHASE_BEGIN:
-            return self->handle_pinch_begin();
+            return self->handle_pinch_begin(ctrl_held);
         case GDK_TOUCHPAD_GESTURE_PHASE_UPDATE:
-            return self->handle_pinch_update(gdk_touchpad_event_get_pinch_scale(event));
+            return self->handle_pinch_update(gdk_touchpad_event_get_pinch_scale(event), ctrl_held);
         case GDK_TOUCHPAD_GESTURE_PHASE_END:
         case GDK_TOUCHPAD_GESTURE_PHASE_CANCEL:
             return self->handle_pinch_end();
@@ -2045,7 +2103,7 @@ gboolean TrackpadGestures::on_pinch_reset_tick(
     return G_SOURCE_CONTINUE;
 }
 
-gboolean TrackpadGestures::handle_pinch_begin()
+gboolean TrackpadGestures::handle_pinch_begin(bool ctrl_held)
 {
     bool overview_open = m_widgets.tab_overview && adw_tab_overview_get_open(m_widgets.tab_overview);
 
@@ -2054,11 +2112,14 @@ gboolean TrackpadGestures::handle_pinch_begin()
     m_pinch_started_in_overview = overview_open;
     m_pinch_native_mag_seen = false;
     m_pinch_fallback_active = false;
+    m_pinch_ctrl_zoom = ctrl_held && !overview_open;
+    m_pinch_layout_zoom_active = false;
     m_pinch_overview_tracking = false;
     m_pinch_overview_triggered = false;
     m_pinch_event_count = 0;
     m_pinch_max_scale = 1.0;
     m_pinch_start_mag = 1.0;
+    m_pinch_start_zoom_level = 1.0;
     m_pinch_visual_scale = 1.0;
     g_weak_ref_set(&m_pinch_target_page_ref, nullptr);
 
@@ -2083,13 +2144,14 @@ gboolean TrackpadGestures::handle_pinch_begin()
         WebKitWebView* wv = orion_webview_tab_content_get_displayed_webview(content);
         if (wv) {
             m_pinch_start_mag = get_webview_magnification(wv);
+            m_pinch_start_zoom_level = webkit_web_view_get_zoom_level(wv);
         }
     }
 #endif
-    return FALSE;
+    return m_pinch_ctrl_zoom ? TRUE : FALSE;
 }
 
-gboolean TrackpadGestures::handle_pinch_update(double scale)
+gboolean TrackpadGestures::handle_pinch_update(double scale, bool ctrl_held)
 {
     if (!m_pinch_active || scale <= 0.0) return FALSE;
 
@@ -2127,10 +2189,48 @@ gboolean TrackpadGestures::handle_pinch_update(double scale)
         ? orion_webview_tab_content_get_displayed_webview(content)
         : nullptr;
 
-    if (wv && !m_pinch_fallback_active && !m_pinch_overview_tracking) {
+    // Ctrl + two-finger pinch: continuous full-range layout zoom in & out (50% - 300%),
+    // never hijacked by Tab Overview even when zooming out below 100%.
+    if (wv && (m_pinch_ctrl_zoom || (ctrl_held && !m_pinch_overview_tracking))) {
+        m_pinch_ctrl_zoom = true;
+        const double base_effective = m_pinch_start_zoom_level * m_pinch_start_mag;
+        const double target_zoom = std::clamp(base_effective * scale, kLayoutZoomMin, kLayoutZoomMax);
+        if (get_webview_magnification(wv) > kMagnificationMin + 0.001) {
+            m_applying_fallback_mag = true;
+            set_webview_magnification(wv, kMagnificationMin);
+            m_applying_fallback_mag = false;
+        }
+        webkit_web_view_set_zoom_level(wv, target_zoom);
+        const int64_t effective_pct = compute_effective_zoom_percent(wv);
+        main_window_update_page_zoom_button(m_widgets.window, effective_pct);
+        show_zoom_hud(effective_pct);
+        return TRUE;
+    }
+
+    if (wv && !m_pinch_fallback_active && !m_pinch_layout_zoom_active && !m_pinch_overview_tracking) {
         double cur_mag = get_webview_magnification(wv);
         if (std::abs(cur_mag - m_pinch_start_mag) > 0.015) {
             m_pinch_native_mag_seen = true;
+        }
+    }
+
+    // If the page is currently zoomed via layout zoom (e.g. Ctrl+=/Ctrl+- or Ctrl+pinch),
+    // plain two-finger pinch smoothly adjusts layout zoom back in/out instead of hijacking
+    // into Tab Overview while zoomed in.
+    if (wv && !m_pinch_fallback_active && !m_pinch_overview_tracking && !m_pinch_native_mag_seen &&
+        m_pinch_start_mag <= kMagnificationActiveThreshold)
+    {
+        const bool zooming_out_from_layout = (m_pinch_start_zoom_level > kMagnificationActiveThreshold && scale <= kPinchFallbackInScale);
+        const bool zooming_in_from_underzoom = (m_pinch_start_zoom_level < 0.99 && scale >= kPinchFallbackOutScale);
+        if (m_pinch_layout_zoom_active || zooming_out_from_layout || zooming_in_from_underzoom) {
+            m_pinch_layout_zoom_active = true;
+            const double min_z = (m_pinch_start_zoom_level < 0.99) ? kLayoutZoomMin : 1.0;
+            const double target_zoom = std::clamp(m_pinch_start_zoom_level * scale, min_z, kLayoutZoomMax);
+            webkit_web_view_set_zoom_level(wv, target_zoom);
+            const int64_t effective_pct = compute_effective_zoom_percent(wv);
+            main_window_update_page_zoom_button(m_widgets.window, effective_pct);
+            show_zoom_hud(effective_pct);
+            return TRUE;
         }
     }
 #else
@@ -2140,7 +2240,10 @@ gboolean TrackpadGestures::handle_pinch_update(double scale)
     // Lightweight GPU finger-tracked pinch-in at 1.0x gives crisp tactile resistance
     // (1.0 -> 0.97) and hands off seamlessly into AdwTabOverview's spring without a snap-back jump.
     if (!m_pinch_fallback_active &&
+        !m_pinch_layout_zoom_active &&
+        !m_pinch_ctrl_zoom &&
         m_pinch_start_mag <= kMagnificationActiveThreshold &&
+        m_pinch_start_zoom_level <= kMagnificationActiveThreshold &&
         m_pinch_max_scale < kPinchOverviewMaxOutScale &&
         (m_pinch_overview_tracking || scale <= kPinchOverviewTrackStartScale))
     {
@@ -2162,7 +2265,7 @@ gboolean TrackpadGestures::handle_pinch_update(double scale)
     // Safe fallback if WebKitGTK's native GtkGestureZoom did not handle this touchpad pinch:
     // stays completely passive whenever native magnification is already responding.
     if (wv && !m_pinch_native_mag_seen) {
-        if (!m_pinch_fallback_active && m_pinch_event_count >= 3) {
+        if (!m_pinch_fallback_active && m_pinch_event_count >= 2) {
             bool zooming_out_from_mag = (m_pinch_start_mag > kMagnificationActiveThreshold && scale <= kPinchFallbackInScale);
             bool zooming_in = (scale >= kPinchFallbackOutScale);
             if (zooming_in || zooming_out_from_mag) {
@@ -2189,7 +2292,8 @@ gboolean TrackpadGestures::handle_pinch_update(double scale)
 
 gboolean TrackpadGestures::handle_pinch_end()
 {
-    bool consume = m_pinch_overview_triggered || m_pinch_overview_tracking || m_pinch_fallback_active;
+    bool consume = m_pinch_overview_triggered || m_pinch_overview_tracking ||
+                   m_pinch_fallback_active || m_pinch_ctrl_zoom || m_pinch_layout_zoom_active;
 
     if (m_pinch_active && m_pinch_started_in_overview && !m_pinch_overview_triggered &&
         m_pinch_max_scale >= kPinchOverviewReleaseCloseScale &&
@@ -2212,16 +2316,26 @@ gboolean TrackpadGestures::handle_pinch_end()
         if (content && !orion_webview_tab_content_is_on_custom_widget(content)) {
             WebKitWebView* wv = orion_webview_tab_content_get_displayed_webview(content);
             if (wv) {
-                double cur_mag = get_webview_magnification(wv);
-                // Cleanly snap near-1.0 magnification back to exact 1.0 so horizontal swipe immediately re-enables
-                if (cur_mag > kMagnificationMin && cur_mag < kMagnificationSnapThreshold) {
-                    m_applying_fallback_mag = true;
-                    set_webview_magnification(wv, kMagnificationMin);
-                    m_applying_fallback_mag = false;
+                if (m_pinch_ctrl_zoom || m_pinch_layout_zoom_active) {
+                    const double cur_zoom = webkit_web_view_get_zoom_level(wv);
+                    if (std::abs(cur_zoom - 1.0) <= kLayoutZoomSnapEpsilon) {
+                        webkit_web_view_set_zoom_level(wv, 1.0);
+                        int64_t effective_pct = compute_effective_zoom_percent(wv);
+                        main_window_update_page_zoom_button(m_widgets.window, effective_pct);
+                        show_zoom_hud(effective_pct);
+                    }
+                } else {
+                    double cur_mag = get_webview_magnification(wv);
+                    // Cleanly snap near-1.0 magnification back to exact 1.0 so horizontal swipe immediately re-enables
+                    if (cur_mag > kMagnificationMin && cur_mag < kMagnificationSnapThreshold) {
+                        m_applying_fallback_mag = true;
+                        set_webview_magnification(wv, kMagnificationMin);
+                        m_applying_fallback_mag = false;
 
-                    int64_t effective_pct = compute_effective_zoom_percent(wv);
-                    main_window_update_page_zoom_button(m_widgets.window, effective_pct);
-                    show_zoom_hud(effective_pct);
+                        int64_t effective_pct = compute_effective_zoom_percent(wv);
+                        main_window_update_page_zoom_button(m_widgets.window, effective_pct);
+                        show_zoom_hud(effective_pct);
+                    }
                 }
             }
         }
@@ -2232,6 +2346,8 @@ gboolean TrackpadGestures::handle_pinch_end()
     m_pinch_active = false;
     m_pinch_started_in_overview = false;
     m_pinch_fallback_active = false;
+    m_pinch_ctrl_zoom = false;
+    m_pinch_layout_zoom_active = false;
     m_pinch_overview_tracking = false;
     m_pinch_overview_triggered = false;
     return consume ? TRUE : FALSE;

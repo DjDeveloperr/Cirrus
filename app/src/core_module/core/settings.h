@@ -121,7 +121,7 @@ SETTING_VALUE(settings::privacy, share_crash_reports, ShareCrashReports, ShareCr
 SETTING_VALUE(settings::privacy, custom_user_agent, std::string, "Mozilla/5.0 (X11; Linux x86_64; rv:149.0) Gecko/20100101 Firefox/149.0");
 
 SETTING_REALM(settings::search);
-SETTING_VALUE(settings::search, search_engine, SearchEngine, SearchEngine::kagi);
+SETTING_VALUE(settings::search, search_engine, SearchEngine, SearchEngine::google);
 SETTING_VALUE(settings::search, also_use_search_engine_in_private_browsing, bool, false);
 SETTING_VALUE(settings::search, private_browsing_search_engine, SearchEngine, SearchEngine::none);
 SETTING_VALUE(settings::search, autocomplete_top_hits, bool, true);

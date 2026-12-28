@@ -53,7 +53,7 @@ struct StartPageState {
     orion::settings::StartPageTileSize tile_size = orion::settings::StartPageTileSize::medium;
     int64_t favorites_columns = 6;
     orion::settings::StartPageAlignment vertical_alignment = orion::settings::StartPageAlignment::centered;
-    orion::settings::SearchEngine search_engine = orion::settings::SearchEngine::kagi;
+    orion::settings::SearchEngine search_engine = orion::settings::SearchEngine::google;
     bool content_blockers_enabled = true;
     bool tracking_prevention_enabled = true;
 };

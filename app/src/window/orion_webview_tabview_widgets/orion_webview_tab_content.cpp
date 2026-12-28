@@ -2096,6 +2096,15 @@ orion_webview_tab_content_zoom_out(OrionWebviewTabContent* self)
 void
 orion_webview_tab_content_reset_zoom(OrionWebviewTabContent* self)
 {
+#if defined(ENABLE_WEBKIT) && ENABLE_WEBKIT && WEBKIT_CHECK_VERSION(2, 54, 0)
+    if (self && !self->is_on_custom_widget) {
+        if (WebKitWebView* wv = orion_webview_tab_content_get_displayed_webview(self)) {
+            if (webkit_web_view_get_magnification(wv) != 1.0) {
+                webkit_web_view_set_magnification(wv, 1.0);
+            }
+        }
+    }
+#endif
     orion_webview_tab_content_change_zoom(self, 0, true);
 }
 

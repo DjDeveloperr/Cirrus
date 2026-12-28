@@ -589,7 +589,7 @@ orion_webkit_webview_context_menu(WebKitWebView* web_view, WebKitContextMenu* co
     {
         params.selected_text = orion_webview->cpp_data.last_selected_text;
 
-        orion::settings::SearchEngine engine = orion::settings::SearchEngine::kagi;
+        orion::settings::SearchEngine engine = orion::settings::SearchEngine::google;
         if (ProfileDataHolder* holder = orion_window_get_profile_data_holder(win)) {
             engine = profile_data_holder_get_setting_val(holder, orion::settings::search::search_engine);
             if (orion_webview->cpp_data.private_mode == orion::PrivateMode::yes) {
@@ -603,7 +603,7 @@ orion_webkit_webview_context_menu(WebKitWebView* web_view, WebKitContextMenu* co
             }
         }
         if (engine == orion::settings::SearchEngine::none) {
-            engine = orion::settings::SearchEngine::kagi;
+            engine = orion::settings::SearchEngine::google;
         }
 
         orion::SearchEngineInfo engine_info{};
