@@ -53,6 +53,10 @@ struct _HeaderBar
     GtkWindowControls* window_controls_end;   // visible when gsettings button-layout is set to "end" (default)
     GtkBox* header_bar_box;
     GtkWindowHandle* window_handle;
+    GtkCenterBox* toolbar_center_box;
+    GtkBox* compact_toolbar_row;
+    GtkBox* toolbar_start_container;
+    GtkBox* toolbar_end_container;
     GtkBox* start_box;
     AdwClamp* middle_clamp;
     GtkBox* middle_box;
@@ -1871,12 +1875,68 @@ header_bar_place_hosted_items(HeaderBar* self)
 }
 
 static void
+header_bar_set_compact_row_active(HeaderBar* self, bool compact)
+{
+    if (!self->toolbar_center_box || !self->compact_toolbar_row ||
+        !self->toolbar_start_container || !self->middle_clamp || !self->toolbar_end_container) {
+        return;
+    }
+
+    GtkWidget* start_w = GTK_WIDGET(self->toolbar_start_container);
+    GtkWidget* mid_w = GTK_WIDGET(self->middle_clamp);
+    GtkWidget* end_w = GTK_WIDGET(self->toolbar_end_container);
+
+    const bool currently_compact =
+        (gtk_widget_get_parent(mid_w) == GTK_WIDGET(self->compact_toolbar_row));
+    if (currently_compact == compact) {
+        gtk_widget_set_visible(GTK_WIDGET(self->compact_toolbar_row), compact);
+        gtk_widget_set_visible(GTK_WIDGET(self->toolbar_center_box), !compact);
+        return;
+    }
+
+    g_object_ref(start_w);
+    g_object_ref(mid_w);
+    g_object_ref(end_w);
+
+    if (currently_compact) {
+        if (gtk_widget_get_parent(start_w) == GTK_WIDGET(self->compact_toolbar_row)) {
+            gtk_box_remove(self->compact_toolbar_row, start_w);
+        }
+        if (gtk_widget_get_parent(mid_w) == GTK_WIDGET(self->compact_toolbar_row)) {
+            gtk_box_remove(self->compact_toolbar_row, mid_w);
+        }
+        if (gtk_widget_get_parent(end_w) == GTK_WIDGET(self->compact_toolbar_row)) {
+            gtk_box_remove(self->compact_toolbar_row, end_w);
+        }
+        gtk_center_box_set_start_widget(self->toolbar_center_box, start_w);
+        gtk_center_box_set_center_widget(self->toolbar_center_box, mid_w);
+        gtk_center_box_set_end_widget(self->toolbar_center_box, end_w);
+        gtk_widget_set_visible(GTK_WIDGET(self->compact_toolbar_row), FALSE);
+        gtk_widget_set_visible(GTK_WIDGET(self->toolbar_center_box), TRUE);
+    } else {
+        gtk_center_box_set_start_widget(self->toolbar_center_box, nullptr);
+        gtk_center_box_set_center_widget(self->toolbar_center_box, nullptr);
+        gtk_center_box_set_end_widget(self->toolbar_center_box, nullptr);
+        gtk_box_append(self->compact_toolbar_row, start_w);
+        gtk_box_append(self->compact_toolbar_row, mid_w);
+        gtk_box_append(self->compact_toolbar_row, end_w);
+        gtk_widget_set_visible(GTK_WIDGET(self->toolbar_center_box), FALSE);
+        gtk_widget_set_visible(GTK_WIDGET(self->compact_toolbar_row), TRUE);
+    }
+
+    g_object_unref(start_w);
+    g_object_unref(mid_w);
+    g_object_unref(end_w);
+}
+
+static void
 header_bar_process_toolbar_items(HeaderBar* self, bool is_compact_tab_layout, const orion::GetToolbarItemsReply& reply)
 {
     orion::log_verbose("%s: processing %zu toolbar items (compact=%d sidebar_layout=%d)",
         __func__, reply.items.size(), is_compact_tab_layout, self->sidebar_layout);
 
     self->is_compact_tab_layout = is_compact_tab_layout;
+    header_bar_set_compact_row_active(self, is_compact_tab_layout);
 
     // Synchronize compact mode CSS classes and center clamp width
     if (is_compact_tab_layout) {
@@ -1930,6 +1990,9 @@ header_bar_process_toolbar_items(HeaderBar* self, bool is_compact_tab_layout, co
     // Hosted widgets join the others in available_box so the customisation below can place them;
     // header_bar_place_hosted_items moves them back to the sidebar afterwards if hosted.
     header_bar_reclaim_hosted_items(self);
+    if (self->compact_tab_bar) {
+        tab_bar_detach_compact_address_widget(self->compact_tab_bar, self->available_box);
+    }
 
     // Unwrap all dynamic capsule groups, destroy dynamic widgets, and move template items to available_box
     reclaim_box_children_to_available(self, self->start_box);
@@ -2065,7 +2128,10 @@ header_bar_process_toolbar_items(HeaderBar* self, bool is_compact_tab_layout, co
         placed_any_leading = true;
     }
 
-    // 2. Populate middle_box: address_and_search (+ compact_tab_bar_box + new_tab_box in Compact mode)
+    // 2. Populate middle_box:
+    //    - Compact mode: authentic Safari Compact Tabs where the active tab IS address_and_search
+    //      inline at its exact tab-order position, followed by the circular '+' new-tab glass pill.
+    //    - Normal / Vertical mode: centered address_and_search pill.
     if (addr_idx < n_items) {
         const orion::ToolbarItemDto& addr_dto = bar_items[addr_idx];
         set_widget_toolbar_item_id(GTK_WIDGET(self->address_entry_overlay), addr_dto.id);
@@ -2073,15 +2139,8 @@ header_bar_process_toolbar_items(HeaderBar* self, bool is_compact_tab_layout, co
         header_bar_setup_context_menu_for_toolbar_item(self, addr_dto.item_type, addr_dto.id);
     }
     gtk_widget_set_visible(GTK_WIDGET(self->address_entry_overlay), TRUE);
-    orion::gtk::move_child_from_box_to_box(
-        self->available_box, GTK_WIDGET(self->address_entry_overlay), self->middle_box);
 
     if (is_compact_tab_layout) {
-        // Sleek ~310px active address pill + hexpand compact tab strip + circular '+' new-tab glass pill
-        gtk_widget_set_hexpand(GTK_WIDGET(self->address_entry_overlay), FALSE);
-        gtk_widget_set_halign(GTK_WIDGET(self->address_entry_overlay), GTK_ALIGN_START);
-        gtk_widget_set_size_request(GTK_WIDGET(self->address_entry_overlay), 310, -1);
-
         orion::gtk::move_child_from_box_to_box(
             self->available_box, GTK_WIDGET(self->compact_tab_bar_box), self->middle_box);
         gtk_widget_set_hexpand(GTK_WIDGET(self->compact_tab_bar_box), TRUE);
@@ -2089,7 +2148,12 @@ header_bar_process_toolbar_items(HeaderBar* self, bool is_compact_tab_layout, co
         gtk_widget_set_visible(GTK_WIDGET(self->compact_tab_bar_box), TRUE);
         gtk_widget_set_visible(GTK_WIDGET(self->compact_tab_bar), TRUE);
 
+        // Host the live address_entry_overlay directly inside the active tab slot of compact_tab_bar
+        tab_bar_set_compact_address_widget(
+            self->compact_tab_bar, GTK_WIDGET(self->address_entry_overlay));
+
         GtkBox* new_tab_capsule = header_bar_create_capsule_box("orion-toolbar-actions");
+        gtk_widget_add_css_class(GTK_WIDGET(new_tab_capsule), "orion-menu-pill");
         gtk_box_append(self->middle_box, GTK_WIDGET(new_tab_capsule));
         orion::gtk::move_child_from_box_to_box(
             self->available_box, GTK_WIDGET(self->new_tab_box), new_tab_capsule);
@@ -2099,6 +2163,8 @@ header_bar_process_toolbar_items(HeaderBar* self, bool is_compact_tab_layout, co
         header_bar_setup_context_menu_for_toolbar_item(
             self, orion::ToolbarItemType::new_tab, new_tab_item_id);
     } else {
+        orion::gtk::move_child_from_box_to_box(
+            self->available_box, GTK_WIDGET(self->address_entry_overlay), self->middle_box);
         gtk_widget_set_hexpand(GTK_WIDGET(self->address_entry_overlay), TRUE);
         gtk_widget_set_halign(GTK_WIDGET(self->address_entry_overlay), GTK_ALIGN_FILL);
         gtk_widget_set_size_request(GTK_WIDGET(self->address_entry_overlay), -1, -1);
@@ -3191,6 +3257,10 @@ header_bar_dispose(GObject* gobject)
 
     remove_header_bar_observers(self); // temporary solution to avoid leaked window observers
 
+    if (self->compact_tab_bar && self->available_box) {
+        tab_bar_detach_compact_address_widget(self->compact_tab_bar, self->available_box);
+    }
+
     // Widgets hosted in the sidebar are template children of this header bar: bring them back so they
     // are disposed with the template (their bindings refer to this header bar).
     if (self->address_host) {
@@ -3202,6 +3272,7 @@ header_bar_dispose(GObject* gobject)
         self->nav_host = NULL;
     }
     header_bar_reclaim_hosted_items(self);
+    header_bar_set_compact_row_active(self, false);
 
     // Unwrap dynamic capsule boxes back into available_box before template teardown
     reclaim_box_children_to_available(self, self->start_box);
@@ -3411,6 +3482,10 @@ header_bar_class_init(HeaderBarClass* klass)
     gtk_widget_class_bind_template_child(widget_class, HeaderBar, start_page_label);
     gtk_widget_class_bind_template_child(widget_class, HeaderBar, extension_box);
     gtk_widget_class_bind_template_child(widget_class, HeaderBar, toolbar_box);
+    gtk_widget_class_bind_template_child(widget_class, HeaderBar, toolbar_center_box);
+    gtk_widget_class_bind_template_child(widget_class, HeaderBar, compact_toolbar_row);
+    gtk_widget_class_bind_template_child(widget_class, HeaderBar, toolbar_start_container);
+    gtk_widget_class_bind_template_child(widget_class, HeaderBar, toolbar_end_container);
     gtk_widget_class_bind_template_child(widget_class, HeaderBar, new_tab_button_popover_menu);
     gtk_widget_class_bind_template_child(widget_class, HeaderBar, start_box);
     gtk_widget_class_bind_template_child(widget_class, HeaderBar, middle_clamp);

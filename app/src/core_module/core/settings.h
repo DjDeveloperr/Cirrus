@@ -66,6 +66,8 @@ SETTING_VALUE(settings::appearance, sidebar_layout_migrated, bool, false);
 // toolbar_declutter_migrated covers the Standard layout, toolbar_declutter_migrated_compact the Compact one
 SETTING_VALUE(settings::appearance, toolbar_declutter_migrated, bool, false);
 SETTING_VALUE(settings::appearance, toolbar_declutter_migrated_compact, bool, false);
+// One-time cleanup removing Tab Groups from default Compact toolbar for authentic Safari compact layout
+SETTING_VALUE(settings::appearance, toolbar_compact_v2_migrated, bool, false);
 // One-time seeding of the default favourites (Kagi Search, DoublOne, orion-linux on GitHub)
 // into the Bookmarks Bar of profiles created before they were added to new profiles
 SETTING_VALUE(settings::appearance, default_favorites_seeded, bool, false);

@@ -233,11 +233,12 @@ draw_squircle_gradient(
     const graphene_point_t p0 = GRAPHENE_POINT_INIT(rect->origin.x, rect->origin.y);
     const graphene_point_t p1 = GRAPHENE_POINT_INIT(rect->origin.x, rect->origin.y + rect->size.height);
 
-    // Zero-FBO fast path for pure circular capsules (where squircle smooth_blend == 0.0)
+    // Zero-FBO fast path for pure circular capsules (and Cairo renderer fallback, since Cairo paints GSK_MASK_NODE hot pink)
     const float half_min = 0.5f * std::min(rect->size.width, rect->size.height);
     const float clamped_r = std::clamp(radius, 0.0f, half_min);
     const float pill_ratio = (half_min > 0.0f) ? (clamped_r / half_min) : 0.0f;
-    if (pill_ratio >= 0.92f || clamped_r <= 0.5f) {
+    const bool cairo_renderer = (g_strcmp0(g_getenv("GSK_RENDERER"), "cairo") == 0);
+    if (cairo_renderer || pill_ratio >= 0.92f || clamped_r <= 0.5f) {
         GskRoundedRect rrect;
         gsk_rounded_rect_init_from_rect(&rrect, rect, clamped_r);
         gtk_snapshot_push_rounded_clip(snapshot, &rrect);
@@ -276,11 +277,12 @@ draw_squircle_rim(
         top_color->alpha * 0.55f + bottom_color->alpha * 0.45f,
     };
 
-    // Zero-FBO fast path for pure circular capsules (where squircle smooth_blend == 0.0)
+    // Zero-FBO fast path for pure circular capsules (and Cairo renderer fallback, since Cairo paints GSK_MASK_NODE hot pink)
     const float half_min = 0.5f * std::min(rect->size.width, rect->size.height);
     const float clamped_r = std::clamp(radius, 0.0f, half_min);
     const float pill_ratio = (half_min > 0.0f) ? (clamped_r / half_min) : 0.0f;
-    if (pill_ratio >= 0.92f || clamped_r <= 0.5f) {
+    const bool cairo_renderer = (g_strcmp0(g_getenv("GSK_RENDERER"), "cairo") == 0);
+    if (cairo_renderer || pill_ratio >= 0.92f || clamped_r <= 0.5f) {
         GskRoundedRect rrect;
         gsk_rounded_rect_init_from_rect(&rrect, rect, clamped_r);
         const float widths[4] = {stroke_width, stroke_width, stroke_width, stroke_width};
@@ -346,9 +348,13 @@ draw_glass_surface(
     } else if (style == GlassStyle::Pill) {
         const GdkRGBA pill_shadow = dark
             ? GdkRGBA{0.0f, 0.0f, 0.0f, 0.28f}
-            : GdkRGBA{0.0f, 0.0f, 0.0f, 0.12f};
+            : GdkRGBA{0.0f, 0.0f, 0.0f, 0.10f};
         gtk_snapshot_append_outset_shadow(
             snapshot, &shadow_rr, &pill_shadow, 0.0f, 1.5f, 0.0f, 6.0f);
+    } else if (style == GlassStyle::Section && !dark) {
+        const GdkRGBA card_shadow = {0.0f, 0.0f, 0.0f, 0.045f};
+        gtk_snapshot_append_outset_shadow(
+            snapshot, &shadow_rr, &card_shadow, 0.0f, 1.0f, 0.0f, 3.0f);
     }
 
     // 2. Interior frosted glass gradient
@@ -358,21 +364,21 @@ draw_glass_surface(
     switch (style) {
         case GlassStyle::Spotlight:
             top_fill = dark ? GdkRGBA{0.105f, 0.108f, 0.125f, 0.93f}
-                            : GdkRGBA{0.985f, 0.985f, 0.994f, 0.95f};
+                            : GdkRGBA{0.988f, 0.989f, 0.996f, 0.96f};
             bot_fill = dark ? GdkRGBA{0.055f, 0.057f, 0.068f, 0.96f}
-                            : GdkRGBA{0.945f, 0.948f, 0.962f, 0.96f};
+                            : GdkRGBA{0.955f, 0.958f, 0.970f, 0.97f};
             break;
         case GlassStyle::Sheet:
             top_fill = dark ? GdkRGBA{0.095f, 0.098f, 0.112f, 0.97f}
-                            : GdkRGBA{0.980f, 0.982f, 0.990f, 0.98f};
+                            : GdkRGBA{0.962f, 0.965f, 0.976f, 0.985f};
             bot_fill = dark ? GdkRGBA{0.058f, 0.060f, 0.070f, 0.98f}
-                            : GdkRGBA{0.948f, 0.950f, 0.962f, 0.98f};
+                            : GdkRGBA{0.942f, 0.946f, 0.960f, 0.985f};
             break;
         case GlassStyle::Section:
             top_fill = dark ? GdkRGBA{1.0f, 1.0f, 1.0f, 0.058f}
-                            : GdkRGBA{1.0f, 1.0f, 1.0f, 0.72f};
+                            : GdkRGBA{1.0f, 1.0f, 1.0f, 0.94f};
             bot_fill = dark ? GdkRGBA{1.0f, 1.0f, 1.0f, 0.038f}
-                            : GdkRGBA{0.97f, 0.97f, 0.98f, 0.66f};
+                            : GdkRGBA{0.992f, 0.993f, 0.998f, 0.92f};
             break;
         case GlassStyle::Popover:
             top_fill = dark ? GdkRGBA{0.112f, 0.115f, 0.132f, 0.94f}

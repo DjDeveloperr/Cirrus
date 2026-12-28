@@ -45,13 +45,13 @@ template $HeaderBar : Box {
       Box toolbar_box {
         hexpand: true;
         halign: fill;
-        CenterBox {
+        CenterBox toolbar_center_box {
           hexpand: true;
           halign: fill;
           shrink-center-last: false;
 
           [start]
-          Box {
+          Box toolbar_start_container {
             hexpand: false;
             halign: start;
             valign: center;
@@ -342,7 +342,7 @@ template $HeaderBar : Box {
             } // end of center-widget
 
           [end]
-          Box {
+          Box toolbar_end_container {
             hexpand: false;
             halign: end;
             valign: center;
@@ -551,7 +551,18 @@ template $HeaderBar : Box {
               }
             }
           } // end of CenterBox [end]
-        } // end of CenterBox
+        } // end of toolbar_center_box
+
+        // True horizontal flex row used in Compact Tabs mode so tabs + active URL bar fill
+        // 100% of available space between left and right controls with maximum visual density.
+        Box compact_toolbar_row {
+          visible: false;
+          orientation: horizontal;
+          spacing: 6;
+          hexpand: true;
+          halign: fill;
+          valign: center;
+        }
       } // end of toolbar_box
       
       // This bin is not strictly necessary and can be removed from the hierarchy (leaving available_box as

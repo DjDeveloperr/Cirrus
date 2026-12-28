@@ -188,7 +188,7 @@ template $Sidebar: Box {
           margin-top: 3;
         }
 
-        // Vertical tabs layout: horizontal Workspace / Space pill strip
+        // Vertical tabs layout: edge-to-edge scrollable Workspace / Space pill strip with inner inset padding
         ScrolledWindow workspace_strip_scrolled {
           visible: false;
           hexpand: true;
@@ -205,6 +205,7 @@ template $Sidebar: Box {
               spacing: 4;
               halign: start;
               valign: center;
+              styles ["orion-workspace-strip-inner"]
             };
           }
         }

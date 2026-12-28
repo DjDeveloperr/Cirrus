@@ -1951,23 +1951,127 @@ constexpr double kPi = 3.14159265358979323846;
 constexpr const char* kTabMorphStateKey = "orion-sidebar-tab-morph-state";
 
 struct SidebarTabMorphState {
+    GWeakRef sidebar_weak;
     GWeakRef overlay_weak;
     GWeakRef indicator_weak;
     GdkRectangle rect{0, 0, 0, 0};
+    graphene_rect_t last_active_rect{};
+    graphene_rect_t anim_from_rect{};
+    graphene_rect_t anim_to_rect{};
+    bool has_last_active_rect = false;
     bool active = false;
+    bool swipe_driving = false;
+    AdwAnimation* switch_anim = nullptr;
+    guint settle_idle_id = 0;
 
-    SidebarTabMorphState(GtkOverlay* overlay, GtkWidget* indicator)
+    SidebarTabMorphState(Sidebar* sidebar, GtkOverlay* overlay, GtkWidget* indicator)
     {
+        g_weak_ref_init(&sidebar_weak, sidebar);
         g_weak_ref_init(&overlay_weak, overlay);
         g_weak_ref_init(&indicator_weak, indicator);
     }
 
+    void stop_switch_anim()
+    {
+        if (settle_idle_id != 0) {
+            g_source_remove(settle_idle_id);
+            settle_idle_id = 0;
+        }
+        if (switch_anim) {
+            g_signal_handlers_disconnect_by_data(switch_anim, this);
+            adw_animation_pause(switch_anim);
+            g_clear_object(&switch_anim);
+        }
+        if (GtkOverlay* overlay = GTK_OVERLAY(g_weak_ref_get(&overlay_weak))) {
+            gtk_widget_remove_css_class(GTK_WIDGET(overlay), "orion-sidebar-tab-switching");
+            g_object_unref(overlay);
+        }
+    }
+
     ~SidebarTabMorphState()
     {
+        stop_switch_anim();
+        g_weak_ref_clear(&sidebar_weak);
         g_weak_ref_clear(&overlay_weak);
         g_weak_ref_clear(&indicator_weak);
     }
 };
+
+static void
+on_sidebar_switch_anim_value(double value, gpointer user_data)
+{
+    auto* state = static_cast<SidebarTabMorphState*>(user_data);
+    GtkOverlay* overlay = GTK_OVERLAY(g_weak_ref_get(&state->overlay_weak));
+    GtkWidget* indicator = GTK_WIDGET(g_weak_ref_get(&state->indicator_weak));
+    if (!overlay || !indicator) {
+        if (overlay) g_object_unref(overlay);
+        if (indicator) g_object_unref(indicator);
+        return;
+    }
+    defer([overlay, indicator]{
+        g_object_unref(overlay);
+        g_object_unref(indicator);
+    });
+
+    const double t = std::clamp(value, 0.0, 1.0);
+    const double mid_arc = std::sin(kPi * t);
+
+    const double base_x = static_cast<double>(state->anim_from_rect.origin.x) +
+                          static_cast<double>(state->anim_to_rect.origin.x - state->anim_from_rect.origin.x) * t;
+    const double base_y = static_cast<double>(state->anim_from_rect.origin.y) +
+                          static_cast<double>(state->anim_to_rect.origin.y - state->anim_from_rect.origin.y) * t;
+    const double base_w = static_cast<double>(state->anim_from_rect.size.width) +
+                          static_cast<double>(state->anim_to_rect.size.width - state->anim_from_rect.size.width) * t;
+    const double base_h = static_cast<double>(state->anim_from_rect.size.height) +
+                          static_cast<double>(state->anim_to_rect.size.height - state->anim_from_rect.size.height) * t;
+
+    const double stretch_y = 4.0 * mid_arc;
+    const double taper_x = 4.0 * mid_arc;
+    const double morph_w = std::max(24.0, base_w - taper_x);
+    const double morph_h = std::max(16.0, base_h + stretch_y);
+    const double morph_x = base_x + (base_w - morph_w) * 0.5;
+    const double morph_y = base_y - stretch_y * 0.5;
+
+    state->rect.x = static_cast<int>(std::lround(morph_x));
+    state->rect.y = static_cast<int>(std::lround(morph_y));
+    state->rect.width = static_cast<int>(std::lround(morph_w));
+    state->rect.height = static_cast<int>(std::lround(morph_h));
+    state->last_active_rect = GRAPHENE_RECT_INIT(
+        static_cast<float>(morph_x),
+        static_cast<float>(morph_y),
+        static_cast<float>(morph_w),
+        static_cast<float>(morph_h));
+    state->has_last_active_rect = true;
+    state->active = true;
+
+    gtk_widget_set_opacity(indicator, 1.0);
+    if (!gtk_widget_get_visible(indicator)) {
+        gtk_widget_set_visible(indicator, TRUE);
+    }
+    gtk_widget_queue_allocate(GTK_WIDGET(overlay));
+}
+
+static void
+on_sidebar_switch_anim_done(AdwAnimation* anim, gpointer user_data)
+{
+    auto* state = static_cast<SidebarTabMorphState*>(user_data);
+    if (state->switch_anim == anim) {
+        g_clear_object(&state->switch_anim);
+    }
+    state->last_active_rect = state->anim_to_rect;
+    state->has_last_active_rect = true;
+    state->active = false;
+
+    if (GtkWidget* indicator = GTK_WIDGET(g_weak_ref_get(&state->indicator_weak))) {
+        gtk_widget_set_opacity(indicator, 0.0);
+        gtk_widget_set_visible(indicator, FALSE);
+        g_object_unref(indicator);
+    }
+    if (GtkOverlay* overlay = GTK_OVERLAY(g_weak_ref_get(&state->overlay_weak))) {
+        gtk_widget_remove_css_class(GTK_WIDGET(overlay), "orion-sidebar-tab-switching");
+        g_object_unref(overlay);
+    }
+}
 
 gboolean
 on_tabs_morph_overlay_get_child_position(
@@ -2026,6 +2130,71 @@ find_sidebar_tab_row_for_page(Sidebar* sidebar, AdwTabPage* page)
         GTK_WIDGET(sidebar_get_pinned_tabs_grid_view(sidebar)), page);
 }
 
+static gboolean
+on_sidebar_animate_selection_idle(gpointer user_data)
+{
+    auto* state = static_cast<SidebarTabMorphState*>(user_data);
+    state->settle_idle_id = 0;
+    if (state->swipe_driving) return G_SOURCE_REMOVE;
+
+    Sidebar* sidebar = APP_SIDEBAR(g_weak_ref_get(&state->sidebar_weak));
+    GtkOverlay* overlay = GTK_OVERLAY(g_weak_ref_get(&state->overlay_weak));
+    GtkWidget* indicator = GTK_WIDGET(g_weak_ref_get(&state->indicator_weak));
+    if (!sidebar || !overlay || !indicator) {
+        if (sidebar) g_object_unref(sidebar);
+        if (overlay) g_object_unref(overlay);
+        if (indicator) g_object_unref(indicator);
+        return G_SOURCE_REMOVE;
+    }
+    defer([sidebar, overlay, indicator]{
+        g_object_unref(sidebar);
+        g_object_unref(overlay);
+        g_object_unref(indicator);
+    });
+
+    if (!gtk_widget_get_mapped(GTK_WIDGET(overlay))) return G_SOURCE_REMOVE;
+
+    MainWindow* win = orion::gtk::get_root_main_window(GTK_WIDGET(sidebar));
+    OrionWebviewTabView* otv = win ? main_window_get_webview_tab_view(win) : nullptr;
+    AdwTabView* adw_tv = otv ? orion_webview_tab_view_get_actual_view(otv) : nullptr;
+    AdwTabPage* active_page = adw_tv ? adw_tab_view_get_selected_page(adw_tv) : nullptr;
+    if (!active_page) return G_SOURCE_REMOVE;
+
+    GtkWidget* active_row = find_sidebar_tab_row_for_page(sidebar, active_page);
+    graphene_rect_t dst_rect{};
+    if (!active_row || !gtk_widget_compute_bounds(active_row, GTK_WIDGET(overlay), &dst_rect) ||
+        dst_rect.size.width < 4.0f || dst_rect.size.height < 4.0f)
+    {
+        return G_SOURCE_REMOVE;
+    }
+
+    if (!state->has_last_active_rect || !adw_get_enable_animations(GTK_WIDGET(overlay))) {
+        state->last_active_rect = dst_rect;
+        state->has_last_active_rect = true;
+        return G_SOURCE_REMOVE;
+    }
+
+    const float dy = std::fabs(dst_rect.origin.y - state->last_active_rect.origin.y);
+    const float dx = std::fabs(dst_rect.origin.x - state->last_active_rect.origin.x);
+    if (dy < 2.0f && dx < 2.0f) {
+        state->last_active_rect = dst_rect;
+        return G_SOURCE_REMOVE;
+    }
+
+    state->stop_switch_anim();
+    state->anim_from_rect = state->last_active_rect;
+    state->anim_to_rect = dst_rect;
+    gtk_widget_add_css_class(GTK_WIDGET(overlay), "orion-sidebar-tab-switching");
+
+    AdwAnimationTarget* target = adw_callback_animation_target_new(on_sidebar_switch_anim_value, state, nullptr);
+    AdwAnimation* anim = adw_timed_animation_new(GTK_WIDGET(overlay), 0.0, 1.0, 210, target);
+    adw_timed_animation_set_easing(ADW_TIMED_ANIMATION(anim), ADW_EASE_OUT_EXPO);
+    g_signal_connect(anim, "done", G_CALLBACK(on_sidebar_switch_anim_done), state);
+    state->switch_anim = anim;
+    adw_animation_play(anim);
+    return G_SOURCE_REMOVE;
+}
+
 } // namespace
 
 void
@@ -2060,7 +2229,7 @@ sidebar_current_window_tabs_view_setup_morph_indicator(
     g_return_if_fail(GTK_IS_OVERLAY(overlay));
     g_return_if_fail(GTK_IS_WIDGET(indicator));
 
-    auto* state = new SidebarTabMorphState(overlay, indicator);
+    auto* state = new SidebarTabMorphState(self, overlay, indicator);
     g_object_set_data_full(
         G_OBJECT(self),
         kTabMorphStateKey,
@@ -2071,6 +2240,21 @@ sidebar_current_window_tabs_view_setup_morph_indicator(
     gtk_widget_set_can_target(indicator, FALSE);
     gtk_widget_set_visible(indicator, FALSE);
     g_signal_connect(overlay, "get-child-position", G_CALLBACK(on_tabs_morph_overlay_get_child_position), self);
+}
+
+void
+sidebar_current_window_tabs_view_animate_selection(Sidebar* self)
+{
+    if (!self || !APP_IS_SIDEBAR(self)) return;
+    auto* state = static_cast<SidebarTabMorphState*>(
+        g_object_get_data(G_OBJECT(self), kTabMorphStateKey));
+    if (!state || state->swipe_driving) return;
+
+    if (state->settle_idle_id != 0) {
+        g_source_remove(state->settle_idle_id);
+        state->settle_idle_id = 0;
+    }
+    state->settle_idle_id = g_idle_add(on_sidebar_animate_selection_idle, state);
 }
 
 void
@@ -2095,13 +2279,19 @@ sidebar_current_window_tabs_view_set_swipe_progress(Sidebar* self, double progre
     });
 
     if (std::fabs(progress) < 0.002 || !gtk_widget_get_mapped(GTK_WIDGET(overlay))) {
-        state->active = false;
-        if (gtk_widget_get_visible(indicator)) {
-            gtk_widget_set_opacity(indicator, 0.0);
-            gtk_widget_set_visible(indicator, FALSE);
+        state->swipe_driving = false;
+        if (!state->switch_anim) {
+            state->active = false;
+            if (gtk_widget_get_visible(indicator)) {
+                gtk_widget_set_opacity(indicator, 0.0);
+                gtk_widget_set_visible(indicator, FALSE);
+            }
         }
         return;
     }
+
+    state->stop_switch_anim();
+    state->swipe_driving = true;
 
     MainWindow* win = orion::gtk::get_root_main_window(GTK_WIDGET(self));
     OrionWebviewTabView* otv = win ? main_window_get_webview_tab_view(win) : nullptr;

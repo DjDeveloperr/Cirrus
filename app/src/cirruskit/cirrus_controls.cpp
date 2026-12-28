@@ -2138,10 +2138,10 @@ cirrus_sheet_chrome_new(
 
     // Sleek Cirrus sheet header with centered title + circular glass close button
     GtkWidget* header = gtk_center_box_new();
-    gtk_widget_set_margin_start(header, ui_scale_px(14));
-    gtk_widget_set_margin_end(header, ui_scale_px(10));
-    gtk_widget_set_margin_top(header, ui_scale_px(9));
-    gtk_widget_set_margin_bottom(header, ui_scale_px(8));
+    gtk_widget_set_margin_start(header, ui_scale_px(16));
+    gtk_widget_set_margin_end(header, ui_scale_px(12));
+    gtk_widget_set_margin_top(header, ui_scale_px(12));
+    gtk_widget_set_margin_bottom(header, ui_scale_px(2));
 
     GtkWidget* title_lbl = gtk_label_new(title ? title : "");
     gtk_widget_add_css_class(title_lbl, "cirrus-sheet-title");
@@ -2155,10 +2155,6 @@ cirrus_sheet_chrome_new(
     }
 
     gtk_box_append(GTK_BOX(root_box), header);
-
-    GtkWidget* sep = gtk_separator_new(GTK_ORIENTATION_HORIZONTAL);
-    gtk_widget_add_css_class(sep, "cirrus-row-divider");
-    gtk_box_append(GTK_BOX(root_box), sep);
 
     if (content) {
         gtk_box_append(GTK_BOX(root_box), content);

@@ -777,6 +777,7 @@ on_selected_page_changed(AdwTabView* tab_view, GParamSpec* pspec, gpointer user_
     Sidebar* sidebar = APP_SIDEBAR(user_data);
     observe_selected_container(sidebar, tab_view);
     favorites_refresh_states(sidebar);
+    sidebar_current_window_tabs_view_animate_selection(sidebar);
 }
 
 void

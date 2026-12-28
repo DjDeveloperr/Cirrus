@@ -43,7 +43,6 @@ ProfilesDb::get_default_toolbar_items(GetDefaultToolbarItemsQuery query, std::ve
         if (query.is_compact_tab_layout) {
             types = {
                 ToolbarItemType::sidebar,
-                ToolbarItemType::tab_groups,
                 ToolbarItemType::back_forward,
                 ToolbarItemType::flexible_space,
                 ToolbarItemType::address_and_search,

@@ -30,6 +30,8 @@ void sidebar_current_window_tabs_view_setup_morph_indicator(
     Sidebar* self, GtkOverlay* overlay, GtkWidget* indicator);
 // Updates the live morphing tab-switch indicator (-1.0 = prev tab, 0.0 = idle, +1.0 = next tab).
 void sidebar_current_window_tabs_view_set_swipe_progress(Sidebar* self, double progress);
+// Smoothly glides the selected-tab highlight pill from the previous active row to the new active row.
+void sidebar_current_window_tabs_view_animate_selection(Sidebar* self);
 // Re-evaluates which tabs the tabs list shows (a favourite tile took or released a tab, layout changed).
 void sidebar_tabs_list_view_refilter(Sidebar* self);
 void sidebar_tabs_list_view_map(GtkListView* view, gpointer user_data);

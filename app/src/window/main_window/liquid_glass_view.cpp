@@ -224,7 +224,7 @@ append_matte_toolbar_pill(
     {
         const GdkRGBA fill = dark
             ? GdkRGBA{1.0f, 1.0f, 1.0f, 0.085f}
-            : GdkRGBA{0.0f, 0.0f, 0.0f, 0.055f};
+            : GdkRGBA{0.0f, 0.0f, 0.0f, 0.048f};
         gtk_snapshot_append_color(snapshot, &fill, rect);
     }
     gtk_snapshot_pop(snapshot);
@@ -234,7 +234,7 @@ append_matte_toolbar_pill(
         const float widths[4] = {1.0f, 1.0f, 1.0f, 1.0f};
         const GdkRGBA border = dark
             ? GdkRGBA{1.0f, 1.0f, 1.0f, 0.10f}
-            : GdkRGBA{0.0f, 0.0f, 0.0f, 0.08f};
+            : GdkRGBA{0.0f, 0.0f, 0.0f, 0.055f};
         const GdkRGBA colors[4] = {border, border, border, border};
         gtk_snapshot_append_border(snapshot, &rrect, widths, colors);
     }
@@ -367,10 +367,10 @@ append_toolbar_liquid_glass_pill(
             gtk_snapshot_restore(snapshot);
         }
 
-        // Clean matte translucent smoked tint (no glossy top plastic glare)
+        // Clean matte translucent smoked tint (luminous pearl-white in Light Mode, smoked obsidian in Dark Mode)
         const GdkRGBA tint = dark
             ? GdkRGBA{0.11f, 0.11f, 0.13f, 0.56f}
-            : GdkRGBA{0.97f, 0.97f, 0.99f, 0.64f};
+            : GdkRGBA{0.992f, 0.994f, 1.00f, 0.80f};
         gtk_snapshot_append_color(snapshot, &tint, rect);
     }
     gtk_snapshot_pop(snapshot);
@@ -380,7 +380,7 @@ append_toolbar_liquid_glass_pill(
         const float widths[4] = {1.0f, 1.0f, 1.0f, 1.0f};
         const GdkRGBA border = dark
             ? GdkRGBA{1.0f, 1.0f, 1.0f, 0.14f}
-            : GdkRGBA{0.0f, 0.0f, 0.0f, 0.10f};
+            : GdkRGBA{0.0f, 0.0f, 0.0f, 0.085f};
         const GdkRGBA colors[4] = {border, border, border, border};
         gtk_snapshot_append_border(snapshot, &rrect, widths, colors);
     }
@@ -496,6 +496,19 @@ has_visible_child(GtkWidget* container)
 }
 
 bool
+has_ancestor_with_css_class(GtkWidget* w, const char* css_class)
+{
+    for (GtkWidget* p = w ? gtk_widget_get_parent(w) : nullptr;
+         p != nullptr;
+         p = gtk_widget_get_parent(p)) {
+        if (gtk_widget_has_css_class(p, css_class)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool
 is_toolbar_glass_pill(GtkWidget* w)
 {
     const char* name = gtk_widget_get_name(w);
@@ -503,9 +516,13 @@ is_toolbar_glass_pill(GtkWidget* w)
         // Match address_and_search (the zero-padding GtkOverlay wrapping #address-entry)
         // so the glass capsule aligns flush with #address-entry's full outer border-box
         // rather than its padded inner GtkText content-box.
-        if (std::strcmp(name, "show-sidebar") == 0 ||
-            std::strcmp(name, "address_and_search") == 0) {
+        // In Compact Tabs mode, .orion-compact-active-tab styles the active URL tab directly
+        // via CSS so we skip double-painting a separate capsule behind it.
+        if (std::strcmp(name, "show-sidebar") == 0) {
             return true;
+        }
+        if (std::strcmp(name, "address_and_search") == 0) {
+            return !has_ancestor_with_css_class(w, "orion-compact-active-tab");
         }
     }
     if (gtk_widget_has_css_class(w, "orion-nav-cluster") ||
@@ -924,9 +941,30 @@ orion_liquid_glass_view_snapshot(GtkWidget* widget, GtkSnapshot* snapshot)
     }
 
     // 2. Floating Cirrus Liquid Glass toolbar (true live scroll-under when
-    //    extend_content_to_top_edge is active, or seamless page-matched fallback otherwise)
+    //    extend_content_to_top_edge is active, or crisp pure-white Light Mode tab chrome
+    //    in Normal / Compact tab layouts so the tab bar stays white with soft gray tabs)
+    const bool is_top_tabs_layout =
+        root && GTK_IS_WIDGET(root) &&
+        (gtk_widget_has_css_class(GTK_WIDGET(root), "orion-normal-tabs-layout") ||
+         gtk_widget_has_css_class(GTK_WIDGET(root), "orion-compact-layout"));
+    const bool crisp_light_top_bar = is_top_tabs_layout && !bar_dark;
+
     if (self->top_bar && gtk_widget_get_visible(self->top_bar) && bar_h > 0.5f) {
-        if (self->extend_content_to_top_edge) {
+        if (crisp_light_top_bar) {
+            clear_toolbar_blur_cache(self);
+            const graphene_rect_t bar_rect = GRAPHENE_RECT_INIT(0.0f, 0.0f, w, bar_h);
+            const GdkRGBA pure_white{1.0f, 1.0f, 1.0f, 0.985f};
+            gtk_snapshot_append_color(snapshot, &pure_white, &bar_rect);
+
+            const graphene_rect_t sep_rect = GRAPHENE_RECT_INIT(0.0f, std::max(0.0f, bar_h - 1.0f), w, 1.0f);
+            const GdkRGBA sep_col{0.0f, 0.0f, 0.0f, 0.075f};
+            gtk_snapshot_append_color(snapshot, &sep_col, &sep_rect);
+
+            if (!high_contrast) {
+                render_toolbar_glass_pills_recursive(
+                    self->top_bar, widget, snapshot, nullptr, nullptr, nullptr, /*bar_dark=*/false, /*use_frosted_glass=*/false);
+            }
+        } else if (self->extend_content_to_top_edge) {
             // Very gentle progressive top-edge feather scrim over live scrolling webpage
             // (soft enough that solid extended sticky/fixed headers stay seamless underneath)
             const float scrim_h = bar_h + 6.0f;
@@ -1880,14 +1918,14 @@ sync_compositor_glass_state(OrionWallpaperGlass* self, bool force_hidden = false
     self->last_synced_dark = dark ? TRUE : FALSE;
     LibGlassRegion reg = libglass_region_preset(LIBGLASS_MATERIAL_SIDEBAR, !dark);
     if (!dark) {
-        // Luminous airy Light Liquid Glass: high white frost keeps dark text crisp even over dark desktops
-        // while saturated backdrop colors glow gently through the glass.
-        reg.tint[0] = 0.99f;
-        reg.tint[1] = 0.99f;
-        reg.tint[2] = 1.00f;
-        reg.tint[3] = 0.80f;
+        // Crisp luminous white Light Mode sidebar frost: stays genuinely white even over
+        // dark desktop wallpapers while preserving a whisper of ambient desktop warmth.
+        reg.tint[0] = 1.000f;
+        reg.tint[1] = 1.000f;
+        reg.tint[2] = 1.000f;
+        reg.tint[3] = 0.94f;
         reg.adaptive_max = 0.0f;
-        reg.saturation = 1.45f;
+        reg.saturation = 1.24f;
     }
     reg.surface_id = self->surface_id;
     // Always keep LIBGLASS_FLAG_POPUP_GLASS active on this PID so context menus,
@@ -2378,7 +2416,7 @@ orion_wallpaper_glass_snapshot(GtkWidget* widget, GtkSnapshot* snapshot)
     if (self->material == ORION_SIDEBAR_MATERIAL_CONTENT_GLASS) {
         const GdkRGBA base_bg = dark
             ? GdkRGBA{0.05f, 0.05f, 0.07f, 1.0f}
-            : GdkRGBA{0.97f, 0.98f, 0.99f, 1.0f};
+            : GdkRGBA{1.0f, 1.0f, 1.0f, 1.0f};
         gtk_snapshot_append_color(snapshot, &base_bg, &rect);
 
         refresh_content_reflection_texture(self, w, h, dark);
@@ -2395,9 +2433,9 @@ orion_wallpaper_glass_snapshot(GtkWidget* widget, GtkSnapshot* snapshot)
             {1.0f,  GdkRGBA{0.06f, 0.06f, 0.08f, 0.32f}},
         };
         const GskColorStop light_stops[3] = {
-            {0.0f,  GdkRGBA{1.00f, 1.00f, 1.00f, 0.56f}},
-            {0.65f, GdkRGBA{1.00f, 1.00f, 1.00f, 0.44f}},
-            {1.0f,  GdkRGBA{1.00f, 1.00f, 1.00f, 0.34f}},
+            {0.0f,  GdkRGBA{1.0f, 1.0f, 1.0f, 0.93f}},
+            {0.65f, GdkRGBA{1.0f, 1.0f, 1.0f, 0.90f}},
+            {1.0f,  GdkRGBA{1.0f, 1.0f, 1.0f, 0.87f}},
         };
         gtk_snapshot_append_linear_gradient(
             snapshot, &rect, &p0, &p1, dark ? dark_stops : light_stops, 3);
@@ -2422,7 +2460,7 @@ orion_wallpaper_glass_snapshot(GtkWidget* widget, GtkSnapshot* snapshot)
 
     const GdkRGBA base_bg = dark
         ? GdkRGBA{20.0f / 255.0f, 21.0f / 255.0f, 25.0f / 255.0f, 0.96f}
-        : GdkRGBA{242.0f / 255.0f, 243.0f / 255.0f, 247.0f / 255.0f, 0.96f};
+        : GdkRGBA{1.0f, 1.0f, 1.0f, 1.0f};
 
     // 2. Desktop wallpaper mapped at 1:1 monitor aspect-fill scale through cached GPU Liquid Glass frost
     //    (pre-rendered once at 1/4 resolution so non-libglass compositors never pay per-frame radius-34 blur!)
@@ -2502,15 +2540,14 @@ orion_wallpaper_glass_snapshot(GtkWidget* widget, GtkSnapshot* snapshot)
         }
     }
 
-    // Non-wallpaper / non-libglass fallback: paint a clean adaptive frosted sidebar surface
-    // instead of falling through to pitch black in Light Mode.
+    // Non-wallpaper / non-libglass fallback: crisp pure white in Light Mode, dark slate in Dark Mode.
     if (!self->wallpaper || !self->blurred_wallpaper_cache) {
         const graphene_point_t p0 = GRAPHENE_POINT_INIT(0.0f, 0.0f);
         const graphene_point_t p1 = GRAPHENE_POINT_INIT(0.0f, h);
         const GskColorStop light_fallback_stops[3] = {
-            {0.0f,  GdkRGBA{246.0f / 255.0f, 247.0f / 255.0f, 250.0f / 255.0f, 0.96f}},
-            {0.50f, GdkRGBA{242.0f / 255.0f, 243.0f / 255.0f, 247.0f / 255.0f, 0.96f}},
-            {1.0f,  GdkRGBA{236.0f / 255.0f, 238.0f / 255.0f, 243.0f / 255.0f, 0.96f}},
+            {0.0f,  GdkRGBA{1.000f, 1.000f, 1.000f, 1.0f}},
+            {0.50f, GdkRGBA{0.996f, 0.996f, 0.998f, 1.0f}},
+            {1.0f,  GdkRGBA{0.992f, 0.992f, 0.995f, 1.0f}},
         };
         const GskColorStop dark_fallback_stops[3] = {
             {0.0f,  GdkRGBA{23.0f / 255.0f, 24.0f / 255.0f, 29.0f / 255.0f, 0.96f}},
@@ -2546,27 +2583,33 @@ orion_wallpaper_glass_snapshot(GtkWidget* widget, GtkSnapshot* snapshot)
             {1.0f,  GdkRGBA{0.00f, 0.00f, 0.00f, 0.66f}},
         };
         const GskColorStop light_stops[3] = {
-            {0.0f,  GdkRGBA{0.98f, 0.985f, 0.995f, 0.74f}},
-            {0.50f, GdkRGBA{0.97f, 0.975f, 0.990f, 0.78f}},
-            {1.0f,  GdkRGBA{0.95f, 0.960f, 0.980f, 0.82f}},
+            {0.0f,  GdkRGBA{1.000f, 1.000f, 1.000f, 0.965f}},
+            {0.50f, GdkRGBA{1.000f, 1.000f, 1.000f, 0.972f}},
+            {1.0f,  GdkRGBA{1.000f, 1.000f, 1.000f, 0.980f}},
         };
         gtk_snapshot_append_linear_gradient(
             snapshot, &rect, &p0, &p1, dark ? dark_stops : light_stops, 3);
     }
 
-    // 4. Subtle top & left Liquid Glass specular catchlights
+    // 4. Subtle top, left & right Liquid Glass hairline rims
     {
         const graphene_rect_t top_rim = GRAPHENE_RECT_INIT(0.0f, 0.0f, w, 1.0f);
         const GdkRGBA top_col = dark
             ? GdkRGBA{1.0f, 1.0f, 1.0f, 0.08f}
-            : GdkRGBA{1.0f, 1.0f, 1.0f, 0.72f};
+            : GdkRGBA{1.0f, 1.0f, 1.0f, 0.82f};
         gtk_snapshot_append_color(snapshot, &top_col, &top_rim);
 
         const graphene_rect_t left_rim = GRAPHENE_RECT_INIT(0.0f, 0.0f, 1.0f, h);
         const GdkRGBA left_col = dark
             ? GdkRGBA{1.0f, 1.0f, 1.0f, 0.055f}
-            : GdkRGBA{1.0f, 1.0f, 1.0f, 0.55f};
+            : GdkRGBA{1.0f, 1.0f, 1.0f, 0.65f};
         gtk_snapshot_append_color(snapshot, &left_col, &left_rim);
+
+        const graphene_rect_t right_rim = GRAPHENE_RECT_INIT(w - 1.0f, 0.0f, 1.0f, h);
+        const GdkRGBA right_col = dark
+            ? GdkRGBA{1.0f, 1.0f, 1.0f, 0.08f}
+            : GdkRGBA{0.0f, 0.0f, 0.0f, 0.085f};
+        gtk_snapshot_append_color(snapshot, &right_col, &right_rim);
     }
 
     // 5. Snapshot vertical tabs & sidebar chrome cleanly on top

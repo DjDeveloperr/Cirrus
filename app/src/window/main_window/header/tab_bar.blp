@@ -126,15 +126,16 @@ template $TabBar : Box {
       }
     };
   }
-  Separator {
-    orientation:horizontal;
+  Separator pinned_sep {
+    orientation: vertical;
     visible: bind $get_models_have_items(unpinned_view.model as <$OrionFilterSelectionModel>.n-items, pinned_view.model as <$OrionFilterSelectionModel>.n-items) as <bool>;
   }
   //NOTE: this scrolled window needs to stay as a direct child of the box
   ScrolledWindow unpinned_tabs_scrolled_window {
     hscrollbar-policy: external;
     vscrollbar-policy: never;
-    //propagate-natural-width: true;
+    propagate-natural-width: false;
+    min-content-width: 0;
     halign:fill;
     hexpand:true;
     child: ListView unpinned_view {
@@ -156,85 +157,78 @@ template $TabBar : Box {
               focusable: false;
               halign: fill;
               valign:fill;
-            Box tab {
+            Overlay tab {
               styles [
                 "tab"
               ]
-              spacing: 6;
               halign:fill;
               width-request: bind $get_tab_bar(row.root) as <$TabBar>.tab-width as <int>;
               Box {
-                halign: center;
+                styles [
+                  "orion-tab-inner"
+                ]
+                halign: fill;
                 hexpand: true;
                 spacing: 6;
-                orientation:horizontal;
-                Image {
-                  halign:center;
-                  hexpand:bind ($invert_bool($get_tab_bar(row.root) as <$TabBar>.show-titles)) as <bool>;
-                  gicon: bind template.item as <Adw.TabPage>.icon as <Gio.Icon>;
-                  visible: bind ($invert_bool(template.item as <Adw.TabPage>.loading)) as <bool>;
-                  opacity: bind $bool_to_opacity($get_tab_bar(row.root) as <$TabBar>.show-favicons) as <float>;
-                  pixel-size: 16;
-                }
-                $ForcedSizeContainer {
-                  pixel-size: 16;
-                  visible: bind template.item as <Adw.TabPage>.loading as <bool>;
-                  Spinner {
-                    //funny issue, we just have to trust that this will match a regular icon size of 16px that we expect from the image as well,
-                    //different option is to forcibly scale this to 16:16 using a custom made container that will always request 
-                    //that size despite the internal widget measuring larger, potentailly rescaling the internal widget
+                orientation: horizontal;
+                Box {
+                  halign: center;
+                  hexpand: true;
+                  spacing: 6;
+                  orientation: horizontal;
+                  Image {
                     halign:center;
+                    hexpand:bind ($invert_bool($get_tab_bar(row.root) as <$TabBar>.show-titles)) as <bool>;
+                    gicon: bind template.item as <Adw.TabPage>.icon as <Gio.Icon>;
+                    visible: bind ($invert_bool(template.item as <Adw.TabPage>.loading)) as <bool>;
+                    opacity: bind $bool_to_opacity($get_tab_bar(row.root) as <$TabBar>.show-favicons) as <float>;
+                    pixel-size: 16;
+                  }
+                  $ForcedSizeContainer {
+                    pixel-size: 16;
                     visible: bind template.item as <Adw.TabPage>.loading as <bool>;
-                    spinning: bind template.item as <Adw.TabPage>.loading as <bool>;
+                    Spinner {
+                      halign:center;
+                      visible: bind template.item as <Adw.TabPage>.loading as <bool>;
+                      spinning: bind template.item as <Adw.TabPage>.loading as <bool>;
+                    }
+                  }
+                  Label {
+                    hexpand:true;
+                    halign:center;
+                    label: bind template.item as <Adw.TabPage>.title;
+                    ellipsize: end;
+                    visible: bind $get_tab_bar(row.root) as <$TabBar>.show-titles;
+                  }
+                  // This label is just for debugging purposes, it is not visible in release build
+                  Label {
+                    visible: bind $get_is_tab_debug_info_visible() as <bool>;
+                    label: bind $tab_debug_info(template.item as <Adw.TabPage>.child as <$OrionWebviewTabContainer>.seq-num) as <string>;
                   }
                 }
-                Label {
-                  hexpand:true;
-                  halign:center;
-                  label: bind template.item as <Adw.TabPage>.title;
-                  ellipsize: end;
-                  visible: bind $get_tab_bar(row.root) as <$TabBar>.show-titles;
-                  //opacity: bind $bool_to_opacity($get_tab_bar(row.root) as <$TabBar>.show-titles) as <float>;
+                Box {
+                  styles ["orion-capture-dot"]
+                  halign: end;
+                  valign: center;
+                  width-request: 7;
+                  height-request: 7;
+                  visible: bind template.item as <Adw.TabPage>.child as <$OrionWebviewTabContainer>.is-capturing-media;
+                  tooltip-text: _("Camera, microphone, or screen is being shared");
                 }
-                // This label is just for debugging purposes, it is not visible in release build
-                Label {
-                  visible: bind $get_is_tab_debug_info_visible() as <bool>;
-                  label: bind $tab_debug_info(template.item as <Adw.TabPage>.child as <$OrionWebviewTabContainer>.seq-num) as <string>;
+                Button {
+                  styles [
+                    "flat",
+                    "tab-audio-button",
+                  ]
+                  icon-name: bind $audio_indicator_icon_name(template.item as <Adw.TabPage>.child as <$OrionWebviewTabContainer>.is-muted) as <string>;
+                  visible: bind $is_audio_indicator_visible(template.item as <Adw.TabPage>.child as <$OrionWebviewTabContainer>.is-playing-audio, template.item as <Adw.TabPage>.child as <$OrionWebviewTabContainer>.is-muted) as <bool>;
+                  tooltip-text: bind $audio_indicator_tooltip(template.item as <Adw.TabPage>.child as <$OrionWebviewTabContainer>.is-muted) as <string>;
+                  halign: end;
+                  valign: center;
+                  clicked => $on_tab_audio_button_clicked();
                 }
-                // Label {
-                //   halign:end;
-                //   label: bind $id_to_string(template.item as <Adw.TabPage>.child as <$OrionWebviewTabContainer>.id) as <string>;
-                // }
-                // Label {
-                //   halign:end;
-                //   label: bind $double_to_string(template.item as <Adw.TabPage>.child as <$OrionWebviewTabContainer>.seq_num) as <string>;
-                // }
-                // Label {
-                //   halign:end;
-                //   label: bind $id_to_string(template.item as <Adw.TabPage>.child as <$OrionWebviewTabContainer>.parent-id) as <string>;
-                // }
               }
-              Box {
-                styles ["orion-capture-dot"]
-                halign: end;
-                valign: center;
-                width-request: 7;
-                height-request: 7;
-                visible: bind template.item as <Adw.TabPage>.child as <$OrionWebviewTabContainer>.is-capturing-media;
-                tooltip-text: _("Camera, microphone, or screen is being shared");
-              }
-              Button {
-                styles [
-                  "flat",
-                  "tab-audio-button",
-                ]
-                icon-name: bind $audio_indicator_icon_name(template.item as <Adw.TabPage>.child as <$OrionWebviewTabContainer>.is-muted) as <string>;
-                visible: bind $is_audio_indicator_visible(template.item as <Adw.TabPage>.child as <$OrionWebviewTabContainer>.is-playing-audio, template.item as <Adw.TabPage>.child as <$OrionWebviewTabContainer>.is-muted) as <bool>;
-                tooltip-text: bind $audio_indicator_tooltip(template.item as <Adw.TabPage>.child as <$OrionWebviewTabContainer>.is-muted) as <string>;
-                halign: end;
-                valign: center;
-                clicked => $on_tab_audio_button_clicked();
-              }
+              [overlay]
               Button {
                 styles [
                   "flat",
@@ -243,8 +237,6 @@ template $TabBar : Box {
                 icon-name: "window-close-symbolic";
                 halign: end;
                 valign: center;
-                //sensitive: bind template.selected;
-                //visible: bind template.selected;
                 visible: true;
                 action-name: "win.close-tab";
                 action-target: bind $int64_target_from_id(template.item as <Adw.TabPage>.child as <$OrionWebviewTabContainer>.id) as <GLib.Variant>;
@@ -345,6 +337,28 @@ template $TabBar : Box {
     EventControllerScroll {
       flags: vertical;
       scroll => $on_event_controller_scroll_scroll(unpinned_tabs_scrolled_window);
+    }
+  }
+  ScrolledWindow compact_scrolled_window {
+    visible: false;
+    hscrollbar-policy: external;
+    vscrollbar-policy: never;
+    propagate-natural-width: false;
+    min-content-width: 120;
+    halign: fill;
+    hexpand: true;
+    valign: center;
+    child: Box compact_strip_box {
+      orientation: horizontal;
+      spacing: 4;
+      valign: center;
+      halign: fill;
+      hexpand: true;
+      styles ["orion-compact-strip"]
+    };
+    EventControllerScroll {
+      flags: vertical;
+      scroll => $on_event_controller_scroll_scroll(compact_scrolled_window);
     }
   }
 }

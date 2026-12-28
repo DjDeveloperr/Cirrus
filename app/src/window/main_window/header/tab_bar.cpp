@@ -18,10 +18,12 @@
 
 #include "window/scaled_container/forced_size_container.h"
 
-#define NORMAL_TAB_MAX_WIDTH 240
-#define NORMAL_TAB_MIN_WIDTH 110
-#define COMPACT_TAB_MAX_WIDTH 200
-#define COMPACT_TAB_MIN_WIDTH 88
+#define NORMAL_TAB_MAX_WIDTH 232
+#define NORMAL_TAB_MIN_WIDTH 104
+#define COMPACT_TAB_MAX_WIDTH 280
+#define COMPACT_TAB_MIN_WIDTH 36
+#define COMPACT_TITLE_THRESHOLD 72
+#define COMPACT_PILL_HEIGHT 34
 #define MIN_TITLE_WIDTH 72
 #define MIN_FAVICON_SIZE 16
 
@@ -30,8 +32,34 @@ struct _TabBar
     GtkBox parent_type;
 
     GtkListView* pinned_view;
+    GtkWidget* pinned_sep;
     GtkListView* unpinned_view;
     GtkScrolledWindow* unpinned_tabs_scrolled_window;
+
+    GtkScrolledWindow* compact_scrolled_window;
+    GtkBox* compact_strip_box;
+    GtkOverlay* compact_active_slot;
+    GtkWidget* compact_active_close_btn;
+    GtkWidget* compact_address_widget;
+    gulong compact_pages_changed_id;
+    gulong compact_selected_page_id;
+    int prev_compact_strip_width;
+    int compact_inactive_width;
+    int compact_active_width;
+    bool compact_show_titles;
+    guint compact_scroll_idle_id;
+
+    // Smooth selected-tab highlight glide animation (Normal & Compact modes)
+    AdwAnimation* switch_pill_anim;
+    double switch_pill_progress;
+    graphene_rect_t switch_from_rect;
+    graphene_rect_t last_selected_rect;
+    bool has_last_selected_rect;
+    bool switch_pill_active;
+    bool compact_switch_pending;
+    graphene_rect_t compact_from_rect;
+    graphene_rect_t compact_last_rect;
+    bool has_compact_last_rect;
 
     OrionWebviewTabView* tab_view;
     int prev_unpinned_tab_list_width;
@@ -62,6 +90,12 @@ G_DEFINE_TYPE(TabBar, tab_bar, GTK_TYPE_BOX)
 
 
 static void tab_bar_update_tab_width(TabBar* tab_bar, bool animate = false);
+static void tab_bar_rebuild_compact_strip(TabBar* self);
+static void tab_bar_update_compact_widths(TabBar* self);
+static void tab_bar_disconnect_compact_signals(TabBar* self);
+static void tab_bar_connect_compact_signals(TabBar* self);
+static void tab_bar_start_switch_pill_anim(TabBar* self, const graphene_rect_t& from_rect);
+static void tab_bar_stop_switch_pill_anim(TabBar* self);
 
 static void
 on_filter_item_notify_pinned(AdwTabPage* page, GParamSpec* pspec, gpointer user_data)
@@ -151,6 +185,15 @@ tab_bar_scroll_to_selection(TabBar* tab_bar)
 static void
 on_tab_bar_unpinned_tab_model_selection_changed(GtkSelectionModel* self, guint pos, guint n_items, TabBar* tab_bar)
 {
+    // Trigger smooth highlight glide from previous selected tab rect to newly selected tab
+    if (!tab_bar->compact_address_widget &&
+        tab_bar->has_last_selected_rect &&
+        std::abs(tab_bar->swipe_progress) < 1e-4 &&
+        gtk_widget_is_drawable(GTK_WIDGET(tab_bar)) &&
+        adw_get_enable_animations(GTK_WIDGET(tab_bar)))
+    {
+        tab_bar_start_switch_pill_anim(tab_bar, tab_bar->last_selected_rect);
+    }
     //attempts to scroll to newly selected item, if there is one
     tab_bar_scroll_to_selection(tab_bar);
 }
@@ -160,6 +203,7 @@ tab_bar_unbind_tab_view(TabBar* self)
 {
     if(self->tab_view)
     {
+        tab_bar_disconnect_compact_signals(self);
         g_signal_handlers_disconnect_by_data(gtk_list_view_get_model(self->unpinned_view), self);
         g_signal_handlers_disconnect_by_data(gtk_list_view_get_model(self->pinned_view), self);
         self->tab_view = NULL;
@@ -195,6 +239,11 @@ tab_bar_set_tab_view(TabBar* self, OrionWebviewTabView* tab_view)
         g_signal_connect_object(pinned_model, "items-changed", G_CALLBACK(on_tab_bar_tab_model_items_changed), self, G_CONNECT_SWAPPED);
         gtk_list_view_set_model(self->unpinned_view, GTK_SELECTION_MODEL(unpinned_model));
         tab_bar_update_tab_width(self);
+
+        if (self->compact_address_widget) {
+            tab_bar_connect_compact_signals(self);
+            tab_bar_rebuild_compact_strip(self);
+        }
 
         g_object_notify_by_pspec(G_OBJECT(self), obj_properties[PROP_TAB_VIEW]);
     }
@@ -364,12 +413,120 @@ tab_bar_get_property(GObject* object, guint property_id, GValue* value, GParamSp
 }
 
 static void
+on_compact_active_close_clicked(GtkButton* /*btn*/, gpointer user_data)
+{
+    TabBar* self = APP_TAB_BAR(user_data);
+    if (!self->tab_view) return;
+    AdwTabView* view = orion_webview_tab_view_get_actual_view(self->tab_view);
+    if (!view) return;
+    AdwTabPage* page = adw_tab_view_get_selected_page(view);
+    if (!page) return;
+    MainWindow* win = MAIN_WINDOW(gtk_widget_get_root(GTK_WIDGET(self)));
+    if (!win) return;
+    GtkWidget* child = adw_tab_page_get_child(page);
+    if (!child || !ORION_IS_WEBVIEW_TAB_CONTAINER(child)) return;
+    GAction* close_tab_action = g_action_map_lookup_action(G_ACTION_MAP(win), "close-tab");
+    if (!close_tab_action) return;
+    GVariant* id = g_variant_new_int64(orion_webview_tab_container_get_id(ORION_WEBVIEW_TAB_CONTAINER(child)).value);
+    g_action_activate(close_tab_action, id);
+}
+
+static void
+on_compact_active_middle_released(GtkGestureClick* gesture, gint /*n_press*/, gdouble /*x*/, gdouble /*y*/, gpointer user_data)
+{
+    gtk_gesture_set_state(GTK_GESTURE(gesture), GTK_EVENT_SEQUENCE_CLAIMED);
+    on_compact_active_close_clicked(nullptr, user_data);
+}
+
+static void
 tab_bar_init(TabBar* self)
 {
     g_type_ensure(ORION_TYPE_FILTER_SELECTION_MODEL);
     g_type_ensure(APP_TYPE_FORCED_SIZE_CONTAINER);
     g_type_ensure(ORION_TYPE_TAB_ANIM_BOX);
     gtk_widget_init_template(GTK_WIDGET(self));
+
+    self->compact_inactive_width = 148;
+    self->compact_active_width = 340;
+    self->compact_show_titles = true;
+
+    // Dedicated active tab slot for Safari Compact Tabs (hosts the live address_entry_overlay
+    // + subtle hover close button when multiple tabs are open)
+    self->compact_active_slot = GTK_OVERLAY(gtk_overlay_new());
+    g_object_ref_sink(self->compact_active_slot);
+    gtk_widget_add_css_class(GTK_WIDGET(self->compact_active_slot), "orion-compact-active-tab");
+    gtk_widget_set_valign(GTK_WIDGET(self->compact_active_slot), GTK_ALIGN_CENTER);
+    gtk_widget_set_hexpand(GTK_WIDGET(self->compact_active_slot), FALSE);
+
+    self->compact_active_close_btn = gtk_button_new_from_icon_name("window-close-symbolic");
+    gtk_widget_add_css_class(self->compact_active_close_btn, "flat");
+    gtk_widget_add_css_class(self->compact_active_close_btn, "orion-compact-active-close");
+    gtk_widget_set_tooltip_text(self->compact_active_close_btn, _("Close Tab"));
+    gtk_widget_set_halign(self->compact_active_close_btn, GTK_ALIGN_START);
+    gtk_widget_set_valign(self->compact_active_close_btn, GTK_ALIGN_CENTER);
+    gtk_widget_set_focusable(self->compact_active_close_btn, FALSE);
+    g_signal_connect(self->compact_active_close_btn, "clicked", G_CALLBACK(on_compact_active_close_clicked), self);
+    gtk_overlay_add_overlay(self->compact_active_slot, self->compact_active_close_btn);
+
+    GtkGesture* mid_click = gtk_gesture_click_new();
+    gtk_gesture_single_set_button(GTK_GESTURE_SINGLE(mid_click), GDK_BUTTON_MIDDLE);
+    g_signal_connect(mid_click, "released", G_CALLBACK(on_compact_active_middle_released), self);
+    gtk_widget_add_controller(GTK_WIDGET(self->compact_active_slot), GTK_EVENT_CONTROLLER(mid_click));
+}
+
+static void
+on_switch_pill_anim_value(double value, gpointer user_data)
+{
+    TabBar* self = APP_TAB_BAR(user_data);
+    self->switch_pill_progress = std::clamp(value, 0.0, 1.0);
+    gtk_widget_queue_draw(GTK_WIDGET(self));
+}
+
+static void
+on_switch_pill_anim_done(AdwAnimation* anim, gpointer user_data)
+{
+    TabBar* self = APP_TAB_BAR(user_data);
+    if (self->switch_pill_anim == anim) {
+        g_clear_object(&self->switch_pill_anim);
+    }
+    self->switch_pill_active = false;
+    self->switch_pill_progress = 1.0;
+    gtk_widget_remove_css_class(GTK_WIDGET(self), "orion-tab-switching");
+    gtk_widget_queue_draw(GTK_WIDGET(self));
+}
+
+static void
+tab_bar_stop_switch_pill_anim(TabBar* self)
+{
+    if (!self) return;
+    if (self->switch_pill_anim) {
+        g_signal_handlers_disconnect_by_data(self->switch_pill_anim, self);
+        adw_animation_pause(self->switch_pill_anim);
+        g_clear_object(&self->switch_pill_anim);
+    }
+    self->switch_pill_active = false;
+    self->compact_switch_pending = false;
+    self->switch_pill_progress = 1.0;
+    gtk_widget_remove_css_class(GTK_WIDGET(self), "orion-tab-switching");
+}
+
+static void
+tab_bar_start_switch_pill_anim(TabBar* self, const graphene_rect_t& from_rect)
+{
+    if (!self || from_rect.size.width < 4.0f || from_rect.size.height < 4.0f) return;
+    tab_bar_stop_switch_pill_anim(self);
+
+    self->switch_from_rect = from_rect;
+    self->switch_pill_progress = 0.0;
+    self->switch_pill_active = true;
+    gtk_widget_add_css_class(GTK_WIDGET(self), "orion-tab-switching");
+
+    AdwAnimationTarget* target = adw_callback_animation_target_new(on_switch_pill_anim_value, self, nullptr);
+    AdwAnimation* anim = adw_timed_animation_new(GTK_WIDGET(self), 0.0, 1.0, 215, target);
+    adw_timed_animation_set_easing(ADW_TIMED_ANIMATION(anim), ADW_EASE_OUT_EXPO);
+    g_signal_connect(anim, "done", G_CALLBACK(on_switch_pill_anim_done), self);
+    self->switch_pill_anim = anim;
+    adw_animation_play(anim);
 }
 
 static void
@@ -377,10 +534,29 @@ tab_bar_dispose(GObject* object)
 {
     orion::log_verbose("tab_bar_dispose");
     TabBar* self = APP_TAB_BAR(object);
+    tab_bar_stop_switch_pill_anim(self);
+    if (self->compact_scroll_idle_id != 0) {
+        g_source_remove(self->compact_scroll_idle_id);
+        self->compact_scroll_idle_id = 0;
+    }
     if (self->tab_width_anim) {
         g_signal_handlers_disconnect_by_data(self->tab_width_anim, self);
         adw_animation_pause(self->tab_width_anim);
         g_clear_object(&self->tab_width_anim);
+    }
+    if (self->compact_active_slot && self->compact_address_widget) {
+        if (gtk_overlay_get_child(self->compact_active_slot) == self->compact_address_widget) {
+            gtk_overlay_set_child(self->compact_active_slot, nullptr);
+        }
+        self->compact_address_widget = nullptr;
+    }
+    if (self->compact_active_slot) {
+        if (GtkWidget* parent = gtk_widget_get_parent(GTK_WIDGET(self->compact_active_slot))) {
+            if (GTK_IS_BOX(parent)) {
+                gtk_box_remove(GTK_BOX(parent), GTK_WIDGET(self->compact_active_slot));
+            }
+        }
+        g_clear_object(&self->compact_active_slot);
     }
     tab_bar_unbind_tab_view(self);
     G_OBJECT_CLASS(tab_bar_parent_class)->dispose(object);
@@ -1045,10 +1221,1011 @@ tab_bar_snapshot_swipe_highlight(TabBar* tab_bar, GtkWidget* widget, GtkSnapshot
     gtk_snapshot_pop(snapshot);
 }
 
+/* ============================================================================
+ * Safari Compact Tabs Engine
+ * Unified single-row tab strip where the ACTIVE TAB *IS* the live interactive
+ * URL/address capsule in its exact tab-order slot (zero duplicate active tab).
+ * ============================================================================ */
+
+namespace {
+
+struct CompactTabRowRefs {
+    GWeakRef tab_bar_weak;
+    GWeakRef page_weak;
+    GtkWidget* pill = nullptr;
+    GtkImage* favicon = nullptr;
+    GtkSpinner* spinner = nullptr;
+    GtkLabel* title_label = nullptr;
+    GtkButton* audio_btn = nullptr;
+    GtkWidget* capture_dot = nullptr;
+    bool is_pinned = false;
+
+    CompactTabRowRefs()
+    {
+        g_weak_ref_init(&tab_bar_weak, nullptr);
+        g_weak_ref_init(&page_weak, nullptr);
+    }
+
+    ~CompactTabRowRefs()
+    {
+        g_weak_ref_clear(&tab_bar_weak);
+        g_weak_ref_clear(&page_weak);
+    }
+};
+
+void
+sync_compact_tab_row(CompactTabRowRefs* refs)
+{
+    if (!refs || !refs->pill) return;
+    AdwTabPage* page = ADW_TAB_PAGE(g_weak_ref_get(&refs->page_weak));
+    if (!page) return;
+    defer([page]{ g_object_unref(page); });
+
+    const gboolean loading = adw_tab_page_get_loading(page);
+    GIcon* icon = adw_tab_page_get_icon(page);
+    const char* title = adw_tab_page_get_title(page);
+
+    if (refs->favicon) {
+        gtk_image_set_from_gicon(refs->favicon, icon);
+        gtk_widget_set_visible(GTK_WIDGET(refs->favicon), !loading);
+    }
+    if (refs->spinner) {
+        gtk_widget_set_visible(GTK_WIDGET(refs->spinner), loading);
+        gtk_spinner_set_spinning(refs->spinner, loading);
+    }
+    if (refs->title_label) {
+        gtk_label_set_label(refs->title_label, (title && title[0] != '\0') ? title : _("New Tab"));
+    }
+
+    OrionWebviewTabContent* content = nullptr;
+    GtkWidget* page_child = adw_tab_page_get_child(page);
+    if (page_child && ORION_IS_WEBVIEW_TAB_CONTAINER(page_child)) {
+        OrionWebviewTabContainer* container = ORION_WEBVIEW_TAB_CONTAINER(page_child);
+        const gboolean playing = orion_webview_tab_container_get_is_playing_audio(container);
+        const gboolean muted = orion_webview_tab_container_get_is_muted(container);
+        const gboolean capturing = orion_webview_tab_container_get_is_capturing_media(container);
+        if (refs->audio_btn) {
+            gtk_widget_set_visible(GTK_WIDGET(refs->audio_btn), playing || muted);
+            gtk_button_set_icon_name(refs->audio_btn, muted ? "ph-speaker-x-symbolic" : "ph-speaker-high-symbolic");
+            gtk_widget_set_tooltip_text(GTK_WIDGET(refs->audio_btn), muted ? _("Unmute Tab") : _("Mute Tab"));
+        }
+        if (refs->capture_dot) {
+            gtk_widget_set_visible(refs->capture_dot, capturing);
+        }
+        content = orion_webview_tab_container_get_content(container);
+    }
+
+    const bool sleeping = content && (orion_webview_tab_content_get_is_suspended(content) != FALSE);
+    if (sleeping) {
+        gtk_widget_add_css_class(refs->pill, "cirrus-tab-sleeping");
+    } else {
+        gtk_widget_remove_css_class(refs->pill, "cirrus-tab-sleeping");
+    }
+
+    std::string tip = format_tab_bar_tooltip(page, content);
+    gtk_widget_set_tooltip_text(refs->pill, tip.empty() ? nullptr : tip.c_str());
+}
+
+void
+on_compact_tab_page_notify(GObject* /*obj*/, GParamSpec* /*pspec*/, gpointer user_data)
+{
+    sync_compact_tab_row(static_cast<CompactTabRowRefs*>(user_data));
+}
+
+void
+on_compact_tab_pinned_notify(GObject* /*obj*/, GParamSpec* /*pspec*/, gpointer user_data)
+{
+    auto* refs = static_cast<CompactTabRowRefs*>(user_data);
+    if (TabBar* tb = APP_TAB_BAR(g_weak_ref_get(&refs->tab_bar_weak))) {
+        tab_bar_rebuild_compact_strip(tb);
+        g_object_unref(tb);
+    }
+}
+
+void
+close_compact_tab_page(GtkWidget* anchor, AdwTabPage* page)
+{
+    if (!anchor || !page) return;
+    GtkRoot* root = gtk_widget_get_root(anchor);
+    if (!root || !MAIN_IS_WINDOW(root)) return;
+    GtkWidget* child = adw_tab_page_get_child(page);
+    if (!child || !ORION_IS_WEBVIEW_TAB_CONTAINER(child)) return;
+    GAction* close_action = g_action_map_lookup_action(G_ACTION_MAP(root), "close-tab");
+    if (!close_action) return;
+    GVariant* id = g_variant_new_int64(orion_webview_tab_container_get_id(ORION_WEBVIEW_TAB_CONTAINER(child)).value);
+    g_action_activate(close_action, id);
+}
+
+void
+on_compact_tab_primary_released(GtkGestureClick* gesture, gint /*n_press*/, gdouble /*x*/, gdouble /*y*/, gpointer user_data)
+{
+    auto* refs = static_cast<CompactTabRowRefs*>(user_data);
+    TabBar* tb = APP_TAB_BAR(g_weak_ref_get(&refs->tab_bar_weak));
+    AdwTabPage* page = ADW_TAB_PAGE(g_weak_ref_get(&refs->page_weak));
+    defer([tb]{ if (tb) g_object_unref(tb); });
+    defer([page]{ if (page) g_object_unref(page); });
+    if (!tb || !page || !tb->tab_view) return;
+
+    gtk_gesture_set_state(GTK_GESTURE(gesture), GTK_EVENT_SEQUENCE_CLAIMED);
+    if (AdwTabView* view = orion_webview_tab_view_get_actual_view(tb->tab_view)) {
+        adw_tab_view_set_selected_page(view, page);
+    }
+}
+
+void
+on_compact_tab_middle_released(GtkGestureClick* gesture, gint /*n_press*/, gdouble /*x*/, gdouble /*y*/, gpointer user_data)
+{
+    auto* refs = static_cast<CompactTabRowRefs*>(user_data);
+    AdwTabPage* page = ADW_TAB_PAGE(g_weak_ref_get(&refs->page_weak));
+    if (!page) return;
+    defer([page]{ g_object_unref(page); });
+    gtk_gesture_set_state(GTK_GESTURE(gesture), GTK_EVENT_SEQUENCE_CLAIMED);
+    close_compact_tab_page(refs->pill, page);
+}
+
+void
+on_compact_tab_secondary_released(GtkGestureClick* gesture, gint /*n_press*/, gdouble x, gdouble y, gpointer user_data)
+{
+    auto* refs = static_cast<CompactTabRowRefs*>(user_data);
+    AdwTabPage* page = ADW_TAB_PAGE(g_weak_ref_get(&refs->page_weak));
+    if (!page || !refs->pill) return;
+    defer([page]{ g_object_unref(page); });
+
+    gtk_gesture_set_state(GTK_GESTURE(gesture), GTK_EVENT_SEQUENCE_CLAIMED);
+    GtkRoot* root = gtk_widget_get_root(refs->pill);
+    if (!root || !MAIN_IS_WINDOW(root)) return;
+    MainWindow* win = MAIN_WINDOW(root);
+
+    GtkWidget* child = adw_tab_page_get_child(page);
+    if (!child || !ORION_IS_WEBVIEW_TAB_CONTAINER(child)) return;
+    OrionWebviewTabContainer* container = ORION_WEBVIEW_TAB_CONTAINER(child);
+
+    orion::GetOtherTabIdsQuery other_tab_ids_query{};
+    other_tab_ids_query.exclude_tab_id = orion_webview_tab_container_get_id(container);
+
+    orion::gtk::WeakRefWrapper win_weak(win);
+    orion::gtk::WeakRefWrapper page_weak(page);
+    orion::gtk::WeakRefWrapper pill_weak(refs->pill);
+    GdkRectangle rect{.x = static_cast<int>(x), .y = static_cast<int>(y), .width = 1, .height = 1};
+
+    global_core_api->get_other_tab_ids(other_tab_ids_query, [win_weak, page_weak, pill_weak, rect](orion::GetOtherTabIdsReply reply){
+        VERIFY_LOG(reply.err);
+        auto win_strong = win_weak.lock();
+        auto page_strong = page_weak.lock();
+        if (!win_strong || !page_strong) return;
+
+        MainWindow* w = MAIN_WINDOW(win_strong.get());
+        AdwTabPage* p = ADW_TAB_PAGE(page_strong.get());
+        AdwTabView* tv = orion_webview_tab_view_get_actual_view(main_window_get_webview_tab_view(w));
+
+        GMenu* menu = g_menu_new();
+        orion::gtk::fill_tab_context_menu(menu, w, tv, p, reply, orion::gtk::CreateTabContextMenuType::sidebar,
+            [pill_weak, rect, menu](orion::Error err){
+                defer([menu]{ g_object_unref(menu); });
+                VERIFY_LOG(err);
+                auto pill_strong = pill_weak.lock();
+                if (!pill_strong) return;
+                GtkWidget* anchor = GTK_WIDGET(pill_strong.get());
+                GtkWidget* popover = gtk_popover_menu_new_from_model_full(G_MENU_MODEL(menu), GTK_POPOVER_MENU_NESTED);
+                gtk_widget_set_parent(popover, anchor);
+                gtk_popover_set_pointing_to(GTK_POPOVER(popover), &rect);
+                gtk_popover_set_has_arrow(GTK_POPOVER(popover), FALSE);
+                g_signal_connect(popover, "closed", G_CALLBACK(on_context_menu_closed), nullptr);
+                gtk_popover_popup(GTK_POPOVER(popover));
+            });
+    });
+}
+
+void
+on_compact_tab_close_clicked(GtkButton* /*btn*/, gpointer user_data)
+{
+    auto* refs = static_cast<CompactTabRowRefs*>(user_data);
+    AdwTabPage* page = ADW_TAB_PAGE(g_weak_ref_get(&refs->page_weak));
+    if (!page) return;
+    defer([page]{ g_object_unref(page); });
+    close_compact_tab_page(refs->pill, page);
+}
+
+void
+on_compact_tab_audio_clicked(GtkButton* /*btn*/, gpointer user_data)
+{
+    auto* refs = static_cast<CompactTabRowRefs*>(user_data);
+    AdwTabPage* page = ADW_TAB_PAGE(g_weak_ref_get(&refs->page_weak));
+    if (!page) return;
+    defer([page]{ g_object_unref(page); });
+    GtkWidget* child = adw_tab_page_get_child(page);
+    if (!child || !ORION_IS_WEBVIEW_TAB_CONTAINER(child)) return;
+    OrionWebviewTabContainer* container = ORION_WEBVIEW_TAB_CONTAINER(child);
+    orion_webview_tab_container_set_is_muted(container, !orion_webview_tab_container_get_is_muted(container));
+}
+
+GtkWidget*
+create_compact_tab_widget(TabBar* self, AdwTabPage* page, bool is_pinned, bool is_selected)
+{
+    auto* refs = new CompactTabRowRefs();
+    g_weak_ref_set(&refs->tab_bar_weak, self);
+    g_weak_ref_set(&refs->page_weak, page);
+    refs->is_pinned = is_pinned;
+
+    GtkWidget* pill = gtk_overlay_new();
+    refs->pill = pill;
+    gtk_widget_add_css_class(pill, is_pinned ? "orion-compact-pinned-tab" : "orion-compact-tab");
+    if (is_selected) {
+        gtk_widget_add_css_class(pill, "selected");
+    }
+    gtk_widget_set_valign(pill, GTK_ALIGN_CENTER);
+    gtk_widget_set_vexpand(pill, FALSE);
+    gtk_widget_set_hexpand(pill, FALSE);
+    gtk_widget_set_size_request(pill, -1, -1);
+
+    GtkWidget* inner = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, is_pinned ? 0 : 6);
+    gtk_widget_add_css_class(inner, "orion-compact-tab-inner");
+    gtk_widget_set_halign(inner, is_pinned ? GTK_ALIGN_CENTER : GTK_ALIGN_FILL);
+    gtk_widget_set_valign(inner, GTK_ALIGN_CENTER);
+    gtk_widget_set_hexpand(inner, !is_pinned);
+
+    GtkWidget* icon_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+    gtk_widget_set_halign(icon_box, GTK_ALIGN_CENTER);
+    gtk_widget_set_valign(icon_box, GTK_ALIGN_CENTER);
+
+    GtkWidget* favicon = gtk_image_new();
+    gtk_image_set_pixel_size(GTK_IMAGE(favicon), 16);
+    gtk_widget_set_valign(favicon, GTK_ALIGN_CENTER);
+    gtk_box_append(GTK_BOX(icon_box), favicon);
+    refs->favicon = GTK_IMAGE(favicon);
+
+    GtkWidget* spinner = gtk_spinner_new();
+    gtk_widget_set_size_request(spinner, 15, 15);
+    gtk_widget_set_valign(spinner, GTK_ALIGN_CENTER);
+    gtk_widget_set_visible(spinner, FALSE);
+    gtk_box_append(GTK_BOX(icon_box), spinner);
+    refs->spinner = GTK_SPINNER(spinner);
+
+    gtk_box_append(GTK_BOX(inner), icon_box);
+
+    if (!is_pinned) {
+        GtkWidget* title_lbl = gtk_label_new("");
+        gtk_widget_add_css_class(title_lbl, "orion-compact-tab-title");
+        gtk_label_set_ellipsize(GTK_LABEL(title_lbl), PANGO_ELLIPSIZE_END);
+        gtk_label_set_single_line_mode(GTK_LABEL(title_lbl), TRUE);
+        gtk_label_set_xalign(GTK_LABEL(title_lbl), 0.0f);
+        gtk_widget_set_hexpand(title_lbl, TRUE);
+        gtk_widget_set_halign(title_lbl, GTK_ALIGN_FILL);
+        gtk_widget_set_visible(title_lbl, self->compact_show_titles);
+        gtk_box_append(GTK_BOX(inner), title_lbl);
+        refs->title_label = GTK_LABEL(title_lbl);
+
+        GtkWidget* capture_dot = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+        gtk_widget_add_css_class(capture_dot, "orion-capture-dot");
+        gtk_widget_set_size_request(capture_dot, 6, 6);
+        gtk_widget_set_valign(capture_dot, GTK_ALIGN_CENTER);
+        gtk_widget_set_visible(capture_dot, FALSE);
+        gtk_box_append(GTK_BOX(inner), capture_dot);
+        refs->capture_dot = capture_dot;
+
+        GtkWidget* audio_btn = gtk_button_new_from_icon_name("ph-speaker-high-symbolic");
+        gtk_widget_add_css_class(audio_btn, "flat");
+        gtk_widget_add_css_class(audio_btn, "tab-audio-button");
+        gtk_widget_set_valign(audio_btn, GTK_ALIGN_CENTER);
+        gtk_widget_set_focusable(audio_btn, FALSE);
+        gtk_widget_set_visible(audio_btn, FALSE);
+        g_signal_connect(audio_btn, "clicked", G_CALLBACK(on_compact_tab_audio_clicked), refs);
+        gtk_box_append(GTK_BOX(inner), audio_btn);
+        refs->audio_btn = GTK_BUTTON(audio_btn);
+
+        GtkWidget* close_btn = gtk_button_new_from_icon_name("window-close-symbolic");
+        gtk_widget_add_css_class(close_btn, "flat");
+        gtk_widget_add_css_class(close_btn, "orion-compact-tab-close");
+        gtk_widget_set_tooltip_text(close_btn, _("Close Tab"));
+        gtk_widget_set_halign(close_btn, GTK_ALIGN_END);
+        gtk_widget_set_valign(close_btn, GTK_ALIGN_CENTER);
+        gtk_widget_set_focusable(close_btn, FALSE);
+        g_signal_connect(close_btn, "clicked", G_CALLBACK(on_compact_tab_close_clicked), refs);
+        gtk_overlay_add_overlay(GTK_OVERLAY(pill), close_btn);
+    }
+
+    gtk_overlay_set_child(GTK_OVERLAY(pill), inner);
+
+    // Click gestures: left selects tab, middle closes tab, right opens tab context menu
+    GtkGesture* left_click = gtk_gesture_click_new();
+    gtk_gesture_single_set_button(GTK_GESTURE_SINGLE(left_click), GDK_BUTTON_PRIMARY);
+    g_signal_connect(left_click, "released", G_CALLBACK(on_compact_tab_primary_released), refs);
+    gtk_widget_add_controller(pill, GTK_EVENT_CONTROLLER(left_click));
+
+    GtkGesture* mid_click = gtk_gesture_click_new();
+    gtk_gesture_single_set_button(GTK_GESTURE_SINGLE(mid_click), GDK_BUTTON_MIDDLE);
+    gtk_event_controller_set_propagation_phase(GTK_EVENT_CONTROLLER(mid_click), GTK_PHASE_CAPTURE);
+    g_signal_connect(mid_click, "pressed", G_CALLBACK(on_tab_middle_pressed), nullptr);
+    g_signal_connect(mid_click, "released", G_CALLBACK(on_compact_tab_middle_released), refs);
+    gtk_widget_add_controller(pill, GTK_EVENT_CONTROLLER(mid_click));
+
+    GtkGesture* right_click = gtk_gesture_click_new();
+    gtk_gesture_single_set_button(GTK_GESTURE_SINGLE(right_click), GDK_BUTTON_SECONDARY);
+    gtk_event_controller_set_propagation_phase(GTK_EVENT_CONTROLLER(right_click), GTK_PHASE_CAPTURE);
+    g_signal_connect(right_click, "pressed", G_CALLBACK(on_tab_secondary_pressed), nullptr);
+    g_signal_connect(right_click, "released", G_CALLBACK(on_compact_tab_secondary_released), refs);
+    gtk_widget_add_controller(pill, GTK_EVENT_CONTROLLER(right_click));
+
+    g_object_set_data_full(G_OBJECT(pill), "compact-tab-refs", refs, [](gpointer p){
+        delete static_cast<CompactTabRowRefs*>(p);
+    });
+
+    auto bind_page_sig = [&](GObject* target, const char* sig, GCallback cb) {
+        gulong id = g_signal_connect(target, sig, cb, refs);
+        GWeakRef* wref = g_new0(GWeakRef, 1);
+        g_weak_ref_init(wref, target);
+        auto* pair = new std::pair<GWeakRef*, gulong>(wref, id);
+        g_object_weak_ref(G_OBJECT(pill), [](gpointer data, GObject* /*where_object_was*/){
+            auto* p = static_cast<std::pair<GWeakRef*, gulong>*>(data);
+            if (GObject* obj = G_OBJECT(g_weak_ref_get(p->first))) {
+                if (g_signal_handler_is_connected(obj, p->second)) {
+                    g_signal_handler_disconnect(obj, p->second);
+                }
+                g_object_unref(obj);
+            }
+            g_weak_ref_clear(p->first);
+            g_free(p->first);
+            delete p;
+        }, pair);
+    };
+
+    bind_page_sig(G_OBJECT(page), "notify::title", G_CALLBACK(on_compact_tab_page_notify));
+    bind_page_sig(G_OBJECT(page), "notify::icon", G_CALLBACK(on_compact_tab_page_notify));
+    bind_page_sig(G_OBJECT(page), "notify::loading", G_CALLBACK(on_compact_tab_page_notify));
+    bind_page_sig(G_OBJECT(page), "notify::pinned", G_CALLBACK(on_compact_tab_pinned_notify));
+
+    if (GtkWidget* page_child = adw_tab_page_get_child(page);
+        page_child && ORION_IS_WEBVIEW_TAB_CONTAINER(page_child)) {
+        bind_page_sig(G_OBJECT(page_child), "notify::is-playing-audio", G_CALLBACK(on_compact_tab_page_notify));
+        bind_page_sig(G_OBJECT(page_child), "notify::is-muted", G_CALLBACK(on_compact_tab_page_notify));
+        bind_page_sig(G_OBJECT(page_child), "notify::is-capturing-media", G_CALLBACK(on_compact_tab_page_notify));
+        if (OrionWebviewTabContent* content =
+                orion_webview_tab_container_get_content(ORION_WEBVIEW_TAB_CONTAINER(page_child))) {
+            bind_page_sig(G_OBJECT(content), "notify::is-suspended", G_CALLBACK(on_compact_tab_page_notify));
+        }
+    }
+
+    sync_compact_tab_row(refs);
+    return pill;
+}
+
+gboolean
+compact_scroll_active_into_view_idle(gpointer user_data)
+{
+    TabBar* self = APP_TAB_BAR(user_data);
+    self->compact_scroll_idle_id = 0;
+    if (!self->compact_scrolled_window || !self->compact_active_slot || !self->compact_strip_box) {
+        return G_SOURCE_REMOVE;
+    }
+    GtkAdjustment* hadj = gtk_scrolled_window_get_hadjustment(self->compact_scrolled_window);
+    if (!hadj) return G_SOURCE_REMOVE;
+
+    graphene_rect_t slot_bounds{};
+    if (!gtk_widget_compute_bounds(GTK_WIDGET(self->compact_active_slot), GTK_WIDGET(self->compact_strip_box), &slot_bounds)) {
+        return G_SOURCE_REMOVE;
+    }
+
+    const double val = gtk_adjustment_get_value(hadj);
+    const double page_size = gtk_adjustment_get_page_size(hadj);
+    const double slot_left = static_cast<double>(slot_bounds.origin.x);
+    const double slot_right = slot_left + static_cast<double>(slot_bounds.size.width);
+
+    if (slot_left < val + 8.0) {
+        gtk_adjustment_set_value(hadj, std::max(0.0, slot_left - 8.0));
+    } else if (slot_right > val + page_size - 8.0) {
+        gtk_adjustment_set_value(hadj, std::max(0.0, slot_right - page_size + 8.0));
+    }
+    return G_SOURCE_REMOVE;
+}
+
+void
+on_compact_pages_items_changed(GListModel* /*model*/, guint /*pos*/, guint /*removed*/, guint /*added*/, gpointer user_data)
+{
+    tab_bar_rebuild_compact_strip(APP_TAB_BAR(user_data));
+}
+
+void
+on_compact_selected_page_notify(AdwTabView* /*view*/, GParamSpec* /*pspec*/, gpointer user_data)
+{
+    TabBar* self = APP_TAB_BAR(user_data);
+    if (self->compact_active_slot && gtk_widget_get_mapped(GTK_WIDGET(self->compact_active_slot))) {
+        graphene_rect_t cur{};
+        if (gtk_widget_compute_bounds(GTK_WIDGET(self->compact_active_slot), GTK_WIDGET(self), &cur) &&
+            cur.size.width > 8.0f && cur.size.height > 8.0f) {
+            self->compact_from_rect = cur;
+            self->compact_switch_pending = true;
+        }
+    } else if (self->has_compact_last_rect) {
+        self->compact_from_rect = self->compact_last_rect;
+        self->compact_switch_pending = true;
+    }
+    tab_bar_rebuild_compact_strip(self);
+}
+
+} // namespace
+
+static void
+tab_bar_disconnect_compact_signals(TabBar* self)
+{
+    if (!self->tab_view) return;
+    AdwTabView* view = orion_webview_tab_view_get_actual_view(self->tab_view);
+    if (!view) return;
+    if (self->compact_pages_changed_id != 0) {
+        GtkSelectionModel* pages = adw_tab_view_get_pages(view);
+        if (pages && g_signal_handler_is_connected(pages, self->compact_pages_changed_id)) {
+            g_signal_handler_disconnect(pages, self->compact_pages_changed_id);
+        }
+        self->compact_pages_changed_id = 0;
+    }
+    if (self->compact_selected_page_id != 0) {
+        if (g_signal_handler_is_connected(view, self->compact_selected_page_id)) {
+            g_signal_handler_disconnect(view, self->compact_selected_page_id);
+        }
+        self->compact_selected_page_id = 0;
+    }
+}
+
+static void
+tab_bar_connect_compact_signals(TabBar* self)
+{
+    tab_bar_disconnect_compact_signals(self);
+    if (!self->tab_view) return;
+    AdwTabView* view = orion_webview_tab_view_get_actual_view(self->tab_view);
+    if (!view) return;
+    GtkSelectionModel* pages = adw_tab_view_get_pages(view);
+    if (pages) {
+        self->compact_pages_changed_id = g_signal_connect(
+            pages, "items-changed", G_CALLBACK(on_compact_pages_items_changed), self);
+    }
+    self->compact_selected_page_id = g_signal_connect(
+        view, "notify::selected-page", G_CALLBACK(on_compact_selected_page_notify), self);
+}
+
+static int
+compute_compact_available_width(TabBar* self)
+{
+    // In Compact mode, compact_scrolled_window sits directly inside the horizontal flex row
+    // (compact_toolbar_row -> middle_clamp -> middle_box) with hexpand=true, so its allocated
+    // width IS the exact full available space between left controls and '+' + right controls.
+    if (self->compact_scrolled_window) {
+        const int scroller_w = gtk_widget_get_width(GTK_WIDGET(self->compact_scrolled_window));
+        if (scroller_w > 120) {
+            return scroller_w;
+        }
+    }
+    for (GtkWidget* p = gtk_widget_get_parent(GTK_WIDGET(self)); p != nullptr; p = gtk_widget_get_parent(p)) {
+        if (GTK_IS_CENTER_BOX(p)) {
+            const int cb_w = gtk_widget_get_width(p);
+            if (cb_w > 120) {
+                GtkWidget* start_w = gtk_center_box_get_start_widget(GTK_CENTER_BOX(p));
+                GtkWidget* end_w = gtk_center_box_get_end_widget(GTK_CENTER_BOX(p));
+                const int sw = (start_w && gtk_widget_get_visible(start_w)) ? gtk_widget_get_width(start_w) : 0;
+                const int ew = (end_w && gtk_widget_get_visible(end_w)) ? gtk_widget_get_width(end_w) : 0;
+                const int free_w = cb_w - sw - ew - 54;
+                if (free_w > 120) {
+                    return free_w;
+                }
+            }
+            break;
+        }
+    }
+    return 920;
+}
+
+static void
+tab_bar_update_compact_widths(TabBar* self)
+{
+    if (!self->compact_address_widget || !self->compact_scrolled_window || !self->compact_strip_box) {
+        return;
+    }
+
+    int n_pinned = 0;
+    int n_inactive = 0;
+    for (GtkWidget* ch = gtk_widget_get_first_child(GTK_WIDGET(self->compact_strip_box));
+         ch != nullptr;
+         ch = gtk_widget_get_next_sibling(ch)) {
+        if (gtk_widget_has_css_class(ch, "orion-compact-pinned-tab")) {
+            ++n_pinned;
+        } else if (gtk_widget_has_css_class(ch, "orion-compact-tab")) {
+            ++n_inactive;
+        }
+    }
+
+    const int eff_avail = compute_compact_available_width(self);
+    const int spacing = gtk_box_get_spacing(self->compact_strip_box);
+    const int pinned_w = n_pinned * (COMPACT_PILL_HEIGHT + spacing) + (n_pinned > 0 ? 12 : 0);
+
+    int active_w = 340;
+    int inactive_w = 160;
+    if (n_inactive == 0) {
+        // Single tab: center cleanly within available space (NOT full-titlebar forced center)
+        active_w = std::clamp(eff_avail - pinned_w - 8, 280, 620);
+    } else {
+        const int total_gaps = n_inactive * spacing + 4;
+        const double active_share =
+            (n_inactive == 1) ? 0.52 :
+            (n_inactive == 2) ? 0.44 :
+            (n_inactive <= 5) ? 0.38 : 0.32;
+        const int max_active =
+            (n_inactive == 1) ? 540 :
+            (n_inactive == 2) ? 480 :
+            (n_inactive <= 5) ? 420 : 380;
+        active_w = std::clamp(static_cast<int>(std::lround(eff_avail * active_share)), 230, max_active);
+
+        const int rem = std::max(0, eff_avail - pinned_w - active_w - total_gaps);
+        const int per = rem / n_inactive;
+        if (per > COMPACT_TAB_MAX_WIDTH) {
+            inactive_w = COMPACT_TAB_MAX_WIDTH;
+            const int leftover = rem - inactive_w * n_inactive;
+            active_w = std::min(580, active_w + leftover);
+        } else {
+            inactive_w = std::clamp(per, COMPACT_TAB_MIN_WIDTH, COMPACT_TAB_MAX_WIDTH);
+        }
+    }
+
+    const bool show_titles = (inactive_w >= COMPACT_TITLE_THRESHOLD);
+    self->compact_active_width = active_w;
+    self->compact_inactive_width = inactive_w;
+    self->compact_show_titles = show_titles;
+
+    // Center the single active pill within available space when only 1 tab is open;
+    // fill edge-to-edge cleanly when multiple tabs are open.
+    gtk_widget_set_halign(GTK_WIDGET(self->compact_strip_box),
+        (n_inactive == 0 && n_pinned == 0) ? GTK_ALIGN_CENTER : GTK_ALIGN_FILL);
+
+    if (self->compact_active_slot) {
+        gtk_widget_set_size_request(GTK_WIDGET(self->compact_active_slot), active_w, -1);
+    }
+
+    for (GtkWidget* ch = gtk_widget_get_first_child(GTK_WIDGET(self->compact_strip_box));
+         ch != nullptr;
+         ch = gtk_widget_get_next_sibling(ch)) {
+        if (!gtk_widget_has_css_class(ch, "orion-compact-tab")) continue;
+        gtk_widget_set_size_request(ch, inactive_w, -1);
+        if (show_titles) {
+            gtk_widget_remove_css_class(ch, "compact-icon-only");
+        } else {
+            gtk_widget_add_css_class(ch, "compact-icon-only");
+        }
+        if (auto* refs = static_cast<CompactTabRowRefs*>(g_object_get_data(G_OBJECT(ch), "compact-tab-refs"))) {
+            if (refs->title_label) {
+                gtk_widget_set_visible(GTK_WIDGET(refs->title_label), show_titles);
+            }
+            if (GtkWidget* inner = gtk_overlay_get_child(GTK_OVERLAY(ch))) {
+                gtk_widget_set_halign(inner, show_titles ? GTK_ALIGN_FILL : GTK_ALIGN_CENTER);
+                gtk_widget_set_hexpand(inner, show_titles ? TRUE : FALSE);
+            }
+        }
+    }
+}
+
+static void
+tab_bar_rebuild_compact_strip(TabBar* self)
+{
+    if (!self->compact_address_widget || !self->compact_strip_box || !self->compact_active_slot) {
+        return;
+    }
+
+    // Detach compact_active_slot safely before clearing strip children
+    if (GtkWidget* slot_parent = gtk_widget_get_parent(GTK_WIDGET(self->compact_active_slot))) {
+        if (GTK_IS_BOX(slot_parent)) {
+            gtk_box_remove(GTK_BOX(slot_parent), GTK_WIDGET(self->compact_active_slot));
+        }
+    }
+
+    while (GtkWidget* child = gtk_widget_get_first_child(GTK_WIDGET(self->compact_strip_box))) {
+        gtk_box_remove(self->compact_strip_box, child);
+    }
+
+    if (!self->tab_view) {
+        gtk_box_append(self->compact_strip_box, GTK_WIDGET(self->compact_active_slot));
+        tab_bar_update_compact_widths(self);
+        return;
+    }
+
+    AdwTabView* view = orion_webview_tab_view_get_actual_view(self->tab_view);
+    if (!view) {
+        gtk_box_append(self->compact_strip_box, GTK_WIDGET(self->compact_active_slot));
+        tab_bar_update_compact_widths(self);
+        return;
+    }
+
+    const int n_pages = adw_tab_view_get_n_pages(view);
+    const int n_pinned = adw_tab_view_get_n_pinned_pages(view);
+    AdwTabPage* selected_page = adw_tab_view_get_selected_page(view);
+
+    if (self->compact_active_close_btn) {
+        const bool can_close_active = (n_pages > 1) && selected_page && !adw_tab_page_get_pinned(selected_page);
+        gtk_widget_set_visible(self->compact_active_close_btn, can_close_active);
+    }
+
+    // 1. Pinned tabs
+    for (int i = 0; i < n_pinned; ++i) {
+        AdwTabPage* page = adw_tab_view_get_nth_page(view, i);
+        if (!page) continue;
+        GtkWidget* pill = create_compact_tab_widget(self, page, true, page == selected_page);
+        gtk_box_append(self->compact_strip_box, pill);
+    }
+
+    if (n_pinned > 0 && n_pages > n_pinned) {
+        GtkWidget* psep = gtk_separator_new(GTK_ORIENTATION_VERTICAL);
+        gtk_widget_add_css_class(psep, "orion-compact-pinned-sep");
+        gtk_widget_set_valign(psep, GTK_ALIGN_CENTER);
+        gtk_box_append(self->compact_strip_box, psep);
+    }
+
+    // 2. Unpinned tabs with active tab slot inline at its exact tab-order index
+    bool placed_active = false;
+    const bool selected_is_pinned = selected_page && adw_tab_page_get_pinned(selected_page);
+    if (selected_is_pinned) {
+        gtk_box_append(self->compact_strip_box, GTK_WIDGET(self->compact_active_slot));
+        placed_active = true;
+    }
+
+    for (int i = n_pinned; i < n_pages; ++i) {
+        AdwTabPage* page = adw_tab_view_get_nth_page(view, i);
+        if (!page) continue;
+
+        if (page == selected_page) {
+            gtk_box_append(self->compact_strip_box, GTK_WIDGET(self->compact_active_slot));
+            placed_active = true;
+        } else {
+            GtkWidget* pill = create_compact_tab_widget(self, page, false, false);
+            gtk_box_append(self->compact_strip_box, pill);
+        }
+    }
+
+    if (!placed_active) {
+        gtk_box_append(self->compact_strip_box, GTK_WIDGET(self->compact_active_slot));
+    }
+
+    tab_bar_update_compact_widths(self);
+
+    if (self->compact_scroll_idle_id != 0) {
+        g_source_remove(self->compact_scroll_idle_id);
+    }
+    self->compact_scroll_idle_id = g_idle_add(compact_scroll_active_into_view_idle, self);
+}
+
+void
+tab_bar_set_compact_address_widget(TabBar* self, GtkWidget* address_widget)
+{
+    g_return_if_fail(APP_IS_TAB_BAR(self));
+
+    if (address_widget == self->compact_address_widget) {
+        if (address_widget) {
+            tab_bar_rebuild_compact_strip(self);
+        }
+        return;
+    }
+
+    // Detach previous widget if any
+    if (self->compact_address_widget && self->compact_active_slot) {
+        if (gtk_overlay_get_child(self->compact_active_slot) == self->compact_address_widget) {
+            gtk_overlay_set_child(self->compact_active_slot, nullptr);
+        }
+        self->compact_address_widget = nullptr;
+    }
+
+    if (address_widget) {
+        // Safely reparent address_widget into compact_active_slot
+        g_object_ref(address_widget);
+        if (GtkWidget* old_parent = gtk_widget_get_parent(address_widget)) {
+            if (GTK_IS_BOX(old_parent)) {
+                gtk_box_remove(GTK_BOX(old_parent), address_widget);
+            } else if (GTK_IS_OVERLAY(old_parent)) {
+                gtk_overlay_set_child(GTK_OVERLAY(old_parent), nullptr);
+            } else {
+                gtk_widget_unparent(address_widget);
+            }
+        }
+        gtk_widget_set_hexpand(address_widget, TRUE);
+        gtk_widget_set_halign(address_widget, GTK_ALIGN_FILL);
+        gtk_widget_set_valign(address_widget, GTK_ALIGN_CENTER);
+        gtk_widget_set_size_request(address_widget, -1, -1);
+        gtk_widget_set_visible(address_widget, TRUE);
+        gtk_overlay_set_child(self->compact_active_slot, address_widget);
+        g_object_unref(address_widget);
+
+        self->compact_address_widget = address_widget;
+
+        gtk_widget_set_visible(GTK_WIDGET(self->pinned_view), FALSE);
+        if (self->pinned_sep) gtk_widget_set_visible(self->pinned_sep, FALSE);
+        gtk_widget_set_visible(GTK_WIDGET(self->unpinned_tabs_scrolled_window), FALSE);
+        gtk_widget_set_visible(GTK_WIDGET(self->compact_scrolled_window), TRUE);
+
+        tab_bar_connect_compact_signals(self);
+        tab_bar_rebuild_compact_strip(self);
+    } else {
+        tab_bar_disconnect_compact_signals(self);
+        if (self->compact_strip_box) {
+            if (GtkWidget* slot_parent = gtk_widget_get_parent(GTK_WIDGET(self->compact_active_slot))) {
+                if (GTK_IS_BOX(slot_parent)) {
+                    gtk_box_remove(GTK_BOX(slot_parent), GTK_WIDGET(self->compact_active_slot));
+                }
+            }
+            while (GtkWidget* child = gtk_widget_get_first_child(GTK_WIDGET(self->compact_strip_box))) {
+                gtk_box_remove(self->compact_strip_box, child);
+            }
+        }
+        gtk_widget_set_visible(GTK_WIDGET(self->compact_scrolled_window), FALSE);
+        gtk_widget_set_visible(GTK_WIDGET(self->pinned_view), TRUE);
+        gtk_widget_set_visible(GTK_WIDGET(self->unpinned_tabs_scrolled_window), TRUE);
+    }
+}
+
+GtkWidget*
+tab_bar_get_compact_address_widget(TabBar* self)
+{
+    g_return_val_if_fail(APP_IS_TAB_BAR(self), nullptr);
+    return self->compact_address_widget;
+}
+
+void
+tab_bar_detach_compact_address_widget(TabBar* self, GtkBox* dest_box)
+{
+    g_return_if_fail(APP_IS_TAB_BAR(self));
+    GtkWidget* addr = self->compact_address_widget;
+    if (!addr) return;
+    g_object_ref(addr);
+    tab_bar_set_compact_address_widget(self, nullptr);
+    if (dest_box && !gtk_widget_get_parent(addr)) {
+        gtk_box_append(dest_box, addr);
+    }
+    g_object_unref(addr);
+}
+
+static bool
+tab_bar_is_dark(GtkWidget* widget)
+{
+    GtkRoot* root = gtk_widget_get_root(widget);
+    if (root && GTK_IS_WIDGET(root) && gtk_widget_has_css_class(GTK_WIDGET(root), "orion-dark")) {
+        return true;
+    }
+    AdwStyleManager* mgr = adw_style_manager_get_default();
+    return mgr ? static_cast<bool>(adw_style_manager_get_dark(mgr)) : false;
+}
+
+static bool
+tab_bar_get_selected_normal_rect(TabBar* tab_bar, GtkWidget* widget, graphene_rect_t* out_rect)
+{
+    if (!tab_bar || !tab_bar->unpinned_view || !out_rect) return false;
+    for (GtkWidget* row = gtk_widget_get_first_child(GTK_WIDGET(tab_bar->unpinned_view));
+         row != nullptr;
+         row = gtk_widget_get_next_sibling(row))
+    {
+        if ((gtk_widget_get_state_flags(row) & GTK_STATE_FLAG_SELECTED) != 0) {
+            graphene_rect_t r{};
+            if (gtk_widget_compute_bounds(row, widget, &r) && r.size.width > 6.0f && r.size.height > 6.0f) {
+                r.origin.x += 3.0f;
+                r.size.width = std::max(8.0f, r.size.width - 6.0f);
+                r.origin.y += 2.0f;
+                r.size.height = std::max(8.0f, r.size.height - 4.0f);
+                *out_rect = r;
+                return true;
+            }
+            break;
+        }
+    }
+    return false;
+}
+
+static void
+tab_bar_snapshot_switch_highlight(
+    TabBar* tab_bar,
+    GtkWidget* widget,
+    GtkSnapshot* snapshot,
+    const graphene_point_t& scroller_origin)
+{
+    graphene_rect_t cur_rect{};
+    const bool have_cur = tab_bar_get_selected_normal_rect(tab_bar, widget, &cur_rect);
+
+    if (!tab_bar->switch_pill_active) {
+        if (have_cur) {
+            tab_bar->last_selected_rect = cur_rect;
+            tab_bar->has_last_selected_rect = true;
+        }
+        return;
+    }
+
+    if (!have_cur) {
+        return;
+    }
+
+    const float t = static_cast<float>(std::clamp(tab_bar->switch_pill_progress, 0.0, 1.0));
+    const float mid_arc = std::sin(3.14159265f * t);
+    const graphene_rect_t& from = tab_bar->switch_from_rect;
+
+    graphene_rect_t pill_rect{};
+    pill_rect.origin.x = from.origin.x + (cur_rect.origin.x - from.origin.x) * t;
+    pill_rect.origin.y = from.origin.y + (cur_rect.origin.y - from.origin.y) * t;
+    pill_rect.size.width = from.size.width + (cur_rect.size.width - from.size.width) * t;
+    pill_rect.size.height = from.size.height + (cur_rect.size.height - from.size.height) * t;
+
+    // Subtle Apple liquid horizontal stretch mid-flight
+    const float stretch_x = 4.5f * mid_arc;
+    pill_rect.origin.x -= stretch_x * 0.5f;
+    pill_rect.size.width += stretch_x;
+
+    tab_bar->last_selected_rect = pill_rect;
+    tab_bar->has_last_selected_rect = true;
+
+    const float scroller_w = static_cast<float>(gtk_widget_get_width(GTK_WIDGET(tab_bar->unpinned_tabs_scrolled_window)));
+    const float scroller_h = static_cast<float>(gtk_widget_get_height(GTK_WIDGET(tab_bar->unpinned_tabs_scrolled_window)));
+    const graphene_rect_t clip_rect = GRAPHENE_RECT_INIT(scroller_origin.x, scroller_origin.y, scroller_w, scroller_h);
+
+    const bool dark = tab_bar_is_dark(widget);
+    const GdkRGBA fill = dark
+        ? GdkRGBA{ 1.0f, 1.0f, 1.0f, 0.14f }
+        : GdkRGBA{ 0.0f, 0.0f, 0.0f, 0.088f };
+    const GdkRGBA rim = dark
+        ? GdkRGBA{ 1.0f, 1.0f, 1.0f, 0.13f }
+        : GdkRGBA{ 0.0f, 0.0f, 0.0f, 0.055f };
+
+    const float radius = std::min(pill_rect.size.height * 0.5f, 9.0f);
+    GskRoundedRect rounded{};
+    gsk_rounded_rect_init_from_rect(&rounded, &pill_rect, radius);
+
+    gtk_snapshot_push_clip(snapshot, &clip_rect);
+    gtk_snapshot_push_rounded_clip(snapshot, &rounded);
+    gtk_snapshot_append_color(snapshot, &fill, &pill_rect);
+    gtk_snapshot_pop(snapshot);
+    const float widths[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
+    const GdkRGBA colors[4] = { rim, rim, rim, rim };
+    gtk_snapshot_append_border(snapshot, &rounded, widths, colors);
+    gtk_snapshot_pop(snapshot);
+}
+
+static void
+tab_bar_snapshot_compact_switch_highlight(TabBar* tab_bar, GtkWidget* widget, GtkSnapshot* snapshot)
+{
+    if (!tab_bar || !tab_bar->compact_active_slot) return;
+
+    graphene_rect_t cur_rect{};
+    const bool have_cur =
+        gtk_widget_get_mapped(GTK_WIDGET(tab_bar->compact_active_slot)) &&
+        gtk_widget_compute_bounds(GTK_WIDGET(tab_bar->compact_active_slot), widget, &cur_rect) &&
+        cur_rect.size.width > 8.0f && cur_rect.size.height > 8.0f;
+
+    if (tab_bar->compact_switch_pending && have_cur) {
+        tab_bar->compact_switch_pending = false;
+        if (std::abs(cur_rect.origin.x - tab_bar->compact_from_rect.origin.x) > 2.0f ||
+            std::abs(cur_rect.size.width - tab_bar->compact_from_rect.size.width) > 2.0f)
+        {
+            if (gtk_widget_is_drawable(widget) && adw_get_enable_animations(widget)) {
+                tab_bar_start_switch_pill_anim(tab_bar, tab_bar->compact_from_rect);
+            }
+        }
+    }
+
+    if (!tab_bar->switch_pill_active) {
+        if (have_cur) {
+            tab_bar->compact_last_rect = cur_rect;
+            tab_bar->has_compact_last_rect = true;
+        }
+        return;
+    }
+
+    if (!have_cur) return;
+
+    const float t = static_cast<float>(std::clamp(tab_bar->switch_pill_progress, 0.0, 1.0));
+    const float mid_arc = std::sin(3.14159265f * t);
+    const graphene_rect_t& from = tab_bar->switch_from_rect;
+
+    graphene_rect_t pill_rect{};
+    pill_rect.origin.x = from.origin.x + (cur_rect.origin.x - from.origin.x) * t;
+    pill_rect.origin.y = cur_rect.origin.y;
+    pill_rect.size.width = from.size.width + (cur_rect.size.width - from.size.width) * t;
+    pill_rect.size.height = cur_rect.size.height;
+
+    const float stretch_x = 6.0f * mid_arc;
+    pill_rect.origin.x -= stretch_x * 0.5f;
+    pill_rect.size.width += stretch_x;
+
+    tab_bar->compact_last_rect = pill_rect;
+    tab_bar->has_compact_last_rect = true;
+
+    const float bar_w = static_cast<float>(gtk_widget_get_width(widget));
+    const float bar_h = static_cast<float>(gtk_widget_get_height(widget));
+    const graphene_rect_t clip_rect = GRAPHENE_RECT_INIT(0.0f, 0.0f, bar_w, bar_h);
+
+    const bool dark = tab_bar_is_dark(widget);
+    const GdkRGBA fill = dark
+        ? GdkRGBA{ 1.0f, 1.0f, 1.0f, 0.13f }
+        : GdkRGBA{ 1.0f, 1.0f, 1.0f, 1.0f };
+    const GdkRGBA rim = dark
+        ? GdkRGBA{ 1.0f, 1.0f, 1.0f, 0.18f }
+        : GdkRGBA{ 0.0f, 0.0f, 0.0f, 0.14f };
+
+    const float radius = pill_rect.size.height * 0.5f;
+    GskRoundedRect rounded{};
+    gsk_rounded_rect_init_from_rect(&rounded, &pill_rect, radius);
+
+    gtk_snapshot_push_clip(snapshot, &clip_rect);
+    if (!dark) {
+        const GdkRGBA shadow = { 0.0f, 0.0f, 0.0f, 0.06f };
+        gtk_snapshot_append_outset_shadow(snapshot, &rounded, &shadow, 0.0f, 1.0f, 0.0f, 3.0f);
+    }
+    gtk_snapshot_push_rounded_clip(snapshot, &rounded);
+    gtk_snapshot_append_color(snapshot, &fill, &pill_rect);
+    gtk_snapshot_pop(snapshot);
+    const float widths[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
+    const GdkRGBA colors[4] = { rim, rim, rim, rim };
+    gtk_snapshot_append_border(snapshot, &rounded, widths, colors);
+    gtk_snapshot_pop(snapshot);
+}
+
 static void
 tab_bar_snapshot(GtkWidget* widget, GtkSnapshot* snapshot)
 {
     TabBar* tab_bar = APP_TAB_BAR(widget);
+
+    // Safari Compact Tabs mode: snapshot the unified compact strip directly
+    if (tab_bar->compact_address_widget && tab_bar->compact_scrolled_window) {
+        const int compact_w = compute_compact_available_width(tab_bar);
+        if (compact_w > 0 && std::abs(compact_w - tab_bar->prev_compact_strip_width) >= 2) {
+            tab_bar->prev_compact_strip_width = compact_w;
+            orion::gtk::WeakRefWrapper tab_bar_weak(tab_bar);
+            global_core_api->async([tab_bar_weak]{
+                auto strong = tab_bar_weak.lock();
+                if (!strong) return;
+                tab_bar_update_compact_widths(APP_TAB_BAR(strong.get()));
+            });
+        }
+
+        tab_bar_snapshot_compact_switch_highlight(tab_bar, widget, snapshot);
+
+        GtkAdjustment* hadj = gtk_scrolled_window_get_hadjustment(tab_bar->compact_scrolled_window);
+        const double val = hadj ? gtk_adjustment_get_value(hadj) : 0.0;
+        const double lower = hadj ? gtk_adjustment_get_lower(hadj) : 0.0;
+        const double upper = hadj ? gtk_adjustment_get_upper(hadj) : 0.0;
+        const double page_size = hadj ? gtk_adjustment_get_page_size(hadj) : 0.0;
+        const bool fade_left = (val > lower + 0.5);
+        const bool fade_right = (val < upper - page_size - 0.5);
+
+        if (!fade_left && !fade_right) {
+            gtk_widget_snapshot_child(widget, GTK_WIDGET(tab_bar->compact_scrolled_window), snapshot);
+            return;
+        }
+
+        const graphene_rect_t bounds = GRAPHENE_RECT_INIT(
+            0.0f, 0.0f,
+            static_cast<float>(gtk_widget_get_width(widget)),
+            static_cast<float>(gtk_widget_get_height(widget)));
+        GskColorStop stops[4];
+        gsize n_stops = 0;
+        if (fade_left && fade_right) {
+            stops[0] = { 0.00f,  { 1.0f, 1.0f, 1.0f, 0.0f } };
+            stops[1] = { 0.035f, { 1.0f, 1.0f, 1.0f, 1.0f } };
+            stops[2] = { 0.965f, { 1.0f, 1.0f, 1.0f, 1.0f } };
+            stops[3] = { 1.00f,  { 1.0f, 1.0f, 1.0f, 0.0f } };
+            n_stops = 4;
+        } else if (fade_left) {
+            stops[0] = { 0.00f,  { 1.0f, 1.0f, 1.0f, 0.0f } };
+            stops[1] = { 0.035f, { 1.0f, 1.0f, 1.0f, 1.0f } };
+            stops[2] = { 1.00f,  { 1.0f, 1.0f, 1.0f, 1.0f } };
+            n_stops = 3;
+        } else {
+            stops[0] = { 0.00f,  { 1.0f, 1.0f, 1.0f, 1.0f } };
+            stops[1] = { 0.965f, { 1.0f, 1.0f, 1.0f, 1.0f } };
+            stops[2] = { 1.00f,  { 1.0f, 1.0f, 1.0f, 0.0f } };
+            n_stops = 3;
+        }
+        if (g_strcmp0(g_getenv("GSK_RENDERER"), "cairo") == 0) {
+            gtk_widget_snapshot_child(widget, GTK_WIDGET(tab_bar->compact_scrolled_window), snapshot);
+            return;
+        }
+        const float mid_y = bounds.size.height * 0.5f;
+        const graphene_point_t p0 = GRAPHENE_POINT_INIT(0.0f, mid_y);
+        const graphene_point_t p1 = GRAPHENE_POINT_INIT(bounds.size.width, mid_y);
+        gtk_snapshot_push_mask(snapshot, GSK_MASK_MODE_ALPHA);
+        gtk_snapshot_append_linear_gradient(snapshot, &bounds, &p0, &p1, stops, n_stops);
+        gtk_snapshot_pop(snapshot);
+        gtk_widget_snapshot_child(widget, GTK_WIDGET(tab_bar->compact_scrolled_window), snapshot);
+        gtk_snapshot_pop(snapshot);
+        return;
+    }
+
     int unpinned_tab_list_width = gtk_widget_get_width(GTK_WIDGET(tab_bar->unpinned_tabs_scrolled_window));
     if(tab_bar->prev_unpinned_tab_list_width != unpinned_tab_list_width)
     {
@@ -1080,6 +2257,7 @@ tab_bar_snapshot(GtkWidget* widget, GtkSnapshot* snapshot)
         }
     }
 
+    tab_bar_snapshot_switch_highlight(tab_bar, widget, snapshot, next_origin);
     tab_bar_snapshot_swipe_highlight(tab_bar, widget, snapshot, next_origin);
     GtkAdjustment* adjustment = gtk_scrolled_window_get_hadjustment(tab_bar->unpinned_tabs_scrolled_window);
     const double val = adjustment ? gtk_adjustment_get_value(adjustment) : 0.0;
@@ -1125,6 +2303,12 @@ tab_bar_snapshot(GtkWidget* widget, GtkSnapshot* snapshot)
             stops[1] = { 0.965f, { 1.0f, 1.0f, 1.0f, 1.0f } };
             stops[2] = { 1.00f,  { 1.0f, 1.0f, 1.0f, 0.0f } };
             n_stops = 3;
+        }
+
+        if (g_strcmp0(g_getenv("GSK_RENDERER"), "cairo") == 0)
+        {
+            gtk_widget_snapshot_child(widget, GTK_WIDGET(tab_bar->unpinned_tabs_scrolled_window), snapshot);
+            return;
         }
 
         const float mid_y = bounds.origin.y + bounds.size.height * 0.5f;
@@ -1278,8 +2462,11 @@ tab_bar_class_init(TabBarClass* klass)
     widget_class->root = tab_bar_root;
     gtk_widget_class_set_template_from_resource(widget_class, GRESOURCE_PREFIX "/src/window/main_window/header/tab_bar.ui");
     gtk_widget_class_bind_template_child(widget_class, TabBar, pinned_view);
+    gtk_widget_class_bind_template_child(widget_class, TabBar, pinned_sep);
     gtk_widget_class_bind_template_child(widget_class, TabBar, unpinned_view);
     gtk_widget_class_bind_template_child(widget_class, TabBar, unpinned_tabs_scrolled_window);
+    gtk_widget_class_bind_template_child(widget_class, TabBar, compact_scrolled_window);
+    gtk_widget_class_bind_template_child(widget_class, TabBar, compact_strip_box);
     gtk_widget_class_bind_template_callback(widget_class, int64_target_from_id);
     gtk_widget_class_bind_template_callback(widget_class, tab_debug_info);
     gtk_widget_class_bind_template_callback(widget_class, on_tab_secondary_released);

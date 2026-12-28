@@ -2093,6 +2093,7 @@ main_window_reset_toolbar_to_new_defaults_once(MainWindow* self)
     orion::ProfileId profile_id = main_window_get_current_profile_id(self);
     reset_toolbar_layout_once(profile_id, false, orion::settings::appearance::toolbar_declutter_migrated);
     reset_toolbar_layout_once(profile_id, true, orion::settings::appearance::toolbar_declutter_migrated_compact);
+    reset_toolbar_layout_once(profile_id, true, orion::settings::appearance::toolbar_compact_v2_migrated);
 }
 
 static void
@@ -6092,12 +6093,15 @@ snapshot_child_in_window_space(
     if (!window || !parent || !child || !snapshot) {
         return;
     }
-    graphene_matrix_t xf;
-    if (!gtk_widget_compute_transform(parent, window, &xf)) {
+    const graphene_point_t origin = GRAPHENE_POINT_INIT(0.0f, 0.0f);
+    graphene_point_t pt{};
+    if (!gtk_widget_compute_point(parent, window, &origin, &pt)) {
         return;
     }
     gtk_snapshot_save(snapshot);
-    gtk_snapshot_transform_matrix(snapshot, &xf);
+    if (std::fabs(pt.x) > 0.001f || std::fabs(pt.y) > 0.001f) {
+        gtk_snapshot_translate(snapshot, &pt);
+    }
     gtk_widget_snapshot_child(parent, child, snapshot);
     gtk_snapshot_restore(snapshot);
 }

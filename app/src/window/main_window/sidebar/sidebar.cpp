@@ -62,6 +62,8 @@ struct CppWrapper {
     uint64_t workspace_reload_generation = 0;
     gulong workspace_window_id_handler_id = 0;
     guint workspace_scroll_idle_id = 0;
+    guint workspace_snap_timer_id = 0;
+    bool workspace_strip_hovered = false;
     cirruskit::Spring workspace_scroll_spring;
     guint workspace_scroll_tick_id = 0;
     gint64 workspace_scroll_last_us = 0;
@@ -658,12 +660,18 @@ setup_context_menus(Sidebar* self)
 	g_object_unref(builder);
 }
 
+static gboolean on_workspace_scroll_tick(GtkWidget* widget, GdkFrameClock* frame_clock, gpointer user_data);
+
 static void
 workspace_stop_scroll_anim(Sidebar* self)
 {
     if (self->cpp_wrapper.workspace_scroll_idle_id != 0) {
         g_source_remove(self->cpp_wrapper.workspace_scroll_idle_id);
         self->cpp_wrapper.workspace_scroll_idle_id = 0;
+    }
+    if (self->cpp_wrapper.workspace_snap_timer_id != 0) {
+        g_source_remove(self->cpp_wrapper.workspace_snap_timer_id);
+        self->cpp_wrapper.workspace_snap_timer_id = 0;
     }
     if (self->cpp_wrapper.workspace_scroll_tick_id != 0 && self->workspace_strip_scrolled) {
         gtk_widget_remove_tick_callback(
@@ -672,6 +680,178 @@ workspace_stop_scroll_anim(Sidebar* self)
     }
     self->cpp_wrapper.workspace_scroll_tick_id = 0;
     self->cpp_wrapper.workspace_scroll_last_us = 0;
+}
+
+static void
+workspace_spring_scroll_to(Sidebar* self, double desired)
+{
+    if (!self->workspace_strip_scrolled) return;
+    GtkAdjustment* hadj = gtk_scrolled_window_get_hadjustment(self->workspace_strip_scrolled);
+    if (!hadj) return;
+
+    const double lower = gtk_adjustment_get_lower(hadj);
+    const double upper = gtk_adjustment_get_upper(hadj);
+    const double page = gtk_adjustment_get_page_size(hadj);
+    const double max_val = std::max(lower, upper - page);
+    if (max_val <= lower + 0.5) return;
+
+    const double clamped = std::clamp(desired, lower, max_val);
+    const double cur = gtk_adjustment_get_value(hadj);
+    if (std::fabs(clamped - cur) < 0.75) return;
+
+    if (self->cpp_wrapper.workspace_scroll_tick_id != 0) {
+        gtk_widget_remove_tick_callback(
+            GTK_WIDGET(self->workspace_strip_scrolled),
+            self->cpp_wrapper.workspace_scroll_tick_id);
+        self->cpp_wrapper.workspace_scroll_tick_id = 0;
+    }
+    self->cpp_wrapper.workspace_scroll_spring.snap(static_cast<float>(cur));
+    self->cpp_wrapper.workspace_scroll_spring.set_target(static_cast<float>(clamped), kWorkspaceSpringConfig);
+    self->cpp_wrapper.workspace_scroll_last_us = 0;
+    self->cpp_wrapper.workspace_scroll_tick_id = gtk_widget_add_tick_callback(
+        GTK_WIDGET(self->workspace_strip_scrolled),
+        on_workspace_scroll_tick,
+        self,
+        nullptr);
+}
+
+// Magnetically snaps the edge-to-edge workspace strip to the nearest clean pill alignment
+// (accounting for the 10px inner scroll-content padding so no pill stops half-clipped).
+static void
+workspace_magnetic_snap(Sidebar* self)
+{
+    if (!self->workspace_strip_scrolled || !self->workspace_strip_box) return;
+    if (!gtk_widget_get_mapped(GTK_WIDGET(self->workspace_strip_scrolled))) return;
+
+    GtkAdjustment* hadj = gtk_scrolled_window_get_hadjustment(self->workspace_strip_scrolled);
+    if (!hadj) return;
+
+    const double lower = gtk_adjustment_get_lower(hadj);
+    const double upper = gtk_adjustment_get_upper(hadj);
+    const double page = gtk_adjustment_get_page_size(hadj);
+    const double max_val = std::max(lower, upper - page);
+    if (max_val <= lower + 0.5) return;
+
+    const double cur = gtk_adjustment_get_value(hadj);
+    constexpr double kInnerPad = 10.0;
+
+    // Candidate magnetic snap points: start edge (0), end edge (max_val),
+    // and each workspace pill aligned cleanly at the left kInnerPad inset.
+    double best_target = cur;
+    double best_dist = 1e9;
+
+    auto consider = [&](double cand) {
+        const double clamped = std::clamp(cand, lower, max_val);
+        const double dist = std::fabs(clamped - cur);
+        if (dist < best_dist) {
+            best_dist = dist;
+            best_target = clamped;
+        }
+    };
+
+    consider(lower);
+    consider(max_val);
+
+    for (GtkWidget* ch = gtk_widget_get_first_child(GTK_WIDGET(self->workspace_strip_box));
+         ch != nullptr;
+         ch = gtk_widget_get_next_sibling(ch))
+    {
+        if (!gtk_widget_get_visible(ch)) continue;
+        graphene_rect_t rect{};
+        if (!gtk_widget_compute_bounds(ch, GTK_WIDGET(self->workspace_strip_box), &rect)) continue;
+        consider(static_cast<double>(rect.origin.x) - kInnerPad);
+        consider(static_cast<double>(rect.origin.x + rect.size.width) + kInnerPad - page);
+    }
+
+    workspace_spring_scroll_to(self, best_target);
+}
+
+static gboolean
+on_workspace_magnetic_snap_timeout(gpointer user_data)
+{
+    Sidebar* self = APP_SIDEBAR(user_data);
+    self->cpp_wrapper.workspace_snap_timer_id = 0;
+    workspace_magnetic_snap(self);
+    return G_SOURCE_REMOVE;
+}
+
+static void
+workspace_schedule_magnetic_snap(Sidebar* self, guint delay_ms)
+{
+    if (self->cpp_wrapper.workspace_snap_timer_id != 0) {
+        g_source_remove(self->cpp_wrapper.workspace_snap_timer_id);
+        self->cpp_wrapper.workspace_snap_timer_id = 0;
+    }
+    self->cpp_wrapper.workspace_snap_timer_id = g_timeout_add(
+        delay_ms, on_workspace_magnetic_snap_timeout, self);
+}
+
+static void
+on_workspace_strip_enter(GtkEventControllerMotion* /*ctrl*/, gdouble /*x*/, gdouble /*y*/, gpointer user_data)
+{
+    APP_SIDEBAR(user_data)->cpp_wrapper.workspace_strip_hovered = true;
+}
+
+static void
+on_workspace_strip_leave(GtkEventControllerMotion* /*ctrl*/, gpointer user_data)
+{
+    APP_SIDEBAR(user_data)->cpp_wrapper.workspace_strip_hovered = false;
+}
+
+static void
+on_workspace_strip_scroll_begin(GtkEventControllerScroll* /*ctrl*/, gpointer user_data)
+{
+    Sidebar* self = APP_SIDEBAR(user_data);
+    workspace_stop_scroll_anim(self);
+}
+
+static gboolean
+on_workspace_strip_scroll(GtkEventControllerScroll* ctrl, gdouble dx, gdouble dy, gpointer user_data)
+{
+    Sidebar* self = APP_SIDEBAR(user_data);
+    if (!self->workspace_strip_scrolled) return FALSE;
+
+    // Cancel any active snap spring while user is actively scrolling the strip
+    if (self->cpp_wrapper.workspace_scroll_tick_id != 0) {
+        gtk_widget_remove_tick_callback(
+            GTK_WIDGET(self->workspace_strip_scrolled),
+            self->cpp_wrapper.workspace_scroll_tick_id);
+        self->cpp_wrapper.workspace_scroll_tick_id = 0;
+    }
+
+    // Support vertical mouse wheel scrolling horizontally over the spaces strip too
+    GdkEvent* ev = gtk_event_controller_get_current_event(GTK_EVENT_CONTROLLER(ctrl));
+    if (ev && gdk_event_get_event_type(ev) == GDK_SCROLL) {
+        if (gdk_scroll_event_is_stop(ev)) {
+            workspace_schedule_magnetic_snap(self, 45);
+            return FALSE;
+        }
+        GdkDevice* dev = gtk_event_controller_get_current_event_device(GTK_EVENT_CONTROLLER(ctrl));
+        if (dev && gdk_device_get_source(dev) == GDK_SOURCE_MOUSE && std::fabs(dy) > 1e-4 && std::fabs(dx) < 1e-4) {
+            GtkAdjustment* hadj = gtk_scrolled_window_get_hadjustment(self->workspace_strip_scrolled);
+            if (hadj) {
+                const double lower = gtk_adjustment_get_lower(hadj);
+                const double upper = gtk_adjustment_get_upper(hadj);
+                const double page = gtk_adjustment_get_page_size(hadj);
+                const double next = std::clamp(
+                    gtk_adjustment_get_value(hadj) + dy * 42.0,
+                    lower,
+                    std::max(lower, upper - page));
+                gtk_adjustment_set_value(hadj, next);
+                workspace_schedule_magnetic_snap(self, 120);
+                return TRUE;
+            }
+        }
+    }
+
+    workspace_schedule_magnetic_snap(self, 115);
+    return FALSE;
+}
+
+static void
+on_workspace_strip_scroll_end(GtkEventControllerScroll* /*ctrl*/, gpointer user_data)
+{
+    workspace_schedule_magnetic_snap(APP_SIDEBAR(user_data), 55);
 }
 
 static gboolean
@@ -756,24 +936,7 @@ workspace_scroll_active_pill_into_view(Sidebar* self)
     } else if (static_cast<double>(rect.origin.x + rect.size.width) + kPad > cur + page) {
         desired = static_cast<double>(rect.origin.x + rect.size.width) + kPad - page;
     }
-    desired = std::clamp(desired, lower, max_val);
-
-    if (std::fabs(desired - cur) < 0.75) return;
-
-    if (self->cpp_wrapper.workspace_scroll_tick_id != 0) {
-        gtk_widget_remove_tick_callback(
-            GTK_WIDGET(self->workspace_strip_scrolled),
-            self->cpp_wrapper.workspace_scroll_tick_id);
-        self->cpp_wrapper.workspace_scroll_tick_id = 0;
-    }
-    self->cpp_wrapper.workspace_scroll_spring.snap(static_cast<float>(cur));
-    self->cpp_wrapper.workspace_scroll_spring.set_target(static_cast<float>(desired), kWorkspaceSpringConfig);
-    self->cpp_wrapper.workspace_scroll_last_us = 0;
-    self->cpp_wrapper.workspace_scroll_tick_id = gtk_widget_add_tick_callback(
-        GTK_WIDGET(self->workspace_strip_scrolled),
-        on_workspace_scroll_tick,
-        self,
-        nullptr);
+    workspace_spring_scroll_to(self, desired);
 }
 
 static gboolean
@@ -1120,6 +1283,9 @@ on_workspace_swipe_scroll(GtkEventControllerScroll* ctrl, gdouble dx, gdouble /*
     Sidebar* self = APP_SIDEBAR(user_data);
     if (!self->sidebar_layout) return FALSE;
     if (g_strcmp0(sidebar_get_visible_page(self), "tabs") != 0) return FALSE;
+    // When the pointer is over the scrollable Spaces strip itself, let it scroll edge-to-edge
+    // and magnetically snap instead of hijacking the horizontal scroll for workspace switching.
+    if (self->cpp_wrapper.workspace_strip_hovered) return FALSE;
 
     GdkEvent* ev = gtk_event_controller_get_current_event(GTK_EVENT_CONTROLLER(ctrl));
     if (!ev || gdk_event_get_event_type(ev) != GDK_SCROLL) return FALSE;
@@ -1587,6 +1753,21 @@ sidebar_init(Sidebar* self)
     // Vertical tab bar rubberband overscroll + 3-finger morphing indicator
     sidebar_tabs_list_view_attach_overscroll(self, self->tabs_scrolled_window, self->tabs_overscroll_bin);
     sidebar_current_window_tabs_view_setup_morph_indicator(self, self->tabs_morph_overlay, self->tab_morph_indicator);
+
+    // Edge-to-edge Spaces strip hover tracking + magnetic snap scrolling
+    if (self->workspace_strip_scrolled) {
+        GtkEventController* strip_motion = gtk_event_controller_motion_new();
+        g_signal_connect(strip_motion, "enter", G_CALLBACK(on_workspace_strip_enter), self);
+        g_signal_connect(strip_motion, "leave", G_CALLBACK(on_workspace_strip_leave), self);
+        gtk_widget_add_controller(GTK_WIDGET(self->workspace_strip_scrolled), strip_motion);
+
+        GtkEventController* strip_scroll = gtk_event_controller_scroll_new(GTK_EVENT_CONTROLLER_SCROLL_BOTH_AXES);
+        gtk_event_controller_set_propagation_phase(strip_scroll, GTK_PHASE_CAPTURE);
+        g_signal_connect(strip_scroll, "scroll-begin", G_CALLBACK(on_workspace_strip_scroll_begin), self);
+        g_signal_connect(strip_scroll, "scroll", G_CALLBACK(on_workspace_strip_scroll), self);
+        g_signal_connect(strip_scroll, "scroll-end", G_CALLBACK(on_workspace_strip_scroll_end), self);
+        gtk_widget_add_controller(GTK_WIDGET(self->workspace_strip_scrolled), strip_scroll);
+    }
 
     // 2-finger horizontal swipe across Workspaces over the vertical sidebar
     GtkEventController* ws_scroll = gtk_event_controller_scroll_new(GTK_EVENT_CONTROLLER_SCROLL_HORIZONTAL);
