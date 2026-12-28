@@ -50,6 +50,7 @@ struct RuntimeTuningPlan {
 
     // WebKit / Skia / AGX TBDR
     bool enable_skia_dynamic_msaa = false;
+    bool enable_skia_ddl = false;
     int skia_gpu_painting_threads = 0; // 0 = leave default
     int skia_cpu_painting_threads = 0;
     std::string layers_tile_size;      // e.g. "512x512"

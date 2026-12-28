@@ -1220,7 +1220,9 @@ sync_popover_width(OrionAddressEntry* self)
     if (pill_width <= 76) {
         pill_width = 460;
     }
-    int target_outer_width = std::clamp(pill_width, 380, 560);
+    // Slightly wider than the search pill so long titles & URLs breathe comfortably,
+    // while keeping generous horizontal padding on both sides of the header/viewport.
+    int target_outer_width = std::clamp(pill_width + 72, 440, 620);
 
     // Constrain against the content-pane header bar width (not the full window including sidebar)
     // so the popover always has clean side padding on both left and right.

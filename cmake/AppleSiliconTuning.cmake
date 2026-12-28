@@ -33,10 +33,16 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$" AND CMAKE_CXX_COMPIL
 
     if(CIRRUS_PORTABLE_ARM64)
         set(CIRRUS_APPLE_SILICON_DETECTED OFF)
-        list(APPEND _cirrus_march_candidates "-march=armv8-a+crc")
-        # Runtime LSE atomic dispatch (2-4x faster atomics on Apple Silicon M1-M6 / A18 Pro)
-        # while remaining 100% compatible with baseline ARMv8.0 CPUs.
-        foreach(_extra_flag IN ITEMS "-moutline-atomics" "-fno-plt")
+        # Modern ARM64 desktop baseline (Apple Silicon M1-M6 / A18 Pro, Snapdragon X, RPi 5, RK3588):
+        # inline hardware LSE atomics, RCPC acquire loads, FP16, DotProd, and AES/SHA crypto,
+        # scheduled for Apple Silicon's wide out-of-order core with 16 KiB ELF segment alignment.
+        list(APPEND _cirrus_march_candidates
+            "-march=armv8.2-a+lse+fp16+rcpc+dotprod+crypto"
+            "-march=armv8-a+crc")
+        list(APPEND _cirrus_mtune_candidates
+            "-mtune=apple-m4" "-mtune=apple-m3" "-mtune=apple-m2" "-mtune=apple-m1"
+            "-mtune=neoverse-v2" "-mtune=neoverse-n2")
+        foreach(_extra_flag IN ITEMS "-fno-plt")
             string(REGEX REPLACE "[^A-Za-z0-9_]" "_" _evar "CIRRUS_HAS_${_extra_flag}")
             check_cxx_compiler_flag("${_extra_flag}" "${_evar}")
             if(${_evar})
@@ -51,41 +57,47 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$" AND CMAKE_CXX_COMPIL
                 "-march=armv8.6-a+fp16+rcpc+dotprod+crypto+bf16+i8mm"
                 "-march=armv8.5-a+fp16+rcpc+dotprod+crypto")
             list(APPEND _cirrus_mtune_candidates
-                "-mtune=apple-m4" "-mtune=apple-m3" "-mtune=apple-m2" "-mtune=apple-m1")
+                "-mtune=apple-m4" "-mtune=apple-m3" "-mtune=apple-m2" "-mtune=apple-m1"
+                "-mtune=neoverse-v2" "-mtune=neoverse-n2")
         elseif(_cirrus_dt_compat MATCHES "apple,(t8142|t6050|t6051)")
             set(CIRRUS_APPLE_SILICON_GEN "M5")
             list(APPEND _cirrus_march_candidates
                 "-march=armv8.6-a+fp16+rcpc+dotprod+crypto+bf16+i8mm"
                 "-march=armv8.5-a+fp16+rcpc+dotprod+crypto")
             list(APPEND _cirrus_mtune_candidates
-                "-mtune=apple-m4" "-mtune=apple-m3" "-mtune=apple-m2" "-mtune=apple-m1")
+                "-mtune=apple-m4" "-mtune=apple-m3" "-mtune=apple-m2" "-mtune=apple-m1"
+                "-mtune=neoverse-v2" "-mtune=neoverse-n2")
         elseif(_cirrus_dt_compat MATCHES "apple,(t8132|t8140|t6040|t6041)")
             set(CIRRUS_APPLE_SILICON_GEN "M4/A18")
             list(APPEND _cirrus_march_candidates
                 "-march=armv8.6-a+fp16+rcpc+dotprod+crypto+bf16+i8mm"
                 "-march=armv8.5-a+fp16+rcpc+dotprod+crypto")
             list(APPEND _cirrus_mtune_candidates
-                "-mtune=apple-m4" "-mtune=apple-m3" "-mtune=apple-m2" "-mtune=apple-m1")
+                "-mtune=apple-m4" "-mtune=apple-m3" "-mtune=apple-m2" "-mtune=apple-m1"
+                "-mtune=neoverse-v2" "-mtune=neoverse-n2")
         elseif(_cirrus_dt_compat MATCHES "apple,(t8122|t6030|t6031|t6034)")
             set(CIRRUS_APPLE_SILICON_GEN "M3")
             list(APPEND _cirrus_march_candidates
                 "-march=armv8.6-a+fp16+rcpc+dotprod+crypto+bf16+i8mm"
                 "-march=armv8.5-a+fp16+rcpc+dotprod+crypto")
             list(APPEND _cirrus_mtune_candidates
-                "-mtune=apple-m3" "-mtune=apple-m2" "-mtune=apple-m1")
+                "-mtune=apple-m3" "-mtune=apple-m2" "-mtune=apple-m1"
+                "-mtune=neoverse-v2" "-mtune=neoverse-n2")
         elseif(_cirrus_dt_compat MATCHES "apple,(t8112|t6020|t6021|t6022)")
             set(CIRRUS_APPLE_SILICON_GEN "M2")
             list(APPEND _cirrus_march_candidates
                 "-march=armv8.5-a+fp16+rcpc+dotprod+crypto+bf16+i8mm"
                 "-march=armv8.5-a+fp16+rcpc+dotprod+crypto")
             list(APPEND _cirrus_mtune_candidates
-                "-mtune=apple-m2" "-mtune=apple-m1")
+                "-mtune=apple-m2" "-mtune=apple-m1"
+                "-mtune=neoverse-v2" "-mtune=neoverse-n2")
         else()
             set(CIRRUS_APPLE_SILICON_GEN "M1+")
             list(APPEND _cirrus_march_candidates
                 "-march=armv8.5-a+fp16+rcpc+dotprod+crypto")
             list(APPEND _cirrus_mtune_candidates
-                "-mtune=apple-m1")
+                "-mtune=apple-m1"
+                "-mtune=neoverse-v2" "-mtune=neoverse-n2")
         endif()
     else()
         list(APPEND _cirrus_march_candidates

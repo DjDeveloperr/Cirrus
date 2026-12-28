@@ -146,6 +146,7 @@ test_tuning_plan_apple_silicon()
     assert(plan.malloc_trim_threshold_bytes == 128 * 1024);
     assert(plan.malloc_mmap_threshold_bytes == 128 * 1024);
     assert(plan.enable_skia_dynamic_msaa);
+    assert(plan.enable_skia_ddl);
     assert(plan.skia_gpu_painting_threads == 2);
     assert(plan.skia_cpu_painting_threads == 4);
     assert(plan.layers_tile_size == "512x512");

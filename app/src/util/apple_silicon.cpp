@@ -333,6 +333,7 @@ compute_tuning_plan(const Profile& profile) noexcept
             (profile.p_core_count > 0 && profile.p_core_count <= 2U);
 
         plan.enable_skia_dynamic_msaa = true;
+        plan.enable_skia_ddl = true;
         plan.skia_gpu_painting_threads = compact_uma ? 1 : 2;
         if (compact_uma) {
             plan.skia_cpu_painting_threads = 2;
@@ -563,6 +564,9 @@ apply_process_tuning(const Profile& profile) noexcept
     // 3. WebKit Skia / AGX TBDR GPU & Retina tile alignment (never override user env).
     if (plan.enable_skia_dynamic_msaa) {
         setenv("WEBKIT_SKIA_ENABLE_DYNAMIC_MSAA", "1", 0);
+    }
+    if (plan.enable_skia_ddl) {
+        setenv("WEBKIT_SKIA_ENABLE_DDL", "1", 0);
     }
     setenv_int_if_unset("WEBKIT_SKIA_GPU_PAINTING_THREADS", plan.skia_gpu_painting_threads);
     setenv_int_if_unset("WEBKIT_SKIA_CPU_PAINTING_THREADS", plan.skia_cpu_painting_threads);
