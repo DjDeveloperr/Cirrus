@@ -513,7 +513,7 @@ on_tab_secondary_released(GtkGestureClick* self, gint n_press, gdouble x, gdoubl
                 if (!row_strong) return;
                 GtkWidget* row = GTK_WIDGET(row_strong.get());
                 
-                GtkWidget* popover = gtk_popover_menu_new_from_model(G_MENU_MODEL(menu));
+                GtkWidget* popover = gtk_popover_menu_new_from_model_full(G_MENU_MODEL(menu), GTK_POPOVER_MENU_NESTED);
                 //g_object_unref(menu);
                 gtk_widget_set_parent(popover, row);
 

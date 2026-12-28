@@ -406,7 +406,9 @@ template $HeaderBar : Box {
                 valign: center;
 
                 Button new_tab_button {
-                  PopoverMenu new_tab_button_popover_menu {}
+                  PopoverMenu new_tab_button_popover_menu {
+                    flags: nested;
+                  }
                   name: "new-tab";
                   tooltip-text: _("New Tab");
                   icon-name: "sf-plus-symbolic";

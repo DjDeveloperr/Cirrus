@@ -2,6 +2,7 @@
 
 #include "main_menu.h"
 #include "app.h"
+#include "cirruskit/menu_hover_controller.h"
 #include "util/menu_util.h"
 #include "util/bookmarks_util.h"
 #include "window/profiles_icon_selection_box.h"
@@ -678,7 +679,7 @@ create_file_submenu_impl(CreateFileSubmenuImplQuery query)
 
             // this has to be called after the menu item that is using it is already present in the menu
             // otherwise the custom widget would not be visible
-            gtk_popover_menu_add_child(GTK_POPOVER_MENU(popover_menu), GTK_WIDGET(icon_selection), "profiles_icon_selection");
+            cirruskit::popover_menu_add_child_recursive(GTK_POPOVER_MENU(popover_menu), GTK_WIDGET(icon_selection), "profiles_icon_selection");
         });
     }
     {
@@ -1304,7 +1305,7 @@ main_menu_popover_show(GtkWidget* widget, gpointer user_data)
 
     GMenuModel* main_menu = main_window_create_main_menu(win, builder, popover_menu);
     gtk_popover_menu_set_menu_model(popover_menu, main_menu);
-    gtk_popover_menu_add_child(popover_menu, build_main_menu_zoom_row(win), "zoom");
+    cirruskit::popover_menu_add_child_recursive(popover_menu, build_main_menu_zoom_row(win), "zoom");
     disable_popover_stack_homogeneity(widget);
 }
 
@@ -1318,11 +1319,7 @@ main_window_setup_main_menu_button(MainWindow* win)
     GMenu* dummy = g_menu_new();
     defer([dummy]{ g_object_unref(dummy); });
 
-    // When GtkPopoverMenu flags are set to GTK_POPOVER_MENU_NESTED and the menu has submenus (ie., is really nested),
-    // it is possible to break its behavior for example:
-    // open the menu, left-click submenu entry and hold, drag the mouse of out the menu, release the button.
-    // It is possible that now the menu is visible but it cannot be closed by clicking outside of it.
-    GtkWidget* popover_menu = gtk_popover_menu_new_from_model_full(G_MENU_MODEL(dummy), GTK_POPOVER_MENU_SLIDING);
+    GtkWidget* popover_menu = gtk_popover_menu_new_from_model_full(G_MENU_MODEL(dummy), GTK_POPOVER_MENU_NESTED);
     gtk_popover_set_has_arrow(GTK_POPOVER(popover_menu), FALSE);
     gtk_popover_set_position(GTK_POPOVER(popover_menu), GTK_POS_BOTTOM);
     gtk_widget_set_halign(popover_menu, GTK_ALIGN_END);

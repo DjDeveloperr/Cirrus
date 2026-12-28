@@ -1442,7 +1442,7 @@ header_bar_setup_overflow_menu(HeaderBar* self)
     GMenu* dummy = g_menu_new();
     defer([dummy]{ g_object_unref(dummy); });
 
-    GtkWidget* popover_menu = gtk_popover_menu_new_from_model_full(G_MENU_MODEL(dummy), GTK_POPOVER_MENU_SLIDING);
+    GtkWidget* popover_menu = gtk_popover_menu_new_from_model_full(G_MENU_MODEL(dummy), GTK_POPOVER_MENU_NESTED);
     gtk_menu_button_set_popover(self->overflow_menu_button, popover_menu);
     
     // "activate" signal (on GtkMenuButton) does not work here, it is not emitted when the button is clicked
@@ -1516,7 +1516,7 @@ setup_context_menu_dynamic(
         // Clean the previous popover
         gtk_widget_unparent(GTK_WIDGET(*popover_out));
     }
-    GtkWidget* popover = gtk_popover_menu_new_from_model_full(G_MENU_MODEL(menu), GTK_POPOVER_MENU_SLIDING);
+    GtkWidget* popover = gtk_popover_menu_new_from_model_full(G_MENU_MODEL(menu), GTK_POPOVER_MENU_NESTED);
     gtk_widget_set_parent(popover, GTK_WIDGET(win));
     *popover_out = GTK_POPOVER_MENU(popover);
 }

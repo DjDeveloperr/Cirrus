@@ -279,6 +279,7 @@ add_executable(${APPLICATION_COMMAND}
   src/cirruskit/cirrus_spring.cpp
   src/cirruskit/cirrus_kit.cpp
   src/cirruskit/cirrus_controls.cpp
+  src/cirruskit/menu_hover_controller.cpp
   src/util/gtk_egl_compat.cpp
   src/window/task_manager_dialog.cpp
 )
@@ -756,6 +757,7 @@ if(DEW_BUILD_TESTS)
     add_executable(cirruskit_tests
         tests/cirruskit_tests.cpp
         src/cirruskit/cirrus_spring.cpp
+        src/cirruskit/menu_hover_controller.cpp
     )
     target_include_directories(cirruskit_tests PRIVATE src)
     set_property(TARGET cirruskit_tests PROPERTY CXX_STANDARD 20)

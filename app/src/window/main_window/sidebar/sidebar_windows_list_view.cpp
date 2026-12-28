@@ -34,7 +34,7 @@ window_item_factory_setup(GtkSignalListItemFactory* factory, GtkListItem* list_i
     {
         // popover menu
         // must be last child of the GtkBox root (referenced in code using gtk_widget_get_last_child)
-        GtkWidget* popover_menu = gtk_popover_menu_new_from_model(NULL);
+        GtkWidget* popover_menu = gtk_popover_menu_new_from_model_full(NULL, GTK_POPOVER_MENU_NESTED);
         gtk_box_append(GTK_BOX(row), popover_menu);
     }
 }

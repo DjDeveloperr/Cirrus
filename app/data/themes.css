@@ -4320,6 +4320,7 @@ popover.menu listview > row,
 
 #main-window.orion-dark popover.menu modelbutton:hover,
 #main-window.orion-dark popover.menu modelbutton:selected,
+#main-window.orion-dark popover.menu modelbutton.cirrus-submenu-open,
 #main-window.orion-dark popover.orion-autofill-popover modelbutton:hover,
 #main-window.orion-dark popover.orion-autofill-popover modelbutton:selected {
   background-color: rgba(255, 255, 255, 0.13);
@@ -4328,10 +4329,18 @@ popover.menu listview > row,
 
 #main-window:not(.orion-dark) popover.menu modelbutton:hover,
 #main-window:not(.orion-dark) popover.menu modelbutton:selected,
+#main-window:not(.orion-dark) popover.menu modelbutton.cirrus-submenu-open,
 #main-window:not(.orion-dark) popover.orion-autofill-popover modelbutton:hover,
 #main-window:not(.orion-dark) popover.orion-autofill-popover modelbutton:selected {
   background-color: rgba(0, 0, 0, 0.08);
   color: #111114;
+}
+
+/* While gliding diagonally through the safe-triangle hover zone toward an open submenu,
+ * suppress transient sibling hover highlight so only the active submenu parent stays lit. */
+popover.menu.cirrus-triangle-lock modelbutton:not(.cirrus-submenu-open):hover,
+#main-window popover.menu.cirrus-triangle-lock modelbutton:not(.cirrus-submenu-open):hover {
+  background-color: transparent;
 }
 
 popover.menu separator,

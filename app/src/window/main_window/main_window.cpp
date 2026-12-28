@@ -54,6 +54,7 @@
 #include "window/main_window/sidebar/reading_list_toggle_group.h"
 #include "window/main_window/sidebar/sidebar.h"
 #include "cirruskit/cirrus_kit.h"
+#include "cirruskit/menu_hover_controller.h"
 #include "window/main_window/js_sidebar/js_sidebar.h"
 #include "window/search_recommendations.h"
 #include "window/window_list_box.h"
@@ -797,8 +798,7 @@ static void
 setup_context_menu(GtkBuilder* builder, MainWindow* win, GtkPopoverMenu** popover_out, const char* object_name)
 {
 	GMenuModel* context_menu = G_MENU_MODEL(gtk_builder_get_object(builder, object_name));
-    //Needs to be sliding to properly show custom widgets
-	GtkWidget* popover = gtk_popover_menu_new_from_model_full(context_menu, GTK_POPOVER_MENU_SLIDING);
+	GtkWidget* popover = gtk_popover_menu_new_from_model_full(context_menu, GTK_POPOVER_MENU_NESTED);
 	gtk_widget_set_parent(popover, GTK_WIDGET(win));
 	*popover_out = GTK_POPOVER_MENU(popover);
 }
@@ -853,7 +853,7 @@ show_address_bar_context_menu(
     }
 
     GtkWidget* popover = gtk_popover_menu_new_from_model_full(
-        G_MENU_MODEL(menu), GTK_POPOVER_MENU_SLIDING);
+        G_MENU_MODEL(menu), GTK_POPOVER_MENU_NESTED);
     gtk_widget_set_parent(popover, GTK_WIDGET(win));
 
     *popover_out = GTK_POPOVER_MENU(popover);
@@ -941,7 +941,7 @@ on_profiles_button_released(GtkWidget* parent, gint n_press, gdouble x, gdouble 
         ProfilesIconSelectionBox* icon_selection = profiles_icon_selection_box_new();
 
         g_signal_connect(icon_selection, "map", G_CALLBACK(on_profiles_button_icon_selection_box_map), win);
-        gtk_popover_menu_add_child(
+        cirruskit::popover_menu_add_child_recursive(
             win->profiles_button_popover, GTK_WIDGET(icon_selection), "profiles_icon_selection"
         );
 
@@ -6179,6 +6179,7 @@ main_window_class_init(MainWindowClass* klass)
 	gtk_style_context_add_provider_for_display(display, GTK_STYLE_PROVIDER(provider), GTK_STYLE_PROVIDER_PRIORITY_USER);
     g_object_unref(provider);
     cirruskit::install_ui_scale_css_provider();
+    cirruskit::install_menu_hover_controller();
 
     gtk_widget_class_bind_template_child(widget_class, MainWindow, header_bar);
     gtk_widget_class_bind_template_child(widget_class, MainWindow, bookmarks_bar);

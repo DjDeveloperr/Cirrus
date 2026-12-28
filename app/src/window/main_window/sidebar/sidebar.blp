@@ -371,7 +371,9 @@ template $Sidebar: Box {
                         }
                       }
                     }
-                    PopoverMenu context_menu {}
+                    PopoverMenu context_menu {
+                      flags: nested;
+                    }
                     EventControllerMotion {
                       enter => $on_tab_event_controller_motion_enter(template);
                       leave => $gtk_popover_popdown(tab_preview);
@@ -610,7 +612,9 @@ template $Sidebar: Box {
                         }
                       }
                       //please do not place any widgets after this PopoverMenu unless also modifying tab_list_item_right_click_cb() to accomodate
-                      PopoverMenu context_menu {}
+                      PopoverMenu context_menu {
+                        flags: nested;
+                      }
                       EventControllerMotion {
                         enter => $on_tab_event_controller_motion_enter(template);
                         leave => $gtk_popover_popdown(tab_preview);
@@ -646,7 +650,8 @@ template $Sidebar: Box {
                 }
               }
 
-              PopoverMenu tabs_list_view_popover_menu {          
+              PopoverMenu tabs_list_view_popover_menu {
+                flags: nested;
               }
             }
             DropTarget {
@@ -675,6 +680,7 @@ template $Sidebar: Box {
                 hexpand: true;
               }
               PopoverMenu new_tab_button_popover_menu {
+                flags: nested;
               }
             }
             GestureClick {
