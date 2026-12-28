@@ -245,7 +245,7 @@ jobs:
           cat > release-notes.md <<EOF
           ## Cirrus ${version} (Pre-Release)
 
-          Native macOS Tahoe Liquid Glass WebKit browser for Linux (**x86_64** & **arm64**).
+          Native Liquid Glass WebKit browser for Linux (**x86_64** & **arm64**).
 
           ### Downloads
           - **Flatpak (recommended for most Linux distros):**

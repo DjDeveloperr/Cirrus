@@ -3005,9 +3005,14 @@ create_memory_pressure_settings(bool is_network_process)
     const auto& apple = cirrus::apple_silicon::detect_profile();
     const uint64_t total_mb = apple.total_ram_mb > 0 ? apple.total_ram_mb : detect_total_ram_mb();
 
+    const bool compact_apple_uma =
+        apple.is_apple_silicon && total_mb > 0 && total_mb <= 8ULL * 1024ULL;
+
     guint limit_mb = 768U;
     if (is_network_process) {
-        if (total_mb > 0 && total_mb <= 8ULL * 1024ULL) {
+        if (compact_apple_uma) {
+            limit_mb = 160U;
+        } else if (total_mb > 0 && total_mb <= 8ULL * 1024ULL) {
             limit_mb = 192U;
         } else if (total_mb == 0 || total_mb <= 16ULL * 1024ULL ||
                    (apple.is_apple_silicon && total_mb <= 24ULL * 1024ULL)) {
@@ -3017,8 +3022,11 @@ create_memory_pressure_settings(bool is_network_process)
         }
     } else {
         // Tight per-WebProcess budgets so idle JS/image caches are reclaimed early:
-        // 512 MiB (<= 8 GiB RAM), 768 MiB (<= 16 GiB or Apple Silicon UMA <= 24 GiB), 1024 MiB (> 16 GiB).
-        if (total_mb > 0 && total_mb <= 8ULL * 1024ULL) {
+        // 448 MiB (<= 8 GiB Apple Silicon UMA), 512 MiB (<= 8 GiB RAM),
+        // 768 MiB (<= 16 GiB or Apple Silicon UMA <= 24 GiB), 1024 MiB (> 16 GiB).
+        if (compact_apple_uma) {
+            limit_mb = 448U;
+        } else if (total_mb > 0 && total_mb <= 8ULL * 1024ULL) {
             limit_mb = 512U;
         } else if (total_mb == 0 || total_mb <= 16ULL * 1024ULL ||
                    (apple.is_apple_silicon && total_mb <= 24ULL * 1024ULL)) {
@@ -3040,8 +3048,8 @@ create_memory_pressure_settings(bool is_network_process)
     webkit_memory_pressure_settings_set_conservative_threshold(settings.get(), conservative_threshold);
     // Reclaim runaway leaking processes before they trigger a system-wide desktop OOM kill.
     webkit_memory_pressure_settings_set_kill_threshold(settings.get(), kill_threshold);
-    // 60s poll interval halves PressureMonitor wakeups across every WebKit process.
-    webkit_memory_pressure_settings_set_poll_interval(settings.get(), 60.0);
+    // 30s poll on <= 8 GiB UMA (faster reclaim without swap); 60s on >= 16 GiB to halve wakeups.
+    webkit_memory_pressure_settings_set_poll_interval(settings.get(), compact_apple_uma ? 30.0 : 60.0);
     return settings;
 }
 

@@ -24,6 +24,17 @@ test_parse_compatible_socs()
     }
 
     {
+        // M6 Pro (t6060)
+        const std::string blob = std::string("apple,j814s\0apple,t6060\0apple,arm-platform\0", 43);
+        Profile p{};
+        parse_compatible_blob(blob, p);
+        assert(p.is_apple_silicon);
+        assert(p.generation == Generation::M6);
+        assert(p.soc_compatible == "apple,t6060");
+        assert(p.chip_label == "M6 Pro");
+    }
+
+    {
         // A18 Pro (J700 / t8140)
         const std::string blob = std::string("apple,j700\0apple,t8140\0apple,arm-platform\0", 41);
         Profile p{};
@@ -82,14 +93,19 @@ test_classify_asymmetric_cores()
         p.soc_compatible = "apple,t8140";
         p.chip_label = "A18 Pro";
         p.page_size_bytes = 16384;
+        p.total_ram_mb = 8192;
         classify_cpu_capacities(caps, p);
         assert(p.has_asymmetric_cores());
         assert(p.p_core_count == 2);
         assert(p.e_core_count == 4);
         assert(p.e_core_max_capacity == 426);
         const RuntimeTuningPlan plan = compute_tuning_plan(p);
-        assert(plan.jsc_dfg_threads == 2);
-        assert(plan.skia_cpu_painting_threads == 4);
+        assert(plan.skia_gpu_painting_threads == 1);
+        assert(plan.skia_cpu_painting_threads == 2);
+        assert(plan.jsc_dfg_threads == 1);
+        assert(plan.jsc_ftl_threads == 1);
+        assert(plan.jsc_wasm_threads == 2);
+        assert(plan.jsc_gc_markers == 2);
         assert(plan.background_uclamp_max == 426);
     }
 

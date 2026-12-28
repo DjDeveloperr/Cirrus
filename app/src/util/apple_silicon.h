@@ -16,6 +16,7 @@ enum class Generation {
     M3,
     M4,
     M5,
+    M6,
 };
 
 struct Profile {

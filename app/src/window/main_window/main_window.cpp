@@ -5616,17 +5616,40 @@ main_window_apply_webview_bar_background(MainWindow* self, WebKitWebView* webvie
 }
 #endif
 
-static gboolean
-key_pressed_cb(GtkEventControllerKey* controller, guint keyval, guint keycode, GdkModifierType state, gpointer user_data)
+static bool
+widget_is_editable_or_overlay_input(GtkWidget* widget)
 {
+    for (GtkWidget* w = widget; w != nullptr; w = gtk_widget_get_parent(w)) {
+        if (GTK_IS_EDITABLE(w) || GTK_IS_TEXT(w) || GTK_IS_TEXT_VIEW(w) ||
+            GTK_IS_POPOVER(w) || ADW_IS_DIALOG(w)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool
+tab_content_is_empty_start_page(OrionWebviewTabContent* content)
+{
+    if (!content) return false;
+    std::string uri = orion_webview_tab_content_get_uri(content).to_string();
+    return uri.empty() ||
+           uri == "about:blank" ||
+           uri == "orion://newtab" ||
+           uri == "orion://newtab/";
+}
+
+static gboolean
+key_pressed_cb(GtkEventControllerKey* controller, guint keyval, guint /*keycode*/, GdkModifierType state, gpointer /*user_data*/)
+{
+    GtkWidget* widget = gtk_event_controller_get_widget(GTK_EVENT_CONTROLLER(controller));
+    MainWindow* win = orion::gtk::get_root_main_window(widget);
+    if (!win) {
+        return FALSE;
+    }
+
     if (keyval == GDK_KEY_Escape) {
         orion::log_verbose("orion_webkit_webview: escape key pressed");
-        GtkWidget* widget = gtk_event_controller_get_widget(GTK_EVENT_CONTROLLER(controller));
-        MainWindow* win = orion::gtk::get_root_main_window(widget);
-        if (!win) {
-            orion::log_warning("key_pressed_cb: could not find root main window for widget %p", widget);
-            return FALSE;
-        }
         if (win->webkit_fullscreen) {
             // Leave webkit fullscreen
             OrionWebviewTabContent* content = main_window_get_current_tab_content(win);
@@ -5636,8 +5659,47 @@ key_pressed_cb(GtkEventControllerKey* controller, guint keyval, guint keycode, G
             orion_webkit_webview_leave_webkit_fullscreen(ORION_WEBKIT_WEBVIEW(webview));
 #endif
         }
+        return FALSE;
     }
-    return FALSE; // always propagate the event further
+
+    // Type-to-focus on empty / Start Page tabs: if no text field, popover, dialog, or
+    // command bar is active and the user starts typing a printable character, automatically
+    // focus the address bar and insert that character.
+    const GdkModifierType shortcut_mods = static_cast<GdkModifierType>(
+        GDK_CONTROL_MASK | GDK_ALT_MASK | GDK_SUPER_MASK | GDK_META_MASK | GDK_HYPER_MASK);
+    if ((state & shortcut_mods) != 0 || win->webkit_fullscreen || main_window_is_command_bar_open(win)) {
+        return FALSE;
+    }
+
+    gunichar ch = gdk_keyval_to_unicode(keyval);
+    if (ch == 0 || !g_unichar_isgraph(ch)) {
+        return FALSE;
+    }
+
+    GtkWidget* focus = gtk_window_get_focus(GTK_WINDOW(win));
+    if (widget_is_editable_or_overlay_input(focus)) {
+        return FALSE;
+    }
+
+    OrionWebviewTabContent* content = main_window_get_current_tab_content(win);
+    if (!tab_content_is_empty_start_page(content)) {
+        return FALSE;
+    }
+
+    GtkEntry* address_entry = win->header_bar ? header_bar_get_address_entry(win->header_bar) : nullptr;
+    if (!address_entry || !ORION_IS_ADDRESS_ENTRY(address_entry) ||
+        !gtk_widget_get_mapped(GTK_WIDGET(address_entry))) {
+        return FALSE;
+    }
+
+    char utf8[8] = {};
+    int len = g_unichar_to_utf8(ch, utf8);
+    if (len <= 0) {
+        return FALSE;
+    }
+    utf8[len] = '\0';
+    orion_address_entry_focus_and_type(ORION_ADDRESS_ENTRY(address_entry), utf8);
+    return TRUE;
 }
 
 // profile_id and window_id of main window are already set here, but

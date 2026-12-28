@@ -1210,25 +1210,39 @@ sync_popover_width(OrionAddressEntry* self)
 {
     if (!self->omnibox_list) return;
     // Measure the outer address_entry_overlay pill width (padding: 0), NOT #address-entry's
-    // padded content box (which is 76px narrower), and make the omnibox results box generously
-    // wider than the URL pill so long titles & URLs have room to breathe.
+    // padded content box (which is 76px narrower). Keep the results popover tightly proportional
+    // to the search box with generous breathing room on both sides of the header/viewport.
     GtkWidget* pill = gtk_widget_get_parent(GTK_WIDGET(self));
     int pill_width = pill ? gtk_widget_get_width(pill) : 0;
     if (pill_width <= 0) {
         pill_width = gtk_widget_get_width(GTK_WIDGET(self)) + 76;
     }
     if (pill_width <= 76) {
-        pill_width = 580;
+        pill_width = 460;
     }
-    int target_outer_width = std::max(pill_width + 120, 740);
-    if (GtkRoot* root = gtk_widget_get_root(GTK_WIDGET(self)); root && GTK_IS_WIDGET(root)) {
-        int win_width = gtk_widget_get_width(GTK_WIDGET(root));
-        if (win_width > 360) {
-            target_outer_width = std::min(target_outer_width, win_width - 48);
+    int target_outer_width = std::clamp(pill_width, 380, 560);
+
+    // Constrain against the content-pane header bar width (not the full window including sidebar)
+    // so the popover always has clean side padding on both left and right.
+    int container_width = 0;
+    for (GtkWidget* p = gtk_widget_get_parent(GTK_WIDGET(self)); p != nullptr; p = gtk_widget_get_parent(p)) {
+        const char* name = gtk_widget_get_name(p);
+        if (name && (std::strcmp(name, "header-bar-box") == 0 || std::strcmp(name, "header-bar") == 0)) {
+            container_width = gtk_widget_get_width(p);
+            if (container_width > 0) break;
         }
     }
-    // Subtract CirrusGlassCard horizontal padding (2 * 6px = 12px).
-    int list_width = std::max(target_outer_width - 12, 320);
+    if (container_width <= 0) {
+        if (GtkRoot* root = gtk_widget_get_root(GTK_WIDGET(self)); root && GTK_IS_WIDGET(root)) {
+            container_width = gtk_widget_get_width(GTK_WIDGET(root));
+        }
+    }
+    if (container_width > 360) {
+        target_outer_width = std::min(target_outer_width, container_width - 56);
+    }
+
+    // Subtract CirrusGlassCard horizontal padding (2 * 8px = 16px).
+    int list_width = std::max(target_outer_width - 16, 300);
     gtk_widget_set_size_request(GTK_WIDGET(self->omnibox_list), list_width, -1);
     if (self->omnibox_clamp) {
         adw_clamp_set_maximum_size(self->omnibox_clamp, list_width);
@@ -1525,8 +1539,8 @@ build_omnibox_row(const OmniboxSuggestion& item)
     GtkWidget* hbox = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
     gtk_widget_set_margin_start(hbox, 10);
     gtk_widget_set_margin_end(hbox, 10);
-    gtk_widget_set_margin_top(hbox, item.subtitle.empty() ? 7 : 6);
-    gtk_widget_set_margin_bottom(hbox, item.subtitle.empty() ? 7 : 6);
+    gtk_widget_set_margin_top(hbox, item.subtitle.empty() ? 5 : 6);
+    gtk_widget_set_margin_bottom(hbox, item.subtitle.empty() ? 5 : 6);
     gtk_widget_set_valign(hbox, GTK_ALIGN_CENTER);
 
     GtkWidget* icon = gtk_image_new_from_icon_name(icon_name_for_item(item.kind));
@@ -2384,7 +2398,9 @@ static void
 select_all_when_focused(gpointer data)
 {
     OrionAddressEntry* self = ORION_ADDRESS_ENTRY(data);
-    if (self->focus_within && gtk_entry_get_text_length(GTK_ENTRY(self)) > 0) {
+    if (self->focus_within &&
+        (!self->state || !self->state->user_is_editing) &&
+        gtk_entry_get_text_length(GTK_ENTRY(self)) > 0) {
         gtk_editable_select_region(GTK_EDITABLE(self), 0, -1);
     }
     queue_titlebar_glass_redraw(self);
@@ -2408,9 +2424,10 @@ on_focus_enter(GtkEventControllerFocus* /*controller*/, OrionAddressEntry* self)
         restore_full_url_for_focus(self);
     }
 
-    // If focus was entered via keyboard (Ctrl+L, New Tab, etc.) rather than a pointer click,
-    // immediately select all text so Ctrl+C copies the full URL and typing replaces it cleanly.
-    if (!self->state || !self->state->pointer_pressed_inside) {
+    // If focus was entered via keyboard (Ctrl+L, New Tab, etc.) rather than a pointer click
+    // or immediate type-to-focus, select all text so Ctrl+C copies the full URL and typing
+    // replaces it cleanly.
+    if (!self->state || (!self->state->pointer_pressed_inside && !self->state->user_is_editing)) {
         g_idle_add_once(select_all_when_focused, g_object_ref(self));
     }
 }
@@ -2700,6 +2717,30 @@ orion_address_entry_focus_and_select(OrionAddressEntry* self)
     if (gtk_entry_get_text_length(GTK_ENTRY(self)) > 0) {
         gtk_editable_select_region(GTK_EDITABLE(self), 0, -1);
     }
+}
+
+void
+orion_address_entry_focus_and_type(OrionAddressEntry* self, const char* utf8_text)
+{
+    g_return_if_fail(ORION_IS_ADDRESS_ENTRY(self));
+    if (!utf8_text || utf8_text[0] == '\0') {
+        orion_address_entry_focus_and_select(self);
+        return;
+    }
+    if (self->state) {
+        self->state->pointer_pressed_inside = false;
+        self->state->select_all_on_release = false;
+        self->state->restored_full_url_on_focus = true;
+        self->state->user_is_editing = true;
+        self->state->last_typed_text.clear();
+        self->state->raw_typed_text.clear();
+        self->state->active_display_text.clear();
+    }
+    set_entry_text_silently(self, "");
+    gtk_widget_grab_focus(GTK_WIDGET(self));
+    int pos = 0;
+    gtk_editable_insert_text(GTK_EDITABLE(self), utf8_text, -1, &pos);
+    gtk_editable_set_position(GTK_EDITABLE(self), pos);
 }
 
 void
@@ -3129,7 +3170,7 @@ orion_address_entry_init(OrionAddressEntry* self)
     self->omnibox_popover = GTK_POPOVER(gtk_popover_new());
     gtk_popover_set_has_arrow(self->omnibox_popover, FALSE);
     gtk_popover_set_position(self->omnibox_popover, GTK_POS_BOTTOM);
-    gtk_popover_set_offset(self->omnibox_popover, 0, 4);
+    gtk_popover_set_offset(self->omnibox_popover, 0, 10);
     gtk_popover_set_autohide(self->omnibox_popover, FALSE);
     gtk_widget_set_focusable(GTK_WIDGET(self->omnibox_popover), FALSE);
     gtk_widget_add_css_class(GTK_WIDGET(self->omnibox_popover), "cirrus-popover");
@@ -3145,15 +3186,15 @@ orion_address_entry_init(OrionAddressEntry* self)
 
     self->omnibox_clamp = ADW_CLAMP(adw_clamp_new());
     adw_clamp_set_unit(self->omnibox_clamp, ADW_LENGTH_UNIT_PX);
-    adw_clamp_set_maximum_size(self->omnibox_clamp, 480);
-    adw_clamp_set_tightening_threshold(self->omnibox_clamp, 480);
+    adw_clamp_set_maximum_size(self->omnibox_clamp, 460);
+    adw_clamp_set_tightening_threshold(self->omnibox_clamp, 460);
     adw_clamp_set_child(self->omnibox_clamp, GTK_WIDGET(self->omnibox_list));
     gtk_widget_set_focusable(GTK_WIDGET(self->omnibox_clamp), FALSE);
     gtk_widget_set_overflow(GTK_WIDGET(self->omnibox_clamp), GTK_OVERFLOW_HIDDEN);
 
-    GtkWidget* glass_card = cirrus_glass_card_new(CK_CARD_POPOVER, 16.0f);
+    GtkWidget* glass_card = cirrus_glass_card_new(CK_CARD_POPOVER, 14.0f);
     gtk_widget_set_focusable(glass_card, FALSE);
-    cirrus_glass_card_set_padding(CIRRUS_GLASS_CARD(glass_card), 6, 6, 6, 6);
+    cirrus_glass_card_set_padding(CIRRUS_GLASS_CARD(glass_card), 7, 7, 8, 8);
     cirrus_glass_card_set_child(CIRRUS_GLASS_CARD(glass_card), GTK_WIDGET(self->omnibox_clamp));
     self->omnibox_glass_card = CIRRUS_GLASS_CARD(glass_card);
 

@@ -22,4 +22,5 @@ G_END_DECLS
 
 OrionAddressEntry* orion_address_entry_new(void);
 void orion_address_entry_focus_and_select(OrionAddressEntry* self);
+void orion_address_entry_focus_and_type(OrionAddressEntry* self, const char* utf8_text);
 void orion_address_entry_refresh_cache(OrionAddressEntry* self);

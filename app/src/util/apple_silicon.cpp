@@ -127,6 +127,10 @@ constexpr SocDescriptor kKnownSocs[] = {
     { "apple,t8142", Generation::M5, "M5" },
     { "apple,t6050", Generation::M5, "M5 Pro" },
     { "apple,t6051", Generation::M5, "M5 Max" },
+    // M6 family
+    { "apple,t8152", Generation::M6, "M6" },
+    { "apple,t6060", Generation::M6, "M6 Pro" },
+    { "apple,t6061", Generation::M6, "M6 Max" },
 };
 
 void
@@ -319,14 +323,24 @@ compute_tuning_plan(const Profile& profile) noexcept
     }
 
     if (profile.is_apple_silicon) {
-        // 2. Apple AGX TBDR GPU + Skia:
+        // 2. Apple AGX / Aurora TBDR GPU + Skia:
         //    Dynamic MSAA resolves in on-chip TBDR tile memory with minimal LPDDR5X bandwidth.
         //    512x512 RGBA8 tiles = 1 MiB = exact 64 x 16 KiB pages for Retina HiDPI.
+        //    On compact 2P+4E / 8 GiB UMA chips (e.g. A18 Pro, base 8 GiB M-series), avoid
+        //    oversubscribing the 2 P-cores or single AGX command queue per process.
+        const bool compact_uma =
+            (profile.total_ram_mb > 0 && profile.total_ram_mb <= 8ULL * 1024ULL) ||
+            (profile.p_core_count > 0 && profile.p_core_count <= 2U);
+
         plan.enable_skia_dynamic_msaa = true;
-        plan.skia_gpu_painting_threads = 2;
-        const uint32_t cpu_paint_basis =
-            profile.e_core_count > 0 ? profile.e_core_count : std::max<uint32_t>(2U, profile.total_cpus / 2U);
-        plan.skia_cpu_painting_threads = static_cast<int>(std::clamp<uint32_t>(cpu_paint_basis, 2U, 4U));
+        plan.skia_gpu_painting_threads = compact_uma ? 1 : 2;
+        if (compact_uma) {
+            plan.skia_cpu_painting_threads = 2;
+        } else {
+            const uint32_t cpu_paint_basis =
+                profile.e_core_count > 0 ? profile.e_core_count : std::max<uint32_t>(2U, profile.total_cpus / 2U);
+            plan.skia_cpu_painting_threads = static_cast<int>(std::clamp<uint32_t>(cpu_paint_basis, 2U, 4U));
+        }
         plan.layers_tile_size = "512x512";
 
         // 3. Apple Media Engine (V4L2 stateless/stateful HW decode/encode) + Playbin3:
@@ -334,13 +348,20 @@ compute_tuning_plan(const Profile& profile) noexcept
         plan.gst_plugin_feature_rank = kV4l2HardwareCodecRanks;
 
         // 4. JavaScriptCore P-core/E-core compiler & GC thread budgeting + 16 KiB W^X sharing:
-        const uint32_t p_basis =
-            profile.p_core_count > 0 ? profile.p_core_count : std::max<uint32_t>(4U, profile.total_cpus / 2U);
-        const int compiler_threads = static_cast<int>(std::clamp<uint32_t>(p_basis / 2U, 2U, 4U));
-        plan.jsc_dfg_threads = compiler_threads;
-        plan.jsc_ftl_threads = compiler_threads;
-        plan.jsc_wasm_threads = compiler_threads;
-        plan.jsc_gc_markers = compiler_threads;
+        if (compact_uma) {
+            plan.jsc_dfg_threads = 1;
+            plan.jsc_ftl_threads = 1;
+            plan.jsc_wasm_threads = 2;
+            plan.jsc_gc_markers = 2;
+        } else {
+            const uint32_t p_basis =
+                profile.p_core_count > 0 ? profile.p_core_count : std::max<uint32_t>(4U, profile.total_cpus / 2U);
+            const int compiler_threads = static_cast<int>(std::clamp<uint32_t>(p_basis / 2U, 2U, 4U));
+            plan.jsc_dfg_threads = compiler_threads;
+            plan.jsc_ftl_threads = compiler_threads;
+            plan.jsc_wasm_threads = compiler_threads;
+            plan.jsc_gc_markers = compiler_threads;
+        }
         plan.jsc_wasm_fast_memory = true;
         plan.jsc_wasm_simd = true;
         plan.jsc_baseline_jit_code_sharing = true;
@@ -483,11 +504,14 @@ detect_profile() noexcept
         if (path_exists("/sys/bus/platform/drivers/asahi") ||
             path_exists("/sys/module/asahi") ||
             path_exists("/sys/module/apple_agx") ||
-            path_exists("/sys/bus/platform/drivers/apple-agx")) {
+            path_exists("/sys/bus/platform/drivers/apple-agx") ||
+            path_exists("/sys/bus/platform/drivers/aurora") ||
+            path_exists("/sys/bus/platform/drivers/drm_aurora") ||
+            path_exists("/sys/module/aurora")) {
             p.has_apple_agx = true;
             p.is_apple_silicon = true;
         } else if (p.is_apple_silicon) {
-            // Every Apple Silicon Linux system uses AGX UMA graphics.
+            // Every Apple Silicon Linux system uses AGX/Aurora UMA graphics.
             p.has_apple_agx = true;
         }
 
@@ -518,7 +542,25 @@ apply_process_tuning(const Profile& profile) noexcept
     }
 #endif
 
-    // 2. WebKit Skia / AGX TBDR GPU & Retina tile alignment (never override user env).
+    // 2. Apple Silicon Vulkan ICD pinning & Mesa AGX/Aurora shader cache discipline.
+    //    Avoids loading dead PCI Vulkan ICDs (intel/radeon/nouveau) in every GTK/WebKit process.
+    if (profile.is_apple_silicon) {
+        if (!std::getenv("VK_DRIVER_FILES") && !std::getenv("VK_ICD_FILENAMES")) {
+            constexpr const char* kAppleVulkanIcds[] = {
+                "/usr/share/vulkan/icd.d/aurora_icd.aarch64.json",
+                "/usr/share/vulkan/icd.d/asahi_icd.aarch64.json",
+            };
+            for (const char* icd : kAppleVulkanIcds) {
+                if (path_exists(icd)) {
+                    setenv("VK_DRIVER_FILES", icd, 0);
+                    break;
+                }
+            }
+        }
+        setenv("MESA_SHADER_CACHE_MAX_SIZE", "256M", 0);
+    }
+
+    // 3. WebKit Skia / AGX TBDR GPU & Retina tile alignment (never override user env).
     if (plan.enable_skia_dynamic_msaa) {
         setenv("WEBKIT_SKIA_ENABLE_DYNAMIC_MSAA", "1", 0);
     }

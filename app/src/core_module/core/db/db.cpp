@@ -8,6 +8,7 @@
 
 #ifndef _WIN32
 #include <sys/stat.h>
+#include <unistd.h>
 #endif
 
 #define ENABLE_SQL_LOG 0
@@ -68,6 +69,13 @@ Db::open(const std::string& path, int flags)
     VERIFY(exec("PRAGMA foreign_keys = ON;"));    // enables foreign keys (they are disabled by default)
 
     if (m_path != ":memory:") {
+#ifndef _WIN32
+        const long page_sz = sysconf(_SC_PAGESIZE);
+        if (page_sz >= 16384 && (m_flags & SQLITE_OPEN_READONLY) == 0) {
+            // Align newly created DBs to 16 KiB Apple Silicon hardware pages (no-op on existing DBs).
+            (void)exec("PRAGMA page_size = 16384;");
+        }
+#endif
         VERIFY(exec("PRAGMA journal_mode = WAL;"));
 #ifndef _WIN32
         restrict_db_file_permissions(m_path);
@@ -79,8 +87,15 @@ Db::open(const std::string& path, int flags)
         // WAL + NORMAL is crash-safe and avoids per-commit fsync() stalls on NVMe/SSD.
         VERIFY(exec("PRAGMA synchronous = NORMAL;"));
         VERIFY(exec("PRAGMA busy_timeout = 5000;"));
-        // 64 MB mmap enables zero-copy reads (great on 16KB-page ARM64 Linux).
+        // Zero-copy mmap reads: 32 MB on <= 8 GiB UMA hosts, 64 MB otherwise.
+#ifndef _WIN32
+        const long phys_pages = sysconf(_SC_PHYS_PAGES);
+        const bool compact_ram = (page_sz > 0 && phys_pages > 0 &&
+            (static_cast<uint64_t>(phys_pages) * static_cast<uint64_t>(page_sz)) <= 8ULL * 1024ULL * 1024ULL * 1024ULL);
+        (void)exec(compact_ram ? "PRAGMA mmap_size = 33554432;" : "PRAGMA mmap_size = 67108864;");
+#else
         (void)exec("PRAGMA mmap_size = 67108864;");
+#endif
     }
 
     VERIFY(exec("PRAGMA temp_store = MEMORY;"));  // faster temp tables (used for sorting, etc.), uses RAM

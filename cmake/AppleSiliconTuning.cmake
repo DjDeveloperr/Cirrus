@@ -34,17 +34,33 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$" AND CMAKE_CXX_COMPIL
     if(CIRRUS_PORTABLE_ARM64)
         set(CIRRUS_APPLE_SILICON_DETECTED OFF)
         list(APPEND _cirrus_march_candidates "-march=armv8-a+crc")
-        list(APPEND CIRRUS_ARM64_LINK_FLAGS "-Wl,-z,max-page-size=16384")
+        # Runtime LSE atomic dispatch (2-4x faster atomics on Apple Silicon M1-M6 / A18 Pro)
+        # while remaining 100% compatible with baseline ARMv8.0 CPUs.
+        foreach(_extra_flag IN ITEMS "-moutline-atomics" "-fno-plt")
+            string(REGEX REPLACE "[^A-Za-z0-9_]" "_" _evar "CIRRUS_HAS_${_extra_flag}")
+            check_cxx_compiler_flag("${_extra_flag}" "${_evar}")
+            if(${_evar})
+                list(APPEND CIRRUS_ARM64_COMPILE_FLAGS "${_extra_flag}")
+            endif()
+        endforeach()
+        list(APPEND CIRRUS_ARM64_LINK_FLAGS "-Wl,-z,max-page-size=16384,-z,common-page-size=16384")
     elseif(CIRRUS_APPLE_SILICON_DETECTED)
-        if(_cirrus_dt_compat MATCHES "apple,(t8142|t6050|t6051)")
+        if(_cirrus_dt_compat MATCHES "apple,(t8152|t6060|t6061)")
+            set(CIRRUS_APPLE_SILICON_GEN "M6")
+            list(APPEND _cirrus_march_candidates
+                "-march=armv8.6-a+fp16+rcpc+dotprod+crypto+bf16+i8mm"
+                "-march=armv8.5-a+fp16+rcpc+dotprod+crypto")
+            list(APPEND _cirrus_mtune_candidates
+                "-mtune=apple-m4" "-mtune=apple-m3" "-mtune=apple-m2" "-mtune=apple-m1")
+        elseif(_cirrus_dt_compat MATCHES "apple,(t8142|t6050|t6051)")
             set(CIRRUS_APPLE_SILICON_GEN "M5")
             list(APPEND _cirrus_march_candidates
                 "-march=armv8.6-a+fp16+rcpc+dotprod+crypto+bf16+i8mm"
                 "-march=armv8.5-a+fp16+rcpc+dotprod+crypto")
             list(APPEND _cirrus_mtune_candidates
                 "-mtune=apple-m4" "-mtune=apple-m3" "-mtune=apple-m2" "-mtune=apple-m1")
-        elseif(_cirrus_dt_compat MATCHES "apple,(t8132|t6040|t6041)")
-            set(CIRRUS_APPLE_SILICON_GEN "M4")
+        elseif(_cirrus_dt_compat MATCHES "apple,(t8132|t8140|t6040|t6041)")
+            set(CIRRUS_APPLE_SILICON_GEN "M4/A18")
             list(APPEND _cirrus_march_candidates
                 "-march=armv8.6-a+fp16+rcpc+dotprod+crypto+bf16+i8mm"
                 "-march=armv8.5-a+fp16+rcpc+dotprod+crypto")
@@ -107,7 +123,7 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$" AND CMAKE_CXX_COMPIL
         message(STATUS "Cirrus portable ARM64 Linux tuning: compile=[${CIRRUS_ARM64_COMPILE_FLAGS}] link=[${CIRRUS_ARM64_LINK_FLAGS}]")
     elseif(CIRRUS_APPLE_SILICON_DETECTED)
         # Align ELF LOAD segments cleanly for 16 KiB Apple Silicon Linux pages.
-        list(APPEND CIRRUS_ARM64_LINK_FLAGS "-Wl,-z,max-page-size=16384")
+        list(APPEND CIRRUS_ARM64_LINK_FLAGS "-Wl,-z,max-page-size=16384,-z,common-page-size=16384")
         message(STATUS "Cirrus Apple Silicon Linux tuning (${CIRRUS_APPLE_SILICON_GEN}): compile=[${CIRRUS_ARM64_COMPILE_FLAGS}] link=[${CIRRUS_ARM64_LINK_FLAGS}]")
     elseif(CIRRUS_ARM64_COMPILE_FLAGS)
         message(STATUS "Cirrus ARM64 Linux tuning: compile=[${CIRRUS_ARM64_COMPILE_FLAGS}]")
