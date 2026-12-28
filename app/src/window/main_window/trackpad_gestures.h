@@ -5,6 +5,8 @@
 #include <cstdint>
 #include <memory>
 
+#include "cirruskit/cirrus_spring.h"
+
 typedef struct _MainWindow MainWindow;
 typedef struct _OrionLiquidGlassView OrionLiquidGlassView;
 
@@ -69,6 +71,13 @@ private:
         FadeOut,
     };
 
+    enum class ThreeFingerSwipeState {
+        Idle,
+        Probing,
+        Active,
+        RejectedHorizontal,
+    };
+
     struct ProbeContext {
         std::weak_ptr<bool> alive;
         TrackpadGestures* self = nullptr;
@@ -83,10 +92,12 @@ private:
     static void on_scroll_end(GtkEventControllerScroll* ctrl, gpointer user_data);
     static void on_scroll_decelerate(GtkEventControllerScroll* ctrl, gdouble vel_x, gdouble vel_y, gpointer user_data);
     static gboolean on_pinch_event(GtkEventControllerLegacy* ctrl, GdkEvent* event, gpointer user_data);
+    static gboolean on_three_finger_swipe_event(GtkEventControllerLegacy* ctrl, GdkEvent* event, gpointer user_data);
 
     static gboolean on_pill_anim_tick(GtkWidget* widget, GdkFrameClock* frame_clock, gpointer user_data);
     static gboolean on_pinch_reset_tick(GtkWidget* widget, GdkFrameClock* frame_clock, gpointer user_data);
     static gboolean on_rubber_spring_tick(GtkWidget* widget, GdkFrameClock* frame_clock, gpointer user_data);
+    static gboolean on_three_finger_spring_tick(GtkWidget* widget, GdkFrameClock* frame_clock, gpointer user_data);
     static gboolean on_swipe_inactivity_timeout(gpointer user_data);
     static gboolean on_zoom_hud_hide_timeout(gpointer user_data);
     static gboolean on_bar_color_retry_timeout(gpointer user_data);
@@ -136,6 +147,14 @@ private:
     void select_overview_pinch_target_and_close();
     void start_pinch_reset_animation();
     void stop_pinch_reset_animation();
+
+    // Three-finger vertical swipe between tabs with live morphing pill
+    gboolean handle_three_finger_begin();
+    gboolean handle_three_finger_update(double dx, double dy);
+    gboolean handle_three_finger_end(bool cancelled);
+    void start_three_finger_spring(double start_progress, double initial_vel_p);
+    void stop_three_finger_spring();
+    void reset_three_finger_swipe_immediately();
 
     TrackpadGestureWidgets m_widgets;
     std::shared_ptr<bool> m_alive;
@@ -227,6 +246,17 @@ private:
     // Ctrl + scroll zoom accumulator (for smooth touchpad Ctrl+scroll)
     double m_ctrl_scroll_accum_y = 0.0;
     gint64 m_ctrl_scroll_last_us = 0;
+
+    // Three-finger vertical swipe between tabs state
+    ThreeFingerSwipeState m_three_finger_state = ThreeFingerSwipeState::Idle;
+    double m_three_finger_acc_x = 0.0;
+    double m_three_finger_acc_y = 0.0;
+    double m_three_finger_progress = 0.0;
+    double m_three_finger_vel_y = 0.0;
+    gint64 m_three_finger_last_us = 0;
+    cirruskit::Spring m_three_finger_spring;
+    guint m_three_finger_tick_id = 0;
+    gint64 m_three_finger_spring_last_us = 0;
 
     // Zoom HUD timer
     guint m_zoom_hud_timer_id = 0;

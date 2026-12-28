@@ -66,7 +66,7 @@ move_downloads_to_trash_dialog_init(MoveDownloadsToTrashDialog* win)
     g_signal_connect(trash_btn, "clicked", G_CALLBACK(on_confirm_button_clicked), win);
     gtk_box_append(win->footer_box, trash_btn);
 
-    // Reparent template sheet_body into pure-GPU Tahoe sheet chrome
+    // Reparent template sheet_body into pure-GPU CirrusKit sheet chrome
     GtkWidget* body = GTK_WIDGET(win->sheet_body);
     g_object_ref(body);
     adw_dialog_set_child(ADW_DIALOG(win), nullptr);

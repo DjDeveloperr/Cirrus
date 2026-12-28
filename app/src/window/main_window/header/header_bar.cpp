@@ -54,6 +54,7 @@ struct _HeaderBar
     GtkBox* header_bar_box;
     GtkWindowHandle* window_handle;
     GtkBox* start_box;
+    AdwClamp* middle_clamp;
     GtkBox* middle_box;
     GtkBox* end_box;
     GtkBox* available_box;
@@ -100,6 +101,7 @@ struct _HeaderBar
     GtkWidget* hosted_nav;     // strong ref while Back/Forward is in nav_host
 
     gboolean show_compact_tab_bar;
+    gboolean is_compact_tab_layout;
 
     GtkWidget* toolbar_box;
     GtkButton* window_list_button;
@@ -760,9 +762,8 @@ toolbar_item_label_visibility(HeaderBar* self, GVariant* state, const gchar* ite
             case orion::settings::ToolbarItemStyle::icon_and_text:
                 return true;
             case orion::settings::ToolbarItemStyle::icon_only:
-                return false;
             case orion::settings::ToolbarItemStyle::not_set:
-                return true;
+                return false;
         }
         return true;
     }
@@ -1120,7 +1121,7 @@ set_button_image(GtkButton* button, const guint8* data, gsize size)
         return false;
     }
     UNIQUE_PTR(GtkWidget, g_object_unref) image(gtk_image_new_from_paintable(GDK_PAINTABLE(texture.get())));
-    gtk_image_set_pixel_size(GTK_IMAGE(image.get()), 24);
+    gtk_image_set_pixel_size(GTK_IMAGE(image.get()), 17);
     gtk_button_set_child(button, image.release());
     gtk_button_set_has_frame(button, false);
     return true;
@@ -1146,6 +1147,8 @@ extension_button_new(const WebExtension& extension)
     gtk_box_append(box, GTK_WIDGET(label));
     return orion::gtk::GObjectPtr((GObject*)g_object_ref(box));
 }
+
+static void header_bar_update_capsule_visibility(HeaderBar* self);
 
 static void
 on_extensions_change(HeaderBar* self, WebExtensionList extension_list)
@@ -1188,6 +1191,8 @@ on_extensions_change(HeaderBar* self, WebExtensionList extension_list)
         gtk_box_append(self->extension_box, GTK_WIDGET(extension_button.widget.get()));
     }
 
+    gtk_widget_set_visible(GTK_WIDGET(self->extension_box), !self->cpp_wrapper.extension_buttons.empty());
+    header_bar_update_capsule_visibility(self);
     update_toolbar_item_label_visibility(self);
 }
 
@@ -1744,9 +1749,96 @@ header_bar_reclaim_hosted_items(HeaderBar* self)
     }
 }
 
+static bool
+is_capsule_group_box(GtkWidget* widget)
+{
+    return widget && GTK_IS_BOX(widget) &&
+        g_object_get_data(G_OBJECT(widget), "orion-capsule-group") != nullptr;
+}
+
+static GtkBox*
+header_bar_create_capsule_box(const char* css_class)
+{
+    GtkWidget* box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+    gtk_widget_set_valign(box, GTK_ALIGN_CENTER);
+    gtk_widget_set_hexpand(box, FALSE);
+    gtk_widget_add_css_class(box, css_class);
+    g_object_set_data(G_OBJECT(box), "orion-capsule-group", GINT_TO_POINTER(1));
+    return GTK_BOX(box);
+}
+
+static void
+reclaim_box_children_to_available(HeaderBar* self, GtkBox* box)
+{
+    if (!box || !self->available_box) {
+        return;
+    }
+    GtkWidget* child = gtk_widget_get_first_child(GTK_WIDGET(box));
+    while (child != nullptr) {
+        GtkWidget* next = gtk_widget_get_next_sibling(child);
+        if (is_capsule_group_box(child)) {
+            reclaim_box_children_to_available(self, GTK_BOX(child));
+            gtk_box_remove(box, child);
+        } else {
+            orion::ToolbarItemType item_type = get_widget_toolbar_item_type(child);
+            if (item_type == orion::ToolbarItemType::flexible_space ||
+                item_type == orion::ToolbarItemType::programmable_button) {
+                gtk_box_remove(box, child);
+            } else {
+                orion::gtk::move_child_from_box_to_box(box, child, self->available_box);
+            }
+        }
+        child = next;
+    }
+}
+
+static bool
+widget_has_visible_content(GtkWidget* widget)
+{
+    if (!widget || !gtk_widget_get_visible(widget)) {
+        return false;
+    }
+    if (GTK_IS_BOX(widget) && gtk_widget_get_first_child(widget) == nullptr) {
+        return false;
+    }
+    return true;
+}
+
+static void
+update_capsules_in_box(GtkBox* box)
+{
+    if (!box) {
+        return;
+    }
+    for (GtkWidget* child = gtk_widget_get_first_child(GTK_WIDGET(box));
+         child != nullptr;
+         child = gtk_widget_get_next_sibling(child)) {
+        if (!is_capsule_group_box(child)) {
+            continue;
+        }
+        bool any_visible = false;
+        for (GtkWidget* inner = gtk_widget_get_first_child(child);
+             inner != nullptr;
+             inner = gtk_widget_get_next_sibling(inner)) {
+            if (widget_has_visible_content(inner)) {
+                any_visible = true;
+                break;
+            }
+        }
+        gtk_widget_set_visible(child, any_visible);
+    }
+}
+
+static void
+header_bar_update_capsule_visibility(HeaderBar* self)
+{
+    update_capsules_in_box(self->start_box);
+    update_capsules_in_box(self->middle_box);
+    update_capsules_in_box(self->end_box);
+}
+
 // Moves the address bar and Back/Forward into the sidebar hosts (if set) and adjusts the toolbar
-// around them: the page title takes the address bar's place, and the buttons the sidebar layout
-// shows in the sidebar instead (New Tab, Downloads, History, Tab Overview) are hidden.
+// around them without overriding the user's customized toolbar items.
 static void
 header_bar_place_hosted_items(HeaderBar* self)
 {
@@ -1762,148 +1854,47 @@ header_bar_place_hosted_items(HeaderBar* self)
             self->hosted_nav = GTK_WIDGET(g_object_ref(self->back_forward_box));
         }
         header_bar_move_widget_to_box(self->hosted_nav, self->nav_host);
-
-        // middle_box only ever holds the address bar
-        gtk_widget_set_visible(GTK_WIDGET(self->middle_box), FALSE);
     }
 
     gtk_widget_set_visible(GTK_WIDGET(self->page_title_label), hosting);
-
-    if (self->sidebar_layout) {
-        gtk_widget_set_hexpand(GTK_WIDGET(self->start_box), FALSE);
-        gtk_widget_set_hexpand(GTK_WIDGET(self->middle_box), !hosting);
-        gtk_widget_set_halign(GTK_WIDGET(self->middle_box), GTK_ALIGN_FILL);
-        gtk_widget_set_visible(GTK_WIDGET(self->middle_box), !hosting);
-        gtk_widget_set_hexpand(GTK_WIDGET(self->end_box), FALSE);
-        gtk_widget_set_visible(GTK_WIDGET(self->end_box), TRUE);
-
-        // Safari Tahoe floating right action capsule: Downloads, Bookmark, + New Tab, Tab Overview, Extensions
-        gtk_widget_set_visible(GTK_WIDGET(self->downloads_box), !hosting);
-        gtk_widget_set_visible(GTK_WIDGET(self->add_page_to_box), TRUE);
-        gtk_widget_set_visible(GTK_WIDGET(self->new_tab_box), TRUE);
-        gtk_widget_set_visible(GTK_WIDGET(self->tab_overview_box), TRUE);
-        gtk_widget_set_visible(GTK_WIDGET(self->extension_box), TRUE);
-
-        // static_box: hide settings_button in sidebar_layout (keep menu_button + window_controls_end)
-        gtk_widget_set_visible(GTK_WIDGET(self->settings_button), FALSE);
-
-        // Hide legacy/clutter toolbar items in Tahoe Safari vertical tabs layout
-        GtkWidget* hidden_in_sidebar_layout[] = {
-            GTK_WIDGET(self->overflow_menu_box),
-            GTK_WIDGET(self->privacy_box),
-            GTK_WIDGET(self->page_tweaks_box),
-            GTK_WIDGET(self->website_settings_box),
-            GTK_WIDGET(self->share_box),
-            GTK_WIDGET(self->history_box),
-            GTK_WIDGET(self->tab_groups_box),
-        };
-        for (GtkWidget* widget : hidden_in_sidebar_layout) {
-            gtk_widget_set_visible(widget, FALSE);
-        }
-        return;
-    }
-
-    gtk_widget_set_hexpand(GTK_WIDGET(self->end_box), FALSE);
-
-    GtkWidget* classic_restored[] = {
-        GTK_WIDGET(self->overflow_menu_box),
-        GTK_WIDGET(self->privacy_box),
-        GTK_WIDGET(self->page_tweaks_box),
-        GTK_WIDGET(self->website_settings_box),
-        GTK_WIDGET(self->share_box),
-        GTK_WIDGET(self->tab_groups_box),
-    };
-    for (GtkWidget* widget : classic_restored) {
-        gtk_widget_set_visible(widget, TRUE);
-    }
-
-    GtkWidget* shown_in_sidebar[] = {
-        GTK_WIDGET(self->settings_button),
-        GTK_WIDGET(self->new_tab_box),
-        GTK_WIDGET(self->downloads_box),
-        GTK_WIDGET(self->history_box),
-        GTK_WIDGET(self->tab_overview_box),
-    };
-    for (GtkWidget* widget : shown_in_sidebar) {
-        gtk_widget_set_visible(widget, !hosting);
-    }
-}
-
-static void
-header_bar_apply_chrome_sidebar_slots(HeaderBar* self)
-{
-    header_bar_reclaim_hosted_items(self);
-
-    destroy_dynamic_widgets_in_box(self->start_box);
-    destroy_dynamic_widgets_in_box(self->middle_box);
-    destroy_dynamic_widgets_in_box(self->end_box);
-    destroy_dynamic_widgets_in_box(self->available_box);
-
-    orion::gtk::move_all_children_from_box_to_box(self->start_box, self->available_box);
-    orion::gtk::move_all_children_from_box_to_box(self->middle_box, self->available_box);
-    orion::gtk::move_all_children_from_box_to_box(self->end_box, self->available_box);
-
-    // start_box (hexpand: false): sidebar toggle (only visible when collapsed) + [← → ↻]
     gtk_widget_set_hexpand(GTK_WIDGET(self->start_box), FALSE);
-    gtk_widget_set_visible(GTK_WIDGET(self->start_box), TRUE);
-    header_bar_move_widget_to_box(GTK_WIDGET(self->sidebar_button_box), self->start_box);
-    header_bar_move_widget_to_box(GTK_WIDGET(self->back_forward_box), self->start_box);
-    gtk_widget_set_visible(GTK_WIDGET(self->back_forward_box), TRUE);
-
-    // middle_box (hexpand: true, halign: fill): clean full-width capsule omnibox
-    gtk_widget_set_hexpand(GTK_WIDGET(self->middle_box), TRUE);
+    gtk_widget_set_hexpand(GTK_WIDGET(self->middle_box), !hosting);
     gtk_widget_set_halign(GTK_WIDGET(self->middle_box), GTK_ALIGN_FILL);
-    gtk_widget_set_visible(GTK_WIDGET(self->middle_box), TRUE);
-    header_bar_move_widget_to_box(GTK_WIDGET(self->address_entry_overlay), self->middle_box);
-    gtk_widget_set_visible(GTK_WIDGET(self->address_entry_overlay), TRUE);
-
-    // end_box (hexpand: false): Tahoe Safari right glass capsule [ ↓  ★  +  ❐  extensions ]
+    gtk_widget_set_visible(GTK_WIDGET(self->middle_box), !hosting);
     gtk_widget_set_hexpand(GTK_WIDGET(self->end_box), FALSE);
     gtk_widget_set_visible(GTK_WIDGET(self->end_box), TRUE);
-    header_bar_move_widget_to_box(GTK_WIDGET(self->downloads_box), self->end_box);
-    header_bar_move_widget_to_box(GTK_WIDGET(self->add_page_to_box), self->end_box);
-    header_bar_move_widget_to_box(GTK_WIDGET(self->new_tab_box), self->end_box);
-    header_bar_move_widget_to_box(GTK_WIDGET(self->tab_overview_box), self->end_box);
-    header_bar_move_widget_to_box(GTK_WIDGET(self->extension_box), self->end_box);
 
-    header_bar_place_hosted_items(self);
+    // static_box: Settings is accessible via Ctrl+, and the main menu pill, keeping top-right capsules minimal
+    gtk_widget_set_visible(GTK_WIDGET(self->settings_button), FALSE);
+
+    header_bar_update_capsule_visibility(self);
 }
 
 static void
 header_bar_process_toolbar_items(HeaderBar* self, bool is_compact_tab_layout, const orion::GetToolbarItemsReply& reply)
 {
-    orion::log_verbose("%s: processing %zu toolbar items", __func__, reply.items.size());
-    // True iff at least 1 flexible space item is present
-    bool contains_flexible_space = false;
+    orion::log_verbose("%s: processing %zu toolbar items (compact=%d sidebar_layout=%d)",
+        __func__, reply.items.size(), is_compact_tab_layout, self->sidebar_layout);
 
-    for (const orion::ToolbarItemDto& dto : reply.items) {
-        if (dto.item_type == orion::ToolbarItemType::flexible_space) {
-            contains_flexible_space = true;
+    self->is_compact_tab_layout = is_compact_tab_layout;
+
+    // Synchronize compact mode CSS classes and center clamp width
+    if (is_compact_tab_layout) {
+        gtk_widget_add_css_class(GTK_WIDGET(self->header_bar_box), "orion-compact-header");
+        gtk_widget_add_css_class(GTK_WIDGET(self->compact_tab_bar_box), "orion-compact-tab-bar");
+        gtk_widget_add_css_class(GTK_WIDGET(self->compact_tab_bar), "orion-compact-tab-bar");
+        if (self->middle_clamp) {
+            adw_clamp_set_maximum_size(self->middle_clamp, 9999);
+            adw_clamp_set_tightening_threshold(self->middle_clamp, 9999);
         }
-    }
-
-    std::map<orion::ToolbarItemId, GtkBox*> toolbar_item_id_to_target_box_map;
-    std::map<orion::ToolbarItemId, bool> toolbar_item_id_to_before_address_entry_map;
-    bool before_address_entry = true;
-
-    for (const orion::ToolbarItemDto& dto : reply.items) {
-        if (dto.item_type == orion::ToolbarItemType::address_and_search) {
-            before_address_entry = false;
-            if (!is_compact_tab_layout && contains_flexible_space) {
-                toolbar_item_id_to_target_box_map[dto.id] = self->middle_box;
-            } else {
-                toolbar_item_id_to_target_box_map[dto.id] = self->start_box;
-            }
-        } else if (before_address_entry) {
-            toolbar_item_id_to_target_box_map[dto.id] = self->start_box;
-        } else {
-            if (!is_compact_tab_layout && contains_flexible_space) {
-                toolbar_item_id_to_target_box_map[dto.id] = self->end_box;
-            } else {
-                toolbar_item_id_to_target_box_map[dto.id] = self->start_box;
-            }
+    } else {
+        gtk_widget_remove_css_class(GTK_WIDGET(self->header_bar_box), "orion-compact-header");
+        gtk_widget_remove_css_class(GTK_WIDGET(self->compact_tab_bar_box), "orion-compact-tab-bar");
+        gtk_widget_remove_css_class(GTK_WIDGET(self->compact_tab_bar), "orion-compact-tab-bar");
+        if (self->middle_clamp) {
+            adw_clamp_set_maximum_size(self->middle_clamp, 580);
+            adw_clamp_set_tightening_threshold(self->middle_clamp, 420);
         }
-        toolbar_item_id_to_before_address_entry_map[dto.id] = before_address_entry;
     }
 
     std::map<orion::ToolbarItemType, GtkWidget*> item_type_to_widget_map{
@@ -1936,134 +1927,289 @@ header_bar_process_toolbar_items(HeaderBar* self, bool is_compact_tab_layout, co
         {orion::ToolbarItemType::kagi_privacy_pass, GTK_WIDGET(self->kagi_privacy_pass_box)},
     };
 
-    if (self->sidebar_layout) {
-        // Keep metadata/context menus synced with DB items, then enforce deterministic Chrome slots
-        for (const orion::ToolbarItemDto& dto : reply.items) {
-            auto it = item_type_to_widget_map.find(dto.item_type);
-            if (it == item_type_to_widget_map.end()) continue;
-            GtkWidget* widget = GTK_WIDGET(it->second);
+    // Hosted widgets join the others in available_box so the customisation below can place them;
+    // header_bar_place_hosted_items moves them back to the sidebar afterwards if hosted.
+    header_bar_reclaim_hosted_items(self);
+
+    // Unwrap all dynamic capsule groups, destroy dynamic widgets, and move template items to available_box
+    reclaim_box_children_to_available(self, self->start_box);
+    reclaim_box_children_to_available(self, self->middle_box);
+    reclaim_box_children_to_available(self, self->end_box);
+    destroy_dynamic_widgets_in_box(self->available_box);
+
+    // Partition items into visible toolbar items vs overflow menu items
+    std::vector<orion::ToolbarItemDto> bar_items;
+    bar_items.reserve(reply.items.size());
+    bool has_overflow_items = false;
+    for (const auto& dto : reply.items) {
+        if (dto.in_overflow_menu) {
+            if (dto.item_type != orion::ToolbarItemType::overflow_menu &&
+                dto.item_type != orion::ToolbarItemType::flexible_space) {
+                has_overflow_items = true;
+            }
+            continue;
+        }
+        bar_items.push_back(dto);
+    }
+
+    // Locate address_and_search and any configured new_tab item ID
+    const size_t n_items = bar_items.size();
+    size_t addr_idx = n_items;
+    orion::ToolbarItemId new_tab_item_id{0};
+    for (size_t i = 0; i < n_items; ++i) {
+        if (bar_items[i].item_type == orion::ToolbarItemType::address_and_search && addr_idx == n_items) {
+            addr_idx = i;
+        }
+        if (bar_items[i].item_type == orion::ToolbarItemType::new_tab) {
+            new_tab_item_id = bar_items[i].id;
+        }
+    }
+
+    // Determine last non-flexible-space indices for start and end regions so we only render
+    // interior flexible-space separators between distinct capsule clusters.
+    size_t last_non_flex_leading = 0;
+    bool has_non_flex_leading = false;
+    for (size_t i = 0; i < addr_idx; ++i) {
+        if (bar_items[i].item_type != orion::ToolbarItemType::flexible_space) {
+            last_non_flex_leading = i;
+            has_non_flex_leading = true;
+        }
+    }
+
+    size_t last_non_flex_trailing = 0;
+    bool has_non_flex_trailing = false;
+    for (size_t i = (addr_idx < n_items ? addr_idx + 1 : n_items); i < n_items; ++i) {
+        const auto type = bar_items[i].item_type;
+        if (type == orion::ToolbarItemType::flexible_space) continue;
+        if (type == orion::ToolbarItemType::overflow_menu && !has_overflow_items) continue;
+        if (is_compact_tab_layout && type == orion::ToolbarItemType::new_tab) continue;
+        last_non_flex_trailing = i;
+        has_non_flex_trailing = true;
+    }
+
+    // 1. Populate start_box (all items before address_and_search) with Liquid Glass .orion-nav-cluster capsules
+    GtkBox* start_capsule = nullptr;
+    bool placed_any_leading = false;
+    for (size_t i = 0; i < addr_idx; ++i) {
+        const orion::ToolbarItemDto& dto = bar_items[i];
+
+        if (dto.item_type == orion::ToolbarItemType::flexible_space) {
+            start_capsule = nullptr;
+            if (!is_compact_tab_layout && placed_any_leading && has_non_flex_leading && i < last_non_flex_leading) {
+                GtkWidget* spacer = header_bar_create_flexible_space_widget(self, dto);
+                gtk_widget_set_hexpand(spacer, FALSE);
+                gtk_widget_set_size_request(spacer, 12, -1);
+                gtk_box_append(self->start_box, spacer);
+            }
+            continue;
+        }
+
+        if (dto.item_type == orion::ToolbarItemType::sidebar) {
+            // #show-sidebar renders as its own circular Liquid Glass pill
+            start_capsule = nullptr;
+            GtkWidget* widget = GTK_WIDGET(self->sidebar_button_box);
             set_widget_toolbar_item_id(widget, dto.id);
             set_widget_toolbar_item_type(widget, dto.item_type);
             header_bar_setup_context_menu_for_toolbar_item(self, dto.item_type, dto.id);
+            orion::gtk::move_child_from_box_to_box(self->available_box, widget, self->start_box);
+            placed_any_leading = true;
+            continue;
         }
-        header_bar_apply_chrome_sidebar_slots(self);
-        return;
+
+        if (dto.item_type == orion::ToolbarItemType::tab_groups) {
+            // Space / tab-groups switcher renders in its own standalone Liquid Glass capsule
+            start_capsule = nullptr;
+            GtkBox* tg_capsule = header_bar_create_capsule_box("orion-nav-cluster");
+            gtk_box_append(self->start_box, GTK_WIDGET(tg_capsule));
+            GtkWidget* widget = GTK_WIDGET(self->tab_groups_box);
+            set_widget_toolbar_item_id(widget, dto.id);
+            set_widget_toolbar_item_type(widget, dto.item_type);
+            header_bar_setup_context_menu_for_toolbar_item(self, dto.item_type, dto.id);
+            gtk_widget_set_visible(widget, TRUE);
+            orion::gtk::move_child_from_box_to_box(self->available_box, widget, tg_capsule);
+            placed_any_leading = true;
+            continue;
+        }
+
+        if (dto.item_type == orion::ToolbarItemType::programmable_button) {
+            if (!start_capsule) {
+                start_capsule = header_bar_create_capsule_box("orion-nav-cluster");
+                gtk_box_append(self->start_box, GTK_WIDGET(start_capsule));
+            }
+            GtkWidget* widget = header_bar_create_programmable_button_widget(self, dto);
+            gtk_box_append(start_capsule, widget);
+            placed_any_leading = true;
+            continue;
+        }
+
+        auto it = item_type_to_widget_map.find(dto.item_type);
+        if (it == item_type_to_widget_map.end()) {
+            orion::log_warning(
+                "header_bar_process_toolbar_items: unsupported toolbar item type %lld (%s)",
+                static_cast<long long>(dto.item_type),
+                orion::toolbar_item_type_to_string(dto.item_type).c_str());
+            continue;
+        }
+
+        GtkWidget* widget = GTK_WIDGET(it->second);
+        set_widget_toolbar_item_id(widget, dto.id);
+        set_widget_toolbar_item_type(widget, dto.item_type);
+        header_bar_setup_context_menu_for_toolbar_item(self, dto.item_type, dto.id);
+        gtk_widget_set_visible(widget, TRUE);
+
+        if (!start_capsule) {
+            start_capsule = header_bar_create_capsule_box("orion-nav-cluster");
+            gtk_box_append(self->start_box, GTK_WIDGET(start_capsule));
+        }
+        orion::gtk::move_child_from_box_to_box(self->available_box, widget, start_capsule);
+        placed_any_leading = true;
     }
 
-    // Hosted widgets join the others in available_box so the customisation below can place them;
-    // header_bar_place_hosted_items moves them back to the sidebar afterwards.
-    header_bar_reclaim_hosted_items(self);
+    // 2. Populate middle_box: address_and_search (+ compact_tab_bar_box + new_tab_box in Compact mode)
+    if (addr_idx < n_items) {
+        const orion::ToolbarItemDto& addr_dto = bar_items[addr_idx];
+        set_widget_toolbar_item_id(GTK_WIDGET(self->address_entry_overlay), addr_dto.id);
+        set_widget_toolbar_item_type(GTK_WIDGET(self->address_entry_overlay), addr_dto.item_type);
+        header_bar_setup_context_menu_for_toolbar_item(self, addr_dto.item_type, addr_dto.id);
+    }
+    gtk_widget_set_visible(GTK_WIDGET(self->address_entry_overlay), TRUE);
+    orion::gtk::move_child_from_box_to_box(
+        self->available_box, GTK_WIDGET(self->address_entry_overlay), self->middle_box);
 
-    // Destroy all existing flexible space and programmable button widgets that were created dynamically in each box
-    destroy_dynamic_widgets_in_box(self->start_box);
-    destroy_dynamic_widgets_in_box(self->middle_box);
-    destroy_dynamic_widgets_in_box(self->end_box);
-    destroy_dynamic_widgets_in_box(self->available_box);
+    if (is_compact_tab_layout) {
+        // Sleek ~310px active address pill + hexpand compact tab strip + circular '+' new-tab glass pill
+        gtk_widget_set_hexpand(GTK_WIDGET(self->address_entry_overlay), FALSE);
+        gtk_widget_set_halign(GTK_WIDGET(self->address_entry_overlay), GTK_ALIGN_START);
+        gtk_widget_set_size_request(GTK_WIDGET(self->address_entry_overlay), 310, -1);
 
-    // Move all toolbar item widgets to available box
-    orion::gtk::move_all_children_from_box_to_box(self->start_box, self->available_box);
-    orion::gtk::move_all_children_from_box_to_box(self->middle_box, self->available_box);
-    orion::gtk::move_all_children_from_box_to_box(self->end_box, self->available_box);
+        orion::gtk::move_child_from_box_to_box(
+            self->available_box, GTK_WIDGET(self->compact_tab_bar_box), self->middle_box);
+        gtk_widget_set_hexpand(GTK_WIDGET(self->compact_tab_bar_box), TRUE);
+        gtk_widget_set_halign(GTK_WIDGET(self->compact_tab_bar_box), GTK_ALIGN_FILL);
+        gtk_widget_set_visible(GTK_WIDGET(self->compact_tab_bar_box), TRUE);
+        gtk_widget_set_visible(GTK_WIDGET(self->compact_tab_bar), TRUE);
 
-    GtkWidget* last_flexible_space = NULL;
-    GtkWidget* overflow_menu_widget = NULL;
+        GtkBox* new_tab_capsule = header_bar_create_capsule_box("orion-toolbar-actions");
+        gtk_box_append(self->middle_box, GTK_WIDGET(new_tab_capsule));
+        orion::gtk::move_child_from_box_to_box(
+            self->available_box, GTK_WIDGET(self->new_tab_box), new_tab_capsule);
+        gtk_widget_set_visible(GTK_WIDGET(self->new_tab_box), TRUE);
+        set_widget_toolbar_item_id(GTK_WIDGET(self->new_tab_box), new_tab_item_id);
+        set_widget_toolbar_item_type(GTK_WIDGET(self->new_tab_box), orion::ToolbarItemType::new_tab);
+        header_bar_setup_context_menu_for_toolbar_item(
+            self, orion::ToolbarItemType::new_tab, new_tab_item_id);
+    } else {
+        gtk_widget_set_hexpand(GTK_WIDGET(self->address_entry_overlay), TRUE);
+        gtk_widget_set_halign(GTK_WIDGET(self->address_entry_overlay), GTK_ALIGN_FILL);
+        gtk_widget_set_size_request(GTK_WIDGET(self->address_entry_overlay), -1, -1);
+        gtk_widget_set_visible(GTK_WIDGET(self->compact_tab_bar_box), FALSE);
+        gtk_widget_set_visible(GTK_WIDGET(self->compact_tab_bar), FALSE);
+    }
 
-    for (const orion::ToolbarItemDto& dto : reply.items) {                
-        GtkBox* target_box = toolbar_item_id_to_target_box_map[dto.id];
+    // 3. Populate end_box (all items after address_and_search) with Liquid Glass .orion-toolbar-actions capsules
+    GtkBox* end_capsule = nullptr;
+    GtkBox* last_end_capsule = nullptr;
+    GtkWidget* overflow_menu_widget = nullptr;
+    bool placed_any_trailing = false;
 
-        if (!target_box) {
-            orion::log_warning(
-                "header_bar_sync_toolbar_items_in_toolbar: no target box found for toolbar item type %lld",
-                dto.item_type);
+    for (size_t i = (addr_idx < n_items ? addr_idx + 1 : n_items); i < n_items; ++i) {
+        const orion::ToolbarItemDto& dto = bar_items[i];
+
+        if (is_compact_tab_layout && dto.item_type == orion::ToolbarItemType::new_tab) {
+            // Already anchored right after compact_tab_bar_box in middle_box
             continue;
         }
 
         if (dto.item_type == orion::ToolbarItemType::flexible_space) {
-            // Ignore flexible spaces in Compact Tabs and Chrome-style Vertical Tabs layouts
-            // so the URL bar spans the full center width between nav and right-side actions.
-            if (!is_compact_tab_layout && !self->sidebar_layout) {
-                // Flexible space is special and it can be added to the toolbar multiple times
-                GtkWidget* widget = header_bar_create_flexible_space_widget(self, dto);
-                gtk_box_append(target_box, widget);
-                last_flexible_space = widget;
+            end_capsule = nullptr;
+            if (!is_compact_tab_layout && placed_any_trailing && has_non_flex_trailing && i < last_non_flex_trailing) {
+                GtkWidget* spacer = header_bar_create_flexible_space_widget(self, dto);
+                gtk_widget_set_hexpand(spacer, FALSE);
+                gtk_widget_set_size_request(spacer, 12, -1);
+                gtk_box_append(self->end_box, spacer);
             }
-        } else if (dto.item_type == orion::ToolbarItemType::programmable_button) {
-            // Programmable buttons are special and they can be added to the toolbar multiple times
-            GtkWidget* widget = header_bar_create_programmable_button_widget(self, dto);
-            gtk_box_append(target_box, widget);
-        } else {
-            auto it = item_type_to_widget_map.find(dto.item_type);
-            if (it == item_type_to_widget_map.end()) {
-                orion::log_warning(
-                    "header_bar_sync_toolbar_items_in_toolbar: unsupported toolbar item type %lld (%s)",
-                    dto.item_type, orion::toolbar_item_type_to_string(dto.item_type).c_str());
-                continue;
-            }
+            continue;
+        }
 
-            GtkWidget* widget = GTK_WIDGET(it->second);
-
-            if (dto.item_type == orion::ToolbarItemType::overflow_menu) {
-                overflow_menu_widget = widget;
-            }
-
-            ToolbarItem* toolbar_item = toolbar_item_new_from_dto(dto);
-            defer([toolbar_item]{ g_object_unref(toolbar_item); });
-            ToolbarItemDetail detail = toolbar_item_get_toolbar_item_details(toolbar_item);
-            // Detail can be used to set action-name, icon-name, and other properties on the widget if needed
-
+        if (dto.item_type == orion::ToolbarItemType::sidebar) {
+            end_capsule = nullptr;
+            GtkWidget* widget = GTK_WIDGET(self->sidebar_button_box);
             set_widget_toolbar_item_id(widget, dto.id);
             set_widget_toolbar_item_type(widget, dto.item_type);
             header_bar_setup_context_menu_for_toolbar_item(self, dto.item_type, dto.id);
+            orion::gtk::move_child_from_box_to_box(self->available_box, widget, self->end_box);
+            placed_any_trailing = true;
+            continue;
+        }
 
-            // Move the item from available box to target box
-            orion::gtk::move_child_from_box_to_box(self->available_box, widget, target_box);
-
-            if (dto.item_type == orion::ToolbarItemType::address_and_search && is_compact_tab_layout) {
-                // In Compact Tabs layout, the Address Entry widget should always be tightly followed by 
-                // the tab bar and then New Tab button
-                orion::gtk::move_child_from_box_to_box(
-                    self->available_box, GTK_WIDGET(self->compact_tab_bar_box), target_box);
-                // Toolbar item type of compact tab bar box is not needed to be set
-                orion::gtk::move_child_from_box_to_box(
-                    self->available_box, GTK_WIDGET(self->new_tab_box), target_box);
-                set_widget_toolbar_item_type(GTK_WIDGET(self->new_tab_box), orion::ToolbarItemType::new_tab);
-                header_bar_setup_context_menu_for_toolbar_item(self, dto.item_type, dto.id);
+        if (dto.item_type == orion::ToolbarItemType::programmable_button) {
+            if (!end_capsule) {
+                end_capsule = header_bar_create_capsule_box("orion-toolbar-actions");
+                gtk_box_append(self->end_box, GTK_WIDGET(end_capsule));
+                last_end_capsule = end_capsule;
             }
+            GtkWidget* widget = header_bar_create_programmable_button_widget(self, dto);
+            gtk_box_append(end_capsule, widget);
+            placed_any_trailing = true;
+            continue;
+        }
+
+        auto it = item_type_to_widget_map.find(dto.item_type);
+        if (it == item_type_to_widget_map.end()) {
+            orion::log_warning(
+                "header_bar_process_toolbar_items: unsupported toolbar item type %lld (%s)",
+                static_cast<long long>(dto.item_type),
+                orion::toolbar_item_type_to_string(dto.item_type).c_str());
+            continue;
+        }
+
+        GtkWidget* widget = GTK_WIDGET(it->second);
+        const bool is_overflow = (dto.item_type == orion::ToolbarItemType::overflow_menu);
+        if (is_overflow) {
+            overflow_menu_widget = widget;
+        }
+
+        set_widget_toolbar_item_id(widget, dto.id);
+        set_widget_toolbar_item_type(widget, dto.item_type);
+        header_bar_setup_context_menu_for_toolbar_item(self, dto.item_type, dto.id);
+        gtk_widget_set_visible(widget, is_overflow ? has_overflow_items : TRUE);
+
+        if (!end_capsule) {
+            end_capsule = header_bar_create_capsule_box("orion-toolbar-actions");
+            gtk_box_append(self->end_box, GTK_WIDGET(end_capsule));
+            last_end_capsule = end_capsule;
+        }
+        orion::gtk::move_child_from_box_to_box(self->available_box, widget, end_capsule);
+        if (!is_overflow || has_overflow_items) {
+            placed_any_trailing = true;
         }
     }
 
-    // Extension action buttons are populated dynamically and are not configurable toolbar items yet.
-    // Moving all toolbar children to available_box above also moves their container, so put it back in
-    // the visible box selected for items following the address entry.
-    // By default, place the extensions after the last flexible space, or before the overflow menu widget if
-    // no flexible space is present, or at the end of the toolbar if neither is present.
-    if (last_flexible_space) {
-        orion::log_verbose("%s: extension_box_n_children=%d",
-            __func__, orion::gtk::get_children_count(GTK_WIDGET(self->extension_box)));
-        orion::gtk::move_child_from_box_to_box_after_sibling(
-            self->available_box,
-            GTK_WIDGET(self->extension_box),
-            GTK_BOX(gtk_widget_get_parent(last_flexible_space)),
-            last_flexible_space);
-    } else if (overflow_menu_widget) {
+    // 4. Place extension_box cleanly inside the trailing Liquid Glass capsule (before overflow_menu if present)
+    gtk_widget_set_visible(GTK_WIDGET(self->extension_box), !self->cpp_wrapper.extension_buttons.empty());
+    if (overflow_menu_widget && GTK_IS_BOX(gtk_widget_get_parent(overflow_menu_widget))) {
         orion::gtk::move_child_from_box_to_box_before_sibling(
             self->available_box,
             GTK_WIDGET(self->extension_box),
             GTK_BOX(gtk_widget_get_parent(overflow_menu_widget)),
             overflow_menu_widget);
-    } else {
-        GtkBox* extension_target_box = contains_flexible_space && !is_compact_tab_layout
-            ? self->end_box
-            : self->start_box;
+    } else if (last_end_capsule) {
         orion::gtk::move_child_from_box_to_box(
             self->available_box,
             GTK_WIDGET(self->extension_box),
-            extension_target_box);
+            last_end_capsule);
+    } else {
+        GtkBox* ext_capsule = header_bar_create_capsule_box("orion-toolbar-actions");
+        gtk_box_append(self->end_box, GTK_WIDGET(ext_capsule));
+        orion::gtk::move_child_from_box_to_box(
+            self->available_box,
+            GTK_WIDGET(self->extension_box),
+            ext_capsule);
     }
 
-    gtk_widget_set_visible(GTK_WIDGET(self->middle_box), contains_flexible_space && !is_compact_tab_layout);
-    gtk_widget_set_visible(GTK_WIDGET(self->end_box), contains_flexible_space && !is_compact_tab_layout);
-    gtk_widget_set_hexpand(GTK_WIDGET(self->end_box), !self->sidebar_layout);
+    gtk_widget_set_visible(GTK_WIDGET(self->start_box), TRUE);
+    gtk_widget_set_visible(GTK_WIDGET(self->middle_box), TRUE);
+    gtk_widget_set_visible(GTK_WIDGET(self->end_box), TRUE);
 
     header_bar_place_hosted_items(self);
 }
@@ -2088,7 +2234,7 @@ header_bar_sync_toolbar_items_in_toolbar(HeaderBar* self)
 
         orion::GetToolbarItemsQuery query{
             .profile_id = profile_id,
-            .exclude_in_overflow_menu = true,
+            .exclude_in_overflow_menu = false,
             .is_compact_tab_layout = is_compact_tab_layout,
         };
 
@@ -2154,9 +2300,7 @@ header_bar_set_sidebar_layout(HeaderBar* self, gboolean enabled)
     if (self->manage_bookmarks_button) {
         gtk_widget_set_visible(GTK_WIDGET(self->manage_bookmarks_button), FALSE);
     }
-    if (enabled) {
-        header_bar_apply_chrome_sidebar_slots(self);
-    }
+    gtk_widget_set_visible(GTK_WIDGET(self->settings_button), FALSE);
     update_toolbar_item_label_visibility(self);
     header_bar_sync_toolbar_items_in_toolbar(self);
 }
@@ -3059,6 +3203,11 @@ header_bar_dispose(GObject* gobject)
     }
     header_bar_reclaim_hosted_items(self);
 
+    // Unwrap dynamic capsule boxes back into available_box before template teardown
+    reclaim_box_children_to_available(self, self->start_box);
+    reclaim_box_children_to_available(self, self->middle_box);
+    reclaim_box_children_to_available(self, self->end_box);
+
     // Removal of toolbar item widgets from boxes is not necessary
     orion::gtk::remove_all_children_from_box(self->start_box);
     orion::gtk::remove_all_children_from_box(self->middle_box);
@@ -3096,6 +3245,7 @@ header_bar_init(HeaderBar* self)
     g_type_ensure(APP_DOWNLOADS_BUTTON_CONTENT_TYPE);
 
     gtk_widget_init_template(GTK_WIDGET(self));
+    gtk_widget_set_visible(GTK_WIDGET(self->extension_box), FALSE);
 
     GtkGesture* popup_blocked_message_click = gtk_gesture_click_new();
     gtk_event_controller_set_propagation_phase(
@@ -3263,6 +3413,7 @@ header_bar_class_init(HeaderBarClass* klass)
     gtk_widget_class_bind_template_child(widget_class, HeaderBar, toolbar_box);
     gtk_widget_class_bind_template_child(widget_class, HeaderBar, new_tab_button_popover_menu);
     gtk_widget_class_bind_template_child(widget_class, HeaderBar, start_box);
+    gtk_widget_class_bind_template_child(widget_class, HeaderBar, middle_clamp);
     gtk_widget_class_bind_template_child(widget_class, HeaderBar, middle_box);
     gtk_widget_class_bind_template_child(widget_class, HeaderBar, page_title_label);
     gtk_widget_class_bind_template_child(widget_class, HeaderBar, manage_bookmarks_button);

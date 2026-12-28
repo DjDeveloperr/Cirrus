@@ -52,7 +52,7 @@ void       cirrus_button_set_active(CirrusButton* self, gboolean active);
 gboolean   cirrus_button_get_active(CirrusButton* self);
 
 /* =========================================================================
- * 3. CirrusSwitch — Pure GPU macOS Tahoe Toggle with Kinetic Knob Stretch
+ * 3. CirrusSwitch — Pure GPU Cirrus Toggle with Kinetic Knob Stretch
  * ========================================================================= */
 #define CIRRUS_TYPE_SWITCH (cirrus_switch_get_type())
 G_DECLARE_FINAL_TYPE(CirrusSwitch, cirrus_switch, CIRRUS, SWITCH, GtkWidget)
@@ -110,13 +110,13 @@ void       cirrus_layout_preview_set_selected(CirrusLayoutPreview* self, gboolea
 gboolean   cirrus_layout_preview_get_selected(CirrusLayoutPreview* self);
 
 /* =========================================================================
- * 7. Grouped macOS Tahoe Settings Card & Row Builders + Sheet Helper
+ * 7. Grouped Cirrus Settings Card & Row Builders + Sheet Helper
  * ========================================================================= */
 GtkWidget* cirrus_section_card_new(const char* section_title, GtkBox** out_rows_box);
 GtkWidget* cirrus_setting_row_new(const char* title, const char* subtitle, GtkWidget* trailing_widget);
 void       cirrus_section_card_append_row(GtkBox* rows_box, GtkWidget* row);
 
-// Wraps content inside a pure GPU squircle Tahoe glass sheet frame with title & circular glass close button.
+// Wraps content inside a pure GPU squircle Liquid Glass sheet frame with title & circular glass close button.
 GtkWidget* cirrus_sheet_chrome_new(
     const char* title,
     GtkWidget* content,

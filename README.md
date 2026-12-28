@@ -6,7 +6,7 @@
 
 *(built on DoublOne Orion for Linux)*
 
-A native macOS Tahoe Liquid Glass WebKit browser for Linux with GTK4, libadwaita, unified `libglass` 240 Hz compositor glass, and hardware-backed iCloud Keychain & Passkeys.<br>
+A native Liquid Glass WebKit browser for Linux with GTK4, libadwaita, unified `libglass` 240 Hz compositor glass, and hardware-backed iCloud Keychain & Passkeys.<br>
 *Fast, adaptive Light & Dark, keyboard- and trackpad-first browsing.*
 
 </div>
@@ -73,7 +73,7 @@ A native macOS Tahoe Liquid Glass WebKit browser for Linux with GTK4, libadwaita
     </td>
     <td align="center" width="50%">
       <img src="docs/screenshots/settings-cirruskit.png" alt="Cirrus Pure-GPU CirrusKit Settings">
-      <br><sub><b>Pure-GPU CirrusKit Settings</b> — Native Tahoe sheets, controls &amp; profile management</sub>
+      <br><sub><b>Pure-GPU CirrusKit Settings</b> — Native Liquid Glass sheets, controls &amp; profile management</sub>
     </td>
   </tr>
   <tr>

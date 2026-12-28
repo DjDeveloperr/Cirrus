@@ -109,7 +109,24 @@ ProfilesDb::fix_old_migrations(std::shared_ptr<Db> db)
     if (!exists) {
         SUCCEED();
     }
-    
+
+    // Fast read-only check so already-migrated DBs do not take SQLite write
+    // transactions on every startup.
+    bool needs_fix = false;
+    VERIFY(db->query_bool(R"(
+        SELECT EXISTS(
+            SELECT 1 FROM migrations
+            WHERE id IN (
+                '0005.cc844aa7-3e18-4447-be31-791587873bc6',
+                '0066.d7f8a9b0-1c2d-3e4f-5a6b-7c8d9e0f1a2b'
+            )
+        );
+    )", {}, &needs_fix));
+
+    if (!needs_fix) {
+        SUCCEED();
+    }
+
     // fix duplicate migration UUID
     VERIFY(db->exec(R"(
         UPDATE migrations

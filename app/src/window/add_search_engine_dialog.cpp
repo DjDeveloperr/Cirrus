@@ -239,7 +239,7 @@ add_search_engine_dialog_init(AddSearchEngineDialog* self)
     g_signal_connect(save_btn, "clicked", G_CALLBACK(on_save_engine_button_clicked), self);
     gtk_box_append(self->footer_box, save_btn);
 
-    // Reparent template sheet_body into pure-GPU Tahoe sheet chrome
+    // Reparent template sheet_body into pure-GPU CirrusKit sheet chrome
     GtkWidget* body = GTK_WIDGET(self->sheet_body);
     g_object_ref(body);
     adw_dialog_set_child(ADW_DIALOG(self), nullptr);

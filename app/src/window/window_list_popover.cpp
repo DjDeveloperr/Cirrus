@@ -63,7 +63,7 @@ window_list_popover_init(WindowListPopover* win)
 {
     gtk_widget_init_template(GTK_WIDGET(win));
 
-    // Wrap template content_box inside a Tahoe Liquid Glass CirrusGlassCard sheet chrome
+    // Wrap template content_box inside a Liquid Glass CirrusGlassCard sheet chrome
     g_object_ref(win->content_box);
     gtk_box_remove(win->glass_host, GTK_WIDGET(win->content_box));
     GtkWidget* sheet = cirrus_sheet_chrome_new(

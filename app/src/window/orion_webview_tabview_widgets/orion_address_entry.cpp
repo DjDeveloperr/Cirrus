@@ -157,6 +157,17 @@ struct OmniboxState {
     std::string pending_navigation_base_uri;
     GWeakRef pending_tab_content{};
     bool pending_tab_ref_inited = false;
+
+    // Lightweight observation of the active tab's loading/provisional URI so
+    // cold link opens and Start Page navigations display the destination host
+    // immediately before WebKit commits the load.
+    GWeakRef observed_adw_tab_view{};
+    gulong adw_selected_page_handler_id = 0;
+    GWeakRef observed_tab_page{};
+    gulong tab_page_loading_handler_id = 0;
+    GWeakRef observed_webview{};
+    gulong webview_uri_handler_id = 0;
+    bool tab_observers_inited = false;
 };
 
 static std::unordered_map<int64_t, std::shared_ptr<ProfileOmniboxCache>>&
@@ -290,10 +301,29 @@ full_uri_for_window(OrionWindow* win)
 {
     if (!win) return "";
     std::string uri = orion_window_get_uri(win);
-    if (is_internal_newtab_uri(uri)) {
-        return "";
+    if (!is_internal_newtab_uri(uri)) {
+        return uri;
     }
-    return uri;
+#if defined(ENABLE_WEBKIT) && ENABLE_WEBKIT
+    // While navigating away from the Start Page (e.g. cold CLI link open,
+    // Start Page tile click, or bookmark), OrionWebviewTabContent stays on its
+    // custom widget until load commits, so orion_window_get_uri() still reports
+    // newtab/empty. Peek WebKit's provisional URI while loading so the address
+    // bar displays the destination host immediately.
+    if (MAIN_IS_WINDOW(win)) {
+        if (OrionWebviewTabContent* tab = main_window_get_current_tab_content(MAIN_WINDOW(win))) {
+            if (WebKitWebView* webview = orion_webview_tab_content_get_webview(tab)) {
+                if (webkit_web_view_is_loading(webview) || orion_webview_tab_content_get_is_loading(tab)) {
+                    if (const char* pending = webkit_web_view_get_uri(webview);
+                        pending && pending[0] != '\0' && !is_internal_newtab_uri(pending)) {
+                        return std::string(pending);
+                    }
+                }
+            }
+        }
+    }
+#endif
+    return "";
 }
 
 static std::string
@@ -1109,14 +1139,22 @@ focus_active_webpage(OrionWindow* win)
     if (!win) return;
     if (MAIN_IS_WINDOW(win)) {
         if (OrionWebviewTabContent* content = main_window_get_current_tab_content(MAIN_WINDOW(win))) {
+            if (!orion_webview_tab_content_is_on_custom_widget(content)) {
 #if defined(ENABLE_WEBKIT) && ENABLE_WEBKIT
-            if (WebKitWebView* webview = orion_webview_tab_content_get_webview(content)) {
-                gtk_widget_grab_focus(GTK_WIDGET(webview));
-                return;
-            }
+                WebKitWebView* webview = orion_webview_tab_content_get_displayed_webview(content);
+                if (!webview) {
+                    webview = orion_webview_tab_content_get_webview(content);
+                }
+                if (webview && gtk_widget_get_mapped(GTK_WIDGET(webview)) &&
+                    gtk_widget_grab_focus(GTK_WIDGET(webview))) {
+                    return;
+                }
 #endif
-            gtk_widget_grab_focus(GTK_WIDGET(content));
-            return;
+                if (gtk_widget_get_mapped(GTK_WIDGET(content)) &&
+                    gtk_widget_grab_focus(GTK_WIDGET(content))) {
+                    return;
+                }
+            }
         }
     }
     gtk_window_set_focus(GTK_WINDOW(win), NULL);
@@ -2118,11 +2156,18 @@ on_key_pressed(
         GtkRoot* root = gtk_widget_get_root(GTK_WIDGET(self));
         if (root && ORION_IS_WINDOW(root)) {
             OrionWindow* win = ORION_WINDOW(root);
+            orion_address_entry_popdown(self);
             clear_pending_navigation(self);
             self->state->user_is_editing = false;
+            self->state->user_navigated_dropdown = false;
             self->state->has_inline_completion = false;
             self->state->restored_full_url_on_focus = false;
+            self->state->raw_typed_text.clear();
+            self->state->active_display_text.clear();
             set_entry_text_silently(self, unfocused_uri_for_window(win));
+            gtk_editable_select_region(GTK_EDITABLE(self), 0, 0);
+            gtk_editable_set_position(GTK_EDITABLE(self), 0);
+            gtk_editable_set_alignment(GTK_EDITABLE(self), 0.5f);
             focus_active_webpage(win);
             return GDK_EVENT_STOP;
         }
@@ -2375,15 +2420,26 @@ on_focus_leave(GtkEventControllerFocus* /*controller*/, OrionAddressEntry* self)
 {
     self->focus_within = false;
     gtk_editable_set_alignment(GTK_EDITABLE(self), 0.5f);
-    queue_titlebar_glass_redraw(self);
     if (self->state) {
         self->state->pointer_pressed_inside = false;
+        self->state->pointer_dragged = false;
         self->state->select_all_on_release = false;
         self->state->user_is_editing = false;
+        self->state->user_navigated_dropdown = false;
         self->state->has_inline_completion = false;
         self->state->restored_full_url_on_focus = false;
         self->state->last_typed_text.clear();
+        self->state->raw_typed_text.clear();
+        self->state->active_display_text.clear();
+        self->state->inline_completed_text.clear();
+        self->state->inline_completed_url.clear();
+        self->state->inline_completed_title.clear();
+        self->state->local_suggestions.clear();
+        self->state->remote_suggestions.clear();
+        self->state->presented_items.clear();
     }
+
+    orion_address_entry_popdown(self);
 
     GtkRoot* root = gtk_widget_get_root(GTK_WIDGET(self));
     if (root && ORION_IS_WINDOW(root)) {
@@ -2403,7 +2459,9 @@ on_focus_leave(GtkEventControllerFocus* /*controller*/, OrionAddressEntry* self)
         }
     }
 
-    orion_address_entry_popdown(self);
+    gtk_editable_select_region(GTK_EDITABLE(self), 0, 0);
+    gtk_editable_set_position(GTK_EDITABLE(self), 0);
+    queue_titlebar_glass_redraw(self);
 }
 
 static void
@@ -2668,6 +2726,46 @@ unregister_profile_observers(OmniboxState* state)
 }
 
 static void
+ensure_tab_observers_inited(OmniboxState* state)
+{
+    if (!state || state->tab_observers_inited) return;
+    g_weak_ref_init(&state->observed_adw_tab_view, nullptr);
+    g_weak_ref_init(&state->observed_tab_page, nullptr);
+    g_weak_ref_init(&state->observed_webview, nullptr);
+    state->tab_observers_inited = true;
+}
+
+static void
+disconnect_weak_handler(GWeakRef* ref, gulong* handler_id)
+{
+    if (!ref || !handler_id) return;
+    gpointer obj = g_weak_ref_get(ref);
+    if (obj) {
+        if (*handler_id != 0 && g_signal_handler_is_connected(obj, *handler_id)) {
+            g_signal_handler_disconnect(obj, *handler_id);
+        }
+        g_object_unref(obj);
+    }
+    *handler_id = 0;
+    g_weak_ref_set(ref, nullptr);
+}
+
+static void
+disconnect_tab_observers(OmniboxState* state, bool clear_refs)
+{
+    if (!state || !state->tab_observers_inited) return;
+    disconnect_weak_handler(&state->observed_webview, &state->webview_uri_handler_id);
+    disconnect_weak_handler(&state->observed_tab_page, &state->tab_page_loading_handler_id);
+    disconnect_weak_handler(&state->observed_adw_tab_view, &state->adw_selected_page_handler_id);
+    if (clear_refs) {
+        g_weak_ref_clear(&state->observed_webview);
+        g_weak_ref_clear(&state->observed_tab_page);
+        g_weak_ref_clear(&state->observed_adw_tab_view);
+        state->tab_observers_inited = false;
+    }
+}
+
+static void
 orion_address_entry_dispose(GObject* object)
 {
     OrionAddressEntry* self = ORION_ADDRESS_ENTRY(object);
@@ -2684,6 +2782,7 @@ orion_address_entry_dispose(GObject* object)
             g_weak_ref_clear(&self->state->pending_tab_content);
             self->state->pending_tab_ref_inited = false;
         }
+        disconnect_tab_observers(self->state, true);
         unregister_profile_observers(self->state);
         delete self->state;
         self->state = nullptr;
@@ -2699,23 +2798,165 @@ orion_address_entry_dispose(GObject* object)
     G_OBJECT_CLASS(orion_address_entry_parent_class)->dispose(object);
 }
 
+static bool
+point_inside_visible_popover(MainWindow* win, GtkPopover* popover, const graphene_point_t* win_point)
+{
+    if (!popover || !gtk_widget_get_visible(GTK_WIDGET(popover))) {
+        return false;
+    }
+    graphene_point_t pop_point{};
+    if (gtk_widget_compute_point(GTK_WIDGET(win), GTK_WIDGET(popover), win_point, &pop_point)) {
+        return gtk_widget_contains(GTK_WIDGET(popover), pop_point.x, pop_point.y);
+    }
+    return false;
+}
+
 static void
 on_main_window_primary_pressed(MainWindow* win, gdouble x, gdouble y, OrionAddressEntry* entry)
 {
     graphene_point_t win_point = {.x = static_cast<float>(x), .y = static_cast<float>(y)}, entry_point{};
     if (gtk_widget_compute_point(GTK_WIDGET(win), GTK_WIDGET(entry), &win_point, &entry_point)) {
         bool in_entry = gtk_widget_contains(GTK_WIDGET(entry), entry_point.x, entry_point.y);
-        bool in_popover = false;
-        if (entry->omnibox_popover && gtk_widget_get_visible(GTK_WIDGET(entry->omnibox_popover))) {
-            graphene_point_t pop_point{};
-            if (gtk_widget_compute_point(GTK_WIDGET(win), GTK_WIDGET(entry->omnibox_popover), &win_point, &pop_point)) {
-                in_popover = gtk_widget_contains(GTK_WIDGET(entry->omnibox_popover), pop_point.x, pop_point.y);
-            }
-        }
+        bool in_popover =
+            point_inside_visible_popover(win, entry->omnibox_popover, &win_point) ||
+            point_inside_visible_popover(win, entry->search_popover, &win_point) ||
+            point_inside_visible_popover(win, entry->search_completion_popover, &win_point);
         if (!in_entry && !in_popover) {
             orion_address_entry_popdown(entry);
+            if (entry->focus_within) {
+                GtkWidget* focus_widget = gtk_window_get_focus(GTK_WINDOW(win));
+                if (!focus_widget || focus_widget == GTK_WIDGET(entry) ||
+                    gtk_widget_is_ancestor(focus_widget, GTK_WIDGET(entry))) {
+                    gtk_window_set_focus(GTK_WINDOW(win), NULL);
+                }
+            }
         }
     }
+}
+
+static void on_root_uri_notify(gpointer data);
+
+#if defined(ENABLE_WEBKIT) && ENABLE_WEBKIT
+static void
+on_observed_webview_uri_notify(GObject* /*webview*/, GParamSpec* /*pspec*/, OrionAddressEntry* self)
+{
+    on_root_uri_notify(self);
+}
+#endif
+
+static void
+sync_observed_webview(OrionAddressEntry* self, MainWindow* win)
+{
+    if (!self || !self->state) return;
+    ensure_tab_observers_inited(self->state);
+
+#if defined(ENABLE_WEBKIT) && ENABLE_WEBKIT
+    WebKitWebView* webview = nullptr;
+    if (win) {
+        if (OrionWebviewTabContent* tab = main_window_get_current_tab_content(win)) {
+            webview = orion_webview_tab_content_get_webview(tab);
+        }
+    }
+
+    gpointer prev = g_weak_ref_get(&self->state->observed_webview);
+    bool same = (prev == static_cast<gpointer>(webview));
+    if (prev) g_object_unref(prev);
+    if (same) return;
+
+    disconnect_weak_handler(&self->state->observed_webview, &self->state->webview_uri_handler_id);
+    if (webview) {
+        g_weak_ref_set(&self->state->observed_webview, webview);
+        self->state->webview_uri_handler_id = g_signal_connect(
+            webview, "notify::uri", G_CALLBACK(on_observed_webview_uri_notify), self);
+    }
+#else
+    (void)win;
+#endif
+}
+
+static void
+on_observed_tab_page_loading_notify(GObject* /*page*/, GParamSpec* /*pspec*/, OrionAddressEntry* self)
+{
+    GtkRoot* root = gtk_widget_get_root(GTK_WIDGET(self));
+    if (root && MAIN_IS_WINDOW(root)) {
+        sync_observed_webview(self, MAIN_WINDOW(root));
+    }
+    on_root_uri_notify(self);
+}
+
+static void
+sync_observed_selected_page(OrionAddressEntry* self, MainWindow* win)
+{
+    if (!self || !self->state) return;
+    ensure_tab_observers_inited(self->state);
+
+    AdwTabPage* page = nullptr;
+    if (win) {
+        if (OrionWebviewTabView* tab_view = main_window_get_webview_tab_view(win)) {
+            page = orion_webview_tab_view_get_selected_page(tab_view);
+        }
+    }
+
+    gpointer prev = g_weak_ref_get(&self->state->observed_tab_page);
+    bool same = (prev == static_cast<gpointer>(page));
+    if (prev) g_object_unref(prev);
+
+    if (!same) {
+        disconnect_weak_handler(&self->state->observed_tab_page, &self->state->tab_page_loading_handler_id);
+        if (page) {
+            g_weak_ref_set(&self->state->observed_tab_page, page);
+            self->state->tab_page_loading_handler_id = g_signal_connect(
+                page, "notify::loading", G_CALLBACK(on_observed_tab_page_loading_notify), self);
+        }
+    }
+
+    sync_observed_webview(self, win);
+}
+
+static void
+on_adw_tab_view_selected_page_notify(GObject* /*adw_view*/, GParamSpec* /*pspec*/, OrionAddressEntry* self)
+{
+    GtkRoot* root = gtk_widget_get_root(GTK_WIDGET(self));
+    if (root && MAIN_IS_WINDOW(root)) {
+        sync_observed_selected_page(self, MAIN_WINDOW(root));
+    }
+    on_root_uri_notify(self);
+}
+
+static void
+sync_observed_tab_view(OrionAddressEntry* self, MainWindow* win)
+{
+    if (!self || !self->state) return;
+    ensure_tab_observers_inited(self->state);
+
+    AdwTabView* adw_view = nullptr;
+    if (win) {
+        if (OrionWebviewTabView* tab_view = main_window_get_webview_tab_view(win)) {
+            adw_view = orion_webview_tab_view_get_actual_view(tab_view);
+        }
+    }
+
+    gpointer prev = g_weak_ref_get(&self->state->observed_adw_tab_view);
+    bool same = (prev == static_cast<gpointer>(adw_view));
+    if (prev) g_object_unref(prev);
+
+    if (!same) {
+        disconnect_weak_handler(&self->state->observed_adw_tab_view, &self->state->adw_selected_page_handler_id);
+        if (adw_view) {
+            g_weak_ref_set(&self->state->observed_adw_tab_view, adw_view);
+            self->state->adw_selected_page_handler_id = g_signal_connect(
+                adw_view, "notify::selected-page", G_CALLBACK(on_adw_tab_view_selected_page_notify), self);
+        }
+    }
+
+    sync_observed_selected_page(self, win);
+}
+
+static void
+on_main_window_tab_view_notify(MainWindow* win, GParamSpec* /*pspec*/, OrionAddressEntry* self)
+{
+    sync_observed_tab_view(self, win);
+    on_root_uri_notify(self);
 }
 
 static void
@@ -2798,6 +3039,8 @@ orion_address_entry_root(GtkWidget* widget)
         MainWindow* win = MAIN_WINDOW(root);
         g_signal_connect_object(win, "primary-pressed", G_CALLBACK(on_main_window_primary_pressed), self, G_CONNECT_DEFAULT);
         g_signal_connect_object(win, "notify::is-active", G_CALLBACK(on_main_window_notify_active), self, G_CONNECT_DEFAULT);
+        g_signal_connect_object(win, "notify::tab-view", G_CALLBACK(on_main_window_tab_view_notify), self, G_CONNECT_DEFAULT);
+        sync_observed_tab_view(self, win);
     }
     if (root && ORION_IS_WINDOW(root)) {
         OrionWindow* win = ORION_WINDOW(root);
@@ -2806,6 +3049,16 @@ orion_address_entry_root(GtkWidget* widget)
             set_entry_text_silently(self, unfocused_uri_for_window(win));
         }
     }
+}
+
+static void
+orion_address_entry_unroot(GtkWidget* widget)
+{
+    OrionAddressEntry* self = ORION_ADDRESS_ENTRY(widget);
+    if (self->state) {
+        disconnect_tab_observers(self->state, false);
+    }
+    GTK_WIDGET_CLASS(orion_address_entry_parent_class)->unroot(widget);
 }
 
 static void
@@ -2872,7 +3125,7 @@ orion_address_entry_init(OrionAddressEntry* self)
     gtk_popover_set_autohide(self->search_completion_popover, FALSE);
     gtk_popover_set_autohide(self->search_popover, FALSE);
 
-    // Tahoe Liquid Glass omnibox suggestion popover
+    // Liquid Glass omnibox suggestion popover
     self->omnibox_popover = GTK_POPOVER(gtk_popover_new());
     gtk_popover_set_has_arrow(self->omnibox_popover, FALSE);
     gtk_popover_set_position(self->omnibox_popover, GTK_POS_BOTTOM);
@@ -2943,5 +3196,6 @@ orion_address_entry_class_init(OrionAddressEntryClass* klass)
 
     GtkWidgetClass* widget_class = GTK_WIDGET_CLASS(klass);
     widget_class->root = orion_address_entry_root;
+    widget_class->unroot = orion_address_entry_unroot;
     widget_class->size_allocate = orion_address_entry_size_allocate;
 }

@@ -725,7 +725,7 @@ cirrus_button_get_active(CirrusButton* self)
 }
 
 /* =========================================================================
- * 3. CirrusSwitch — macOS Tahoe Toggle with Kinetic Knob Stretch
+ * 3. CirrusSwitch — Cirrus Toggle with Kinetic Knob Stretch
  * ========================================================================= */
 struct _CirrusSwitch {
     GtkWidget parent_instance;
@@ -882,7 +882,7 @@ cirrus_switch_snapshot(GtkWidget* widget, GtkSnapshot* snapshot)
                                : GdkRGBA{0.0f, 0.0f, 0.0f, 0.04f};
     draw_squircle_rim(snapshot, &track_rect, track_r, 1.0f, &rim_t, &rim_b);
 
-    // 2. White Tahoe knob with kinetic stretch & soft contact shadow
+    // 2. White CirrusSwitch knob with kinetic stretch & soft contact shadow
     const float inset = 2.5f;
     const float knob_h = std::max(4.0f, h - inset * 2.0f);
     const float knob_w = knob_h + 4.5f * stretch;
@@ -1356,7 +1356,7 @@ cirrus_segmented_snapshot(GtkWidget* widget, GtkSnapshot* snapshot)
     const graphene_rect_t track = GRAPHENE_RECT_INIT(0.0f, 0.0f, w, h);
     const float track_r = std::min(11.0f, h * 0.5f);
 
-    // 1. Recessed Tahoe glass capsule track
+    // 1. Recessed Liquid Glass capsule track
     draw_glass_surface(snapshot, &track, track_r, GlassStyle::Recessed, dark);
 
     // 2. Floating Liquid Glass inner pill thumb smoothly spring-gliding to selected segment
@@ -1856,7 +1856,7 @@ cirrus_layout_preview_snapshot(GtkWidget* widget, GtkSnapshot* snapshot)
     // Mini browser window frame (squircle GPU glass card)
     draw_glass_surface(snapshot, &card, 11.0f, GlassStyle::Section, dark, hov * 0.65f, 0.0f, 0.0f);
 
-    // Selection glow rim (crisp Tahoe silver-white ring, NOT clunky GNOME blue)
+    // Selection glow rim (crisp crisp silver-white ring, NOT clunky GNOME blue)
     if (sel > 0.01f) {
         const GdkRGBA ring = dark
             ? GdkRGBA{0.96f, 0.96f, 0.99f, 0.85f * sel}
@@ -2018,7 +2018,7 @@ cirrus_layout_preview_get_selected(CirrusLayoutPreview* self)
 }
 
 /* =========================================================================
- * 7. Grouped macOS Tahoe Settings Section Card, Row & Sheet Builders
+ * 7. Grouped Cirrus Settings Section Card, Row & Sheet Builders
  * ========================================================================= */
 GtkWidget*
 cirrus_section_card_new(const char* section_title, GtkBox** out_rows_box)
@@ -2136,7 +2136,7 @@ cirrus_sheet_chrome_new(
     GtkWidget* root_box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
     gtk_widget_set_hexpand(root_box, TRUE);
 
-    // Sleek Apple Tahoe sheet header with centered title + circular glass close button
+    // Sleek Cirrus sheet header with centered title + circular glass close button
     GtkWidget* header = gtk_center_box_new();
     gtk_widget_set_margin_start(header, ui_scale_px(14));
     gtk_widget_set_margin_end(header, ui_scale_px(10));

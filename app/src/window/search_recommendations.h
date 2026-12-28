@@ -10,3 +10,4 @@ G_DECLARE_FINAL_TYPE(SearchRecommendations, search_recommendations, SEARCH, RECO
 
 SearchRecommendations* search_recommendations_new();
 void search_recommendations_hide_overlay(SearchRecommendations *self);
+GdkTexture* start_page_get_cached_wallpaper_texture(const char* resource_path);

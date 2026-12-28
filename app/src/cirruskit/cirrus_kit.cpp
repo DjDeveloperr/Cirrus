@@ -132,7 +132,7 @@ palette_for(bool dark)
         p.text_primary       = {0.961f, 0.961f, 0.969f, 0.96f};
         p.text_secondary     = {0.72f, 0.73f, 0.77f, 0.86f};
         p.text_tertiary      = {0.52f, 0.53f, 0.57f, 0.78f};
-        p.accent_green       = {0.188f, 0.820f, 0.345f, 0.96f}; // Apple macOS Tahoe Green #30D158
+        p.accent_green       = {0.188f, 0.820f, 0.345f, 0.96f}; // Cirrus Green #30D158
         p.accent_destructive = {1.0f, 0.271f, 0.227f, 0.92f};   // Apple Red #FF453A
         p.hover_sheen        = {1.0f, 1.0f, 1.0f, 0.085f};
         p.press_overlay      = {0.0f, 0.0f, 0.0f, 0.16f};

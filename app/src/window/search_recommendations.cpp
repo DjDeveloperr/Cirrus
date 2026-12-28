@@ -6,12 +6,15 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <ctime>
 #include <filesystem>
 #include <format>
 #include <map>
 #include <memory>
 #include <set>
 #include <string>
+#include <string_view>
+#include <unordered_map>
 #include <vector>
 
 #include <common/src/defer.h>
@@ -39,13 +42,13 @@ namespace {
 
 struct StartPageState {
     bool show_clock = true;
-    bool show_search_bar = true;
+    bool show_search_bar = false;
     bool show_favorites = true;
     bool show_frequently_visited = true;
     bool show_reading_list = false;
     bool show_privacy_summary = false;
     orion::settings::StartPageBackgroundStyle background_style = orion::settings::StartPageBackgroundStyle::wallpaper_preset;
-    std::string wallpaper_preset = "tahoe";
+    std::string wallpaper_preset = "dynamic";
     std::string background_image_path;
     int64_t background_blur = 0;
     int64_t background_dim = 20;
@@ -58,6 +61,20 @@ struct StartPageState {
     bool tracking_prevention_enabled = true;
 };
 
+struct CachedTopSite {
+    std::string host;
+    std::string best_url;
+    int64_t count = 0;
+};
+
+struct TopSitesCacheEntry {
+    std::vector<CachedTopSite> items;
+    int64_t updated_monotonic_us = 0;
+    bool valid = false;
+};
+
+constexpr int64_t kTopSitesCacheTtlUs = 60LL * 1000LL * 1000LL;
+
 struct CppData {
     orion::ProfileId profile_id{0};
     orion::BookmarkFolderId favorites_folder_id{0};
@@ -66,6 +83,7 @@ struct CppData {
     std::string loaded_bg_image_path;
     bool has_favorites = false;
     bool has_top_sites = false;
+    bool top_sites_dirty = false;
 
     orion::ObserverId settings_observer{};
     orion::ObserverId bookmarks_observer{};
@@ -79,10 +97,184 @@ struct CppData {
 };
 
 std::atomic<uint64_t> g_instance_counter{0};
-// Keep Reading List and Privacy Report off by default (without modifying core/settings.h)
-// so new tabs stay minimal and avoid reading-list DB & WebKit ITP queries unless explicitly opted in.
-std::set<orion::ProfileId> g_reading_list_explicit_profiles;
-std::set<orion::ProfileId> g_privacy_summary_explicit_profiles;
+std::unordered_map<int64_t, TopSitesCacheEntry> g_top_sites_cache;
+
+GdkTexture*
+get_cached_custom_wallpaper_texture(const std::string& path)
+{
+    if (path.empty()) return nullptr;
+
+    std::error_code ec;
+    auto mtime = std::filesystem::last_write_time(path, ec);
+    const int64_t mtime_ticks = ec ? 0 : static_cast<int64_t>(mtime.time_since_epoch().count());
+
+    struct CustomTexEntry {
+        GdkTexture* texture = nullptr;
+        int64_t mtime_ticks = 0;
+        uint64_t last_used = 0;
+    };
+    static std::unordered_map<std::string, CustomTexEntry> cache;
+    static uint64_t use_seq = 0;
+
+    auto it = cache.find(path);
+    if (it != cache.end() && it->second.mtime_ticks == mtime_ticks && it->second.texture) {
+        it->second.last_used = ++use_seq;
+        return it->second.texture;
+    }
+
+    GFile* file = g_file_new_for_path(path.c_str());
+    GError* err = nullptr;
+    GdkTexture* tex = gdk_texture_new_from_file(file, &err);
+    g_object_unref(file);
+    if (!tex) {
+        if (err) {
+            orion::log_warning("StartPage: failed to load background image '%s': %s",
+                path.c_str(), err->message);
+            g_error_free(err);
+        }
+        return nullptr;
+    }
+
+    if (it != cache.end()) {
+        g_clear_object(&it->second.texture);
+        it->second.texture = tex;
+        it->second.mtime_ticks = mtime_ticks;
+        it->second.last_used = ++use_seq;
+        return tex;
+    }
+
+    if (cache.size() >= 4) {
+        auto oldest = cache.begin();
+        for (auto cur = cache.begin(); cur != cache.end(); ++cur) {
+            if (cur->second.last_used < oldest->second.last_used) {
+                oldest = cur;
+            }
+        }
+        g_clear_object(&oldest->second.texture);
+        cache.erase(oldest);
+    }
+
+    cache.emplace(path, CustomTexEntry{tex, mtime_ticks, ++use_seq});
+    return tex;
+}
+
+bool
+apply_start_page_setting_kv(
+    StartPageState& st,
+    std::string_view key,
+    const std::string& raw_value,
+    bool* bg_changed = nullptr,
+    bool* layout_changed = nullptr)
+{
+    auto mark_bg = [&]() {
+        if (bg_changed) *bg_changed = true;
+    };
+    auto mark_layout = [&]() {
+        if (layout_changed) *layout_changed = true;
+    };
+
+    if (key == orion::settings::start_page::show_clock.key()) {
+        bool v = st.show_clock;
+        if (!orion::settings::unmarshal_value(raw_value, &v)) {
+            st.show_clock = v;
+            mark_layout();
+            return true;
+        }
+    } else if (key == orion::settings::start_page::show_search_bar.key()) {
+        bool v = st.show_search_bar;
+        if (!orion::settings::unmarshal_value(raw_value, &v)) {
+            st.show_search_bar = v;
+            mark_layout();
+            return true;
+        }
+    } else if (key == orion::settings::start_page::show_favorites.key()) {
+        bool v = st.show_favorites;
+        if (!orion::settings::unmarshal_value(raw_value, &v)) {
+            st.show_favorites = v;
+            mark_layout();
+            return true;
+        }
+    } else if (key == orion::settings::start_page::show_frequently_visited.key()) {
+        bool v = st.show_frequently_visited;
+        if (!orion::settings::unmarshal_value(raw_value, &v)) {
+            st.show_frequently_visited = v;
+            mark_layout();
+            return true;
+        }
+    } else if (key == orion::settings::start_page::show_reading_list.key()) {
+        bool v = st.show_reading_list;
+        if (!orion::settings::unmarshal_value(raw_value, &v)) {
+            st.show_reading_list = v;
+            mark_layout();
+            return true;
+        }
+    } else if (key == orion::settings::start_page::show_privacy_summary.key()) {
+        bool v = st.show_privacy_summary;
+        if (!orion::settings::unmarshal_value(raw_value, &v)) {
+            st.show_privacy_summary = v;
+            mark_layout();
+            return true;
+        }
+    } else if (key == orion::settings::start_page::background_style.key()) {
+        auto v = st.background_style;
+        if (!orion::settings::unmarshal_value(raw_value, &v)) {
+            st.background_style = v;
+            mark_bg();
+            return true;
+        }
+    } else if (key == orion::settings::start_page::wallpaper_preset.key()) {
+        st.wallpaper_preset = raw_value.empty() ? "dynamic" : raw_value;
+        mark_bg();
+        return true;
+    } else if (key == orion::settings::start_page::background_image_path.key()) {
+        st.background_image_path = raw_value;
+        mark_bg();
+        return true;
+    } else if (key == orion::settings::start_page::background_blur.key()) {
+        int64_t v = st.background_blur;
+        if (!orion::settings::unmarshal_value(raw_value, &v)) {
+            st.background_blur = v;
+            mark_bg();
+            return true;
+        }
+    } else if (key == orion::settings::start_page::background_dim.key()) {
+        int64_t v = st.background_dim;
+        if (!orion::settings::unmarshal_value(raw_value, &v)) {
+            st.background_dim = v;
+            mark_bg();
+            return true;
+        }
+    } else if (key == orion::settings::start_page::spacing.key()) {
+        auto v = st.spacing;
+        if (!orion::settings::unmarshal_value(raw_value, &v)) {
+            st.spacing = v;
+            mark_layout();
+            return true;
+        }
+    } else if (key == orion::settings::start_page::tile_size.key()) {
+        auto v = st.tile_size;
+        if (!orion::settings::unmarshal_value(raw_value, &v)) {
+            st.tile_size = v;
+            mark_layout();
+            return true;
+        }
+    } else if (key == orion::settings::start_page::favorites_columns.key()) {
+        int64_t v = st.favorites_columns;
+        if (!orion::settings::unmarshal_value(raw_value, &v)) {
+            st.favorites_columns = v;
+            mark_layout();
+            return true;
+        }
+    } else if (key == orion::settings::start_page::vertical_alignment.key()) {
+        auto v = st.vertical_alignment;
+        if (!orion::settings::unmarshal_value(raw_value, &v)) {
+            st.vertical_alignment = v;
+            mark_layout();
+            return true;
+        }
+    }
+    return false;
+}
 
 const char*
 search_engine_display_name(orion::settings::SearchEngine engine)
@@ -150,14 +342,62 @@ int
 icon_pixel_size_for_tile(orion::settings::StartPageTileSize sz)
 {
     switch (sz) {
-        case orion::settings::StartPageTileSize::small: return 24;
-        case orion::settings::StartPageTileSize::large: return 36;
+        case orion::settings::StartPageTileSize::small: return 26;
+        case orion::settings::StartPageTileSize::large: return 40;
         case orion::settings::StartPageTileSize::medium:
-        default: return 28;
+        default: return 32;
     }
 }
 
+int
+tile_box_size_for_tile(orion::settings::StartPageTileSize sz)
+{
+    switch (sz) {
+        case orion::settings::StartPageTileSize::small: return 50;
+        case orion::settings::StartPageTileSize::large: return 72;
+        case orion::settings::StartPageTileSize::medium:
+        default: return 60;
+    }
+}
+
+int
+monogram_pixel_size_for_icon(int icon_px)
+{
+    if (icon_px <= 22) return 13;
+    if (icon_px <= 26) return 18;
+    if (icon_px >= 38) return 26;
+    return 22;
+}
+
+bool
+widget_is_in_css_class_ancestor(GtkWidget* widget, const char* css_class)
+{
+    for (GtkWidget* w = widget; w != nullptr; w = gtk_widget_get_parent(w)) {
+        if (gtk_widget_has_css_class(w, css_class)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 } // namespace
+
+GdkTexture*
+start_page_get_cached_wallpaper_texture(const char* resource_path)
+{
+    if (!resource_path || !*resource_path) return nullptr;
+    static std::unordered_map<std::string, GdkTexture*> cache;
+    std::string key(resource_path);
+    auto it = cache.find(key);
+    if (it != cache.end()) {
+        return it->second;
+    }
+    GdkTexture* tex = gdk_texture_new_from_resource(resource_path);
+    if (tex) {
+        cache.emplace(std::move(key), tex);
+    }
+    return tex;
+}
 
 struct _SearchRecommendations
 {
@@ -175,7 +415,6 @@ struct _SearchRecommendations
     GtkEntry* quick_search_entry;
     GtkLabel* search_engine_badge;
     GtkBox* favorites_section;
-    GtkButton* add_favorite_button;
     GtkFlowBox* favorites_flowbox;
     GtkBox* frequently_visited_section;
     GtkFlowBox* top_sites_flowbox;
@@ -211,7 +450,7 @@ enum {
 static guint signals[N_SIGNALS] = {};
 
 static void refresh_favorites(SearchRecommendations* self);
-static void refresh_top_sites(SearchRecommendations* self);
+static void refresh_top_sites(SearchRecommendations* self, bool force_refresh = false);
 static void refresh_reading_list(SearchRecommendations* self);
 static void refresh_privacy_report(SearchRecommendations* self);
 static void apply_layout_and_visibility(SearchRecommendations* self);
@@ -277,7 +516,7 @@ apply_background(SearchRecommendations* self)
         "sp-bg-gradient",
         "sp-bg-image",
         "sp-bg-preset",
-        "sp-wp-tahoe-aurora",
+        "sp-wp-cirrus-aurora",
         "sp-wp-pearl-mist",
         "sp-wp-nordic-fjord",
         "sp-wp-golden-dusk",
@@ -321,8 +560,8 @@ apply_background(SearchRecommendations* self)
             const char* file_slug = nullptr;
             if (p == "alpine-morning") {
                 file_slug = "alpine-morning.jpg";
-            } else if (p == "tahoe-twilight") {
-                file_slug = "tahoe-twilight.jpg";
+            } else if (p == "sierra-twilight" || p == "tahoe-twilight") {
+                file_slug = "sierra-twilight.jpg";
             } else if (p == "pacific-coast" || p == "golden-dusk") {
                 file_slug = "pacific-coast.jpg";
             } else if (p == "sierra-dunes" || p == "pearl-mist") {
@@ -332,8 +571,8 @@ apply_background(SearchRecommendations* self)
             } else if (p == "redwood-mist" || p == "alpine-pine") {
                 file_slug = "redwood-mist.jpg";
             } else {
-                // "tahoe" (Dynamic default): Tahoe Twilight in Dark Mode, Alpine Morning in Light Mode
-                file_slug = is_dark ? "tahoe-twilight.jpg" : "alpine-morning.jpg";
+                // "dynamic" default: Sierra Twilight in Dark Mode, Alpine Morning in Light Mode
+                file_slug = is_dark ? "sierra-twilight.jpg" : "alpine-morning.jpg";
             }
             resource_path = std::string(GRESOURCE_PREFIX "/wallpapers/") + file_slug;
             show_image = true;
@@ -350,10 +589,9 @@ apply_background(SearchRecommendations* self)
         if (!resource_path.empty()) {
             const std::string cache_key = "res:" + resource_path;
             if (self->cpp_data.loaded_bg_image_path != cache_key) {
-                GdkTexture* tex = gdk_texture_new_from_resource(resource_path.c_str());
+                GdkTexture* tex = start_page_get_cached_wallpaper_texture(resource_path.c_str());
                 if (tex) {
                     gtk_picture_set_paintable(self->sp_bg_picture, GDK_PAINTABLE(tex));
-                    g_object_unref(tex);
                     self->cpp_data.loaded_bg_image_path = cache_key;
                 } else {
                     gtk_picture_set_paintable(self->sp_bg_picture, nullptr);
@@ -362,20 +600,11 @@ apply_background(SearchRecommendations* self)
                 }
             }
         } else if (self->cpp_data.loaded_bg_image_path != st.background_image_path) {
-            GFile* file = g_file_new_for_path(st.background_image_path.c_str());
-            GError* err = nullptr;
-            GdkTexture* tex = gdk_texture_new_from_file(file, &err);
-            g_object_unref(file);
+            GdkTexture* tex = get_cached_custom_wallpaper_texture(st.background_image_path);
             if (tex) {
                 gtk_picture_set_paintable(self->sp_bg_picture, GDK_PAINTABLE(tex));
-                g_object_unref(tex);
                 self->cpp_data.loaded_bg_image_path = st.background_image_path;
             } else {
-                if (err) {
-                    orion::log_warning("StartPage: failed to load background image '%s': %s",
-                        st.background_image_path.c_str(), err->message);
-                    g_error_free(err);
-                }
                 gtk_picture_set_paintable(self->sp_bg_picture, nullptr);
                 self->cpp_data.loaded_bg_image_path.clear();
                 show_image = false;
@@ -392,22 +621,32 @@ apply_background(SearchRecommendations* self)
         double dim_alpha = static_cast<double>(dim) / 100.0;
         std::string css;
         if (show_image) {
-            if (is_dark) {
-                css = std::format(
-                    ".{0} .sp-bg-picture {{ filter: blur({1}px); }}\n"
-                    ".{0} .sp-bg-scrim {{ background-color: rgba(6, 10, 18, {2:.2f}); }}\n",
+            std::string picture_rule;
+            if (blur > 0) {
+                // Overscan blurred wallpaper inside overflow:hidden container so CSS blur
+                // never produces washed/translucent halos along the 4 viewport edges.
+                const double overscan_scale = 1.06 + static_cast<double>(blur) * 0.005;
+                picture_rule = std::format(
+                    ".{0} .sp-bg-picture {{ filter: blur({1}px); transform: scale({2:.3f}); }}\n",
                     self->cpp_data.instance_css_class,
                     blur,
+                    overscan_scale
+                );
+            }
+            if (is_dark) {
+                css = std::format(
+                    "{0}.{1} .sp-bg-scrim {{ background-color: rgba(6, 10, 18, {2:.2f}); }}\n",
+                    picture_rule,
+                    self->cpp_data.instance_css_class,
                     std::clamp(dim_alpha, 0.14, 0.85)
                 );
             } else {
                 // In Light Mode, keep bright landscapes vivid with a very gentle luminous veil
                 const double light_veil = std::clamp(dim_alpha * 0.65, 0.08, 0.55);
                 css = std::format(
-                    ".{0} .sp-bg-picture {{ filter: blur({1}px); }}\n"
-                    ".{0} .sp-bg-scrim {{ background-color: rgba(255, 255, 255, {2:.2f}); }}\n",
+                    "{0}.{1} .sp-bg-scrim {{ background-color: rgba(255, 255, 255, {2:.2f}); }}\n",
+                    picture_rule,
                     self->cpp_data.instance_css_class,
-                    blur,
                     light_veil
                 );
             }
@@ -435,7 +674,6 @@ apply_layout_and_visibility(SearchRecommendations* self)
     gtk_widget_set_visible(GTK_WIDGET(self->top_sites_empty_label), FALSE);
     gtk_widget_set_visible(GTK_WIDGET(self->reading_list_section), !popover && st.show_reading_list);
     gtk_widget_set_visible(GTK_WIDGET(self->privacy_section), !popover && st.show_privacy_summary);
-    gtk_widget_set_visible(GTK_WIDGET(self->add_favorite_button), !popover);
 
     gtk_label_set_label(self->search_engine_badge, search_engine_display_name(st.search_engine));
 
@@ -462,13 +700,13 @@ apply_layout_and_visibility(SearchRecommendations* self)
             break;
     }
 
-    // Columns
+    // Columns (keep min-children-per-line at 1 so sparse grids stay tightly centered)
     guint cols = static_cast<guint>(std::clamp<int64_t>(st.favorites_columns, 4, 8));
     if (popover) cols = std::min<guint>(cols, 4);
     gtk_flow_box_set_max_children_per_line(self->favorites_flowbox, cols);
-    gtk_flow_box_set_min_children_per_line(self->favorites_flowbox, std::min<guint>(cols, 3));
+    gtk_flow_box_set_min_children_per_line(self->favorites_flowbox, 1);
     gtk_flow_box_set_max_children_per_line(self->top_sites_flowbox, cols);
-    gtk_flow_box_set_min_children_per_line(self->top_sites_flowbox, std::min<guint>(cols, 3));
+    gtk_flow_box_set_min_children_per_line(self->top_sites_flowbox, 1);
 
     // Alignment
     bool top_aligned = popover || st.vertical_alignment == orion::settings::StartPageAlignment::top;
@@ -638,7 +876,7 @@ present_favorite_editor_dialog(
 //------------------------------------------------------------------------------
 
 static GtkWidget*
-build_site_icon_widget(SearchRecommendations* self, const std::string& title, const std::string& url, int pixel_size)
+build_site_icon_widget(SearchRecommendations* self, const std::string& title, const std::string& url, int pixel_size, GtkWidget* tile_box = nullptr)
 {
     GtkWidget* stack = gtk_stack_new();
     gtk_widget_set_halign(stack, GTK_ALIGN_CENTER);
@@ -649,6 +887,14 @@ build_site_icon_widget(SearchRecommendations* self, const std::string& title, co
     std::string initial = orion::design::badge_initial(title, url);
     GtkWidget* monogram = gtk_label_new(initial.c_str());
     gtk_widget_add_css_class(monogram, "sp-monogram");
+    {
+        const int mono_px = monogram_pixel_size_for_icon(pixel_size);
+        PangoAttrList* attrs = pango_attr_list_new();
+        pango_attr_list_insert(attrs, pango_attr_size_new_absolute(mono_px * PANGO_SCALE));
+        pango_attr_list_insert(attrs, pango_attr_weight_new(PANGO_WEIGHT_SEMIBOLD));
+        gtk_label_set_attributes(GTK_LABEL(monogram), attrs);
+        pango_attr_list_unref(attrs);
+    }
     gtk_stack_add_named(GTK_STACK(stack), monogram, "monogram");
 
     GtkWidget* img = gtk_image_new();
@@ -661,14 +907,23 @@ build_site_icon_widget(SearchRecommendations* self, const std::string& title, co
     if (root && ORION_IS_WINDOW(root) && orion::design::is_web_url(url)) {
         orion::gtk::WeakRefWrapper stack_weak(stack);
         orion::gtk::WeakRefWrapper img_weak(img);
+        std::optional<orion::gtk::WeakRefWrapper> box_weak;
+        if (tile_box) {
+            box_weak.emplace(tile_box);
+        }
         orion::gtk::load_favicon_for_url(ORION_WINDOW(root), url,
-            [stack_weak, img_weak](GIcon* icon) {
+            [stack_weak, img_weak, box_weak](GIcon* icon) {
                 if (!icon) return;
                 auto s = stack_weak.lock();
                 auto im = img_weak.lock();
                 if (!s || !im) return;
                 gtk_image_set_from_gicon(GTK_IMAGE(im.get()), icon);
                 gtk_stack_set_visible_child_name(GTK_STACK(s.get()), "icon");
+                if (box_weak) {
+                    if (auto b = box_weak->lock()) {
+                        gtk_widget_add_css_class(GTK_WIDGET(b.get()), "sp-tile-has-favicon");
+                    }
+                }
             }
         );
     }
@@ -995,10 +1250,12 @@ build_site_tile(
     GtkWidget* icon_box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
     gtk_widget_set_halign(icon_box, GTK_ALIGN_CENTER);
     gtk_widget_set_valign(icon_box, GTK_ALIGN_CENTER);
+    const int box_px = tile_box_size_for_tile(self->cpp_data.state.tile_size);
+    gtk_widget_set_size_request(icon_box, box_px, box_px);
     gtk_widget_add_css_class(icon_box, "sp-tile-icon-box");
 
     int px = icon_pixel_size_for_tile(self->cpp_data.state.tile_size);
-    GtkWidget* icon_stack = build_site_icon_widget(self, title, url, px);
+    GtkWidget* icon_stack = build_site_icon_widget(self, title, url, px, icon_box);
     gtk_box_append(GTK_BOX(icon_box), icon_stack);
 
     std::string display_title = title.empty()
@@ -1007,8 +1264,9 @@ build_site_tile(
     GtkWidget* lbl = gtk_label_new(display_title.c_str());
     gtk_label_set_justify(GTK_LABEL(lbl), GTK_JUSTIFY_CENTER);
     gtk_label_set_ellipsize(GTK_LABEL(lbl), PANGO_ELLIPSIZE_END);
-    gtk_label_set_max_width_chars(GTK_LABEL(lbl), 14);
+    gtk_label_set_max_width_chars(GTK_LABEL(lbl), 11);
     gtk_label_set_lines(GTK_LABEL(lbl), 1);
+    gtk_label_set_single_line_mode(GTK_LABEL(lbl), TRUE);
     gtk_widget_set_halign(lbl, GTK_ALIGN_CENTER);
     gtk_widget_add_css_class(lbl, "sp-tile-label");
 
@@ -1069,6 +1327,8 @@ build_add_favorite_tile(SearchRecommendations* self)
     GtkWidget* icon_box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
     gtk_widget_set_halign(icon_box, GTK_ALIGN_CENTER);
     gtk_widget_set_valign(icon_box, GTK_ALIGN_CENTER);
+    const int box_px = tile_box_size_for_tile(self->cpp_data.state.tile_size);
+    gtk_widget_set_size_request(icon_box, box_px, box_px);
     gtk_widget_add_css_class(icon_box, "sp-tile-icon-box");
     gtk_widget_add_css_class(icon_box, "sp-add-tile-icon-box");
 
@@ -1081,6 +1341,11 @@ build_add_favorite_tile(SearchRecommendations* self)
     gtk_box_append(GTK_BOX(icon_box), plus_img);
 
     GtkWidget* lbl = gtk_label_new(_("Add"));
+    gtk_label_set_justify(GTK_LABEL(lbl), GTK_JUSTIFY_CENTER);
+    gtk_label_set_ellipsize(GTK_LABEL(lbl), PANGO_ELLIPSIZE_END);
+    gtk_label_set_max_width_chars(GTK_LABEL(lbl), 11);
+    gtk_label_set_lines(GTK_LABEL(lbl), 1);
+    gtk_label_set_single_line_mode(GTK_LABEL(lbl), TRUE);
     gtk_widget_set_halign(lbl, GTK_ALIGN_CENTER);
     gtk_widget_add_css_class(lbl, "sp-tile-label");
     gtk_widget_add_css_class(lbl, "dim-label");
@@ -1140,29 +1405,64 @@ refresh_favorites(SearchRecommendations* self)
 }
 
 static void
-refresh_top_sites(SearchRecommendations* self)
+populate_top_sites_from_list(SearchRecommendations* self, const std::vector<CachedTopSite>& ranked)
+{
+    clear_flowbox(self->top_sites_flowbox);
+    size_t max_sites = static_cast<size_t>(std::clamp<int64_t>(self->cpp_data.state.favorites_columns, 4, 8));
+    if (self->compact_popover_mode) max_sites = std::min<size_t>(max_sites, 4);
+
+    size_t shown = 0;
+    for (const auto& item : ranked) {
+        if (shown >= max_sites) break;
+        std::string name = orion::design::short_site_name(item.host);
+        std::string tip = std::format("{} · {} visits", item.host, item.count);
+        GtkWidget* tile = build_site_tile(self, name, item.best_url, orion::BookmarkId(0), false, tip);
+        gtk_flow_box_append(self->top_sites_flowbox, tile);
+        ++shown;
+    }
+
+    self->cpp_data.has_top_sites = (shown > 0);
+    gtk_widget_set_visible(GTK_WIDGET(self->top_sites_empty_label), FALSE);
+    gtk_widget_set_visible(GTK_WIDGET(self->top_sites_flowbox), shown > 0);
+    gtk_widget_set_visible(
+        GTK_WIDGET(self->frequently_visited_section),
+        self->cpp_data.state.show_frequently_visited && shown > 0
+    );
+}
+
+static void
+refresh_top_sites(SearchRecommendations* self, bool force_refresh)
 {
     if (self->cpp_data.profile_id == orion::ProfileId(0)) return;
     if (!self->cpp_data.state.show_frequently_visited) return;
+    self->cpp_data.top_sites_dirty = false;
+
+    const orion::ProfileId profile_id = self->cpp_data.profile_id;
+    const int64_t now_us = g_get_monotonic_time();
+    if (!force_refresh) {
+        auto it = g_top_sites_cache.find(profile_id.value);
+        if (it != g_top_sites_cache.end() &&
+            it->second.valid &&
+            (now_us - it->second.updated_monotonic_us) < kTopSitesCacheTtlUs) {
+            populate_top_sites_from_list(self, it->second.items);
+            return;
+        }
+    }
+
     uint64_t gen = ++self->cpp_data.top_sites_gen;
     orion::gtk::WeakRefWrapper weak(self);
 
     orion::ProfileHistoryQuery query{};
-    query.profile_id = self->cpp_data.profile_id;
+    query.profile_id = profile_id;
     query.limit = 400;
 
     global_core_api->get_history_entries(query,
-        [weak, gen](orion::GetHistoryEntriesReply reply) {
+        [weak, gen, profile_id](orion::GetHistoryEntriesReply reply) {
             VERIFY_LOG(reply.err);
-            auto strong = weak.lock();
-            if (!strong) return;
-            SearchRecommendations* s = SEARCH_RECOMMENDATIONS(strong.get());
-            if (s->cpp_data.top_sites_gen != gen) return;
 
             struct HostAgg {
                 std::string host;
                 std::string best_url;
-                std::string best_title;
                 int64_t count = 0;
                 int64_t latest_ts = 0;
             };
@@ -1178,14 +1478,10 @@ refresh_top_sites(SearchRecommendations* self)
                     agg.host = host;
                     agg.best_url = orion::design::site_root_of(entry.address);
                     if (agg.best_url.empty()) agg.best_url = entry.address;
-                    agg.best_title = orion::design::short_site_name(host);
                 }
                 agg.count++;
                 if (entry.visited_at.value > agg.latest_ts) {
                     agg.latest_ts = entry.visited_at.value;
-                    if (!entry.website.empty() && entry.website.size() <= 40) {
-                        agg.best_title = entry.website;
-                    }
                 }
             }
 
@@ -1199,27 +1495,28 @@ refresh_top_sites(SearchRecommendations* self)
                 return a.latest_ts > b.latest_ts;
             });
 
-            clear_flowbox(s->top_sites_flowbox);
-            size_t max_sites = static_cast<size_t>(std::clamp<int64_t>(s->cpp_data.state.favorites_columns, 4, 8));
-            if (s->compact_popover_mode) max_sites = std::min<size_t>(max_sites, 4);
-
-            size_t shown = 0;
+            constexpr size_t kMaxCachedTopSites = 16;
+            std::vector<CachedTopSite> cached_items;
+            cached_items.reserve(std::min(ranked.size(), kMaxCachedTopSites));
             for (const auto& item : ranked) {
-                if (shown >= max_sites) break;
-                std::string name = orion::design::short_site_name(item.host);
-                std::string tip = std::format("{} · {} visits", item.host, item.count);
-                GtkWidget* tile = build_site_tile(s, name, item.best_url, orion::BookmarkId(0), false, tip);
-                gtk_flow_box_append(s->top_sites_flowbox, tile);
-                ++shown;
+                if (cached_items.size() >= kMaxCachedTopSites) break;
+                cached_items.push_back(CachedTopSite{
+                    .host = item.host,
+                    .best_url = item.best_url,
+                    .count = item.count,
+                });
             }
 
-            s->cpp_data.has_top_sites = (shown > 0);
-            gtk_widget_set_visible(GTK_WIDGET(s->top_sites_empty_label), FALSE);
-            gtk_widget_set_visible(GTK_WIDGET(s->top_sites_flowbox), shown > 0);
-            gtk_widget_set_visible(
-                GTK_WIDGET(s->frequently_visited_section),
-                s->cpp_data.state.show_frequently_visited && shown > 0
-            );
+            auto& cache_slot = g_top_sites_cache[profile_id.value];
+            cache_slot.items = cached_items;
+            cache_slot.updated_monotonic_us = g_get_monotonic_time();
+            cache_slot.valid = true;
+
+            auto strong = weak.lock();
+            if (!strong) return;
+            SearchRecommendations* s = SEARCH_RECOMMENDATIONS(strong.get());
+            if (s->cpp_data.top_sites_gen != gen) return;
+            populate_top_sites_from_list(s, cache_slot.items);
         }
     );
 }
@@ -1259,6 +1556,7 @@ refresh_reading_list(SearchRecommendations* self)
                 gtk_widget_set_focus_on_click(btn, FALSE);
                 gtk_widget_add_css_class(btn, "flat");
                 gtk_widget_add_css_class(btn, "sp-reading-card");
+                gtk_widget_set_size_request(btn, 210, -1);
                 gtk_widget_set_hexpand(btn, TRUE);
 
                 GtkWidget* row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
@@ -1550,137 +1848,47 @@ load_all_settings(SearchRecommendations* self)
     if (profile_id == orion::ProfileId(0)) return;
     orion::gtk::WeakRefWrapper weak(self);
 
-    auto get_bool = [profile_id, weak](auto setting, bool StartPageState::* field, void (*on_enabled)(SearchRecommendations*) = nullptr) {
-        global_core_api->get_setting(profile_id, setting, [weak, field, on_enabled](orion::GetSettingReply<bool> reply) {
+    // Coalesce all Start Page settings into a single prefix query (instead of 16 individual DB round-trips).
+    const std::string sp_prefix = orion::settings::start_page::realm_name() + "::";
+    global_core_api->get_settings_by_key_prefix(
+        profile_id,
+        sp_prefix,
+        [weak](orion::GetSettingsByKeyPrefixReply reply) {
             VERIFY_LOG(reply.err);
             auto strong = weak.lock();
             if (!strong) return;
             SearchRecommendations* s = SEARCH_RECOMMENDATIONS(strong.get());
-            bool was_enabled = s->cpp_data.state.*field;
-            s->cpp_data.state.*field = reply.value;
-            apply_layout_and_visibility(s);
-            if (!was_enabled && reply.value && on_enabled) {
-                on_enabled(s);
+
+            const StartPageState prev = s->cpp_data.state;
+            StartPageState next{};
+            next.search_engine = prev.search_engine;
+            next.content_blockers_enabled = prev.content_blockers_enabled;
+            next.tracking_prevention_enabled = prev.tracking_prevention_enabled;
+
+            for (const auto& row : reply.settings) {
+                apply_start_page_setting_kv(next, row.key, row.value);
             }
-        });
-    };
 
-    get_bool(orion::settings::start_page::show_clock, &StartPageState::show_clock);
-    get_bool(orion::settings::start_page::show_search_bar, &StartPageState::show_search_bar);
-    get_bool(orion::settings::start_page::show_favorites, &StartPageState::show_favorites, refresh_favorites);
-    get_bool(orion::settings::start_page::show_frequently_visited, &StartPageState::show_frequently_visited, refresh_top_sites);
-    get_bool(orion::settings::start_page::show_reading_list, &StartPageState::show_reading_list, refresh_reading_list);
-    get_bool(
-        orion::settings::start_page::show_privacy_summary,
-        &StartPageState::show_privacy_summary,
-        load_privacy_settings_and_refresh
-    );
-
-    global_core_api->get_setting(profile_id, orion::settings::start_page::background_style,
-        [weak](orion::GetSettingReply<orion::settings::StartPageBackgroundStyle> reply) {
-            VERIFY_LOG(reply.err);
-            auto strong = weak.lock();
-            if (!strong) return;
-            SearchRecommendations* s = SEARCH_RECOMMENDATIONS(strong.get());
-            s->cpp_data.state.background_style = reply.value;
-            apply_background(s);
-        }
-    );
-
-    global_core_api->get_setting(profile_id, orion::settings::start_page::wallpaper_preset,
-        [weak](orion::GetSettingReply<std::string> reply) {
-            VERIFY_LOG(reply.err);
-            auto strong = weak.lock();
-            if (!strong) return;
-            SearchRecommendations* s = SEARCH_RECOMMENDATIONS(strong.get());
-            s->cpp_data.state.wallpaper_preset = reply.value.empty() ? "tahoe" : reply.value;
-            apply_background(s);
-        }
-    );
-
-    global_core_api->get_setting(profile_id, orion::settings::start_page::background_image_path,
-        [weak](orion::GetSettingReply<std::string> reply) {
-            VERIFY_LOG(reply.err);
-            auto strong = weak.lock();
-            if (!strong) return;
-            SearchRecommendations* s = SEARCH_RECOMMENDATIONS(strong.get());
-            s->cpp_data.state.background_image_path = reply.value;
-            apply_background(s);
-        }
-    );
-
-    global_core_api->get_setting(profile_id, orion::settings::start_page::background_blur,
-        [weak](orion::GetSettingReply<int64_t> reply) {
-            VERIFY_LOG(reply.err);
-            auto strong = weak.lock();
-            if (!strong) return;
-            SearchRecommendations* s = SEARCH_RECOMMENDATIONS(strong.get());
-            s->cpp_data.state.background_blur = reply.value;
-            apply_background(s);
-        }
-    );
-
-    global_core_api->get_setting(profile_id, orion::settings::start_page::background_dim,
-        [weak](orion::GetSettingReply<int64_t> reply) {
-            VERIFY_LOG(reply.err);
-            auto strong = weak.lock();
-            if (!strong) return;
-            SearchRecommendations* s = SEARCH_RECOMMENDATIONS(strong.get());
-            s->cpp_data.state.background_dim = reply.value;
-            apply_background(s);
-        }
-    );
-
-    global_core_api->get_setting(profile_id, orion::settings::start_page::spacing,
-        [weak](orion::GetSettingReply<orion::settings::StartPageSpacing> reply) {
-            VERIFY_LOG(reply.err);
-            auto strong = weak.lock();
-            if (!strong) return;
-            SearchRecommendations* s = SEARCH_RECOMMENDATIONS(strong.get());
-            s->cpp_data.state.spacing = reply.value;
+            s->cpp_data.state = std::move(next);
             apply_layout_and_visibility(s);
-        }
-    );
 
-    global_core_api->get_setting(profile_id, orion::settings::start_page::tile_size,
-        [weak](orion::GetSettingReply<orion::settings::StartPageTileSize> reply) {
-            VERIFY_LOG(reply.err);
-            auto strong = weak.lock();
-            if (!strong) return;
-            SearchRecommendations* s = SEARCH_RECOMMENDATIONS(strong.get());
-            bool changed = s->cpp_data.state.tile_size != reply.value;
-            s->cpp_data.state.tile_size = reply.value;
-            apply_layout_and_visibility(s);
-            if (changed) {
+            const auto& cur = s->cpp_data.state;
+            const bool tile_size_changed = (cur.tile_size != prev.tile_size);
+            const bool cols_changed = (cur.favorites_columns != prev.favorites_columns);
+
+            if ((!prev.show_favorites && cur.show_favorites) || (cur.show_favorites && tile_size_changed)) {
                 refresh_favorites(s);
-                refresh_top_sites(s);
             }
-        }
-    );
-
-    global_core_api->get_setting(profile_id, orion::settings::start_page::favorites_columns,
-        [weak](orion::GetSettingReply<int64_t> reply) {
-            VERIFY_LOG(reply.err);
-            auto strong = weak.lock();
-            if (!strong) return;
-            SearchRecommendations* s = SEARCH_RECOMMENDATIONS(strong.get());
-            bool changed = s->cpp_data.state.favorites_columns != reply.value;
-            s->cpp_data.state.favorites_columns = reply.value;
-            apply_layout_and_visibility(s);
-            if (changed) {
-                refresh_top_sites(s);
+            if ((!prev.show_frequently_visited && cur.show_frequently_visited) ||
+                (cur.show_frequently_visited && (tile_size_changed || cols_changed))) {
+                refresh_top_sites(s, false);
             }
-        }
-    );
-
-    global_core_api->get_setting(profile_id, orion::settings::start_page::vertical_alignment,
-        [weak](orion::GetSettingReply<orion::settings::StartPageAlignment> reply) {
-            VERIFY_LOG(reply.err);
-            auto strong = weak.lock();
-            if (!strong) return;
-            SearchRecommendations* s = SEARCH_RECOMMENDATIONS(strong.get());
-            s->cpp_data.state.vertical_alignment = reply.value;
-            apply_layout_and_visibility(s);
+            if (!prev.show_reading_list && cur.show_reading_list) {
+                refresh_reading_list(s);
+            }
+            if (!prev.show_privacy_summary && cur.show_privacy_summary) {
+                load_privacy_settings_and_refresh(s);
+            }
         }
     );
 
@@ -1691,7 +1899,7 @@ load_all_settings(SearchRecommendations* self)
             if (!strong) return;
             SearchRecommendations* s = SEARCH_RECOMMENDATIONS(strong.get());
             s->cpp_data.state.search_engine = reply.value;
-            apply_layout_and_visibility(s);
+            gtk_label_set_label(s->search_engine_badge, search_engine_display_name(reply.value));
         }
     );
 
@@ -1713,24 +1921,69 @@ attach_observers(SearchRecommendations* self)
             auto strong = weak.lock();
             if (!strong) return;
             SearchRecommendations* s = SEARCH_RECOMMENDATIONS(strong.get());
-            bool reload_sp = false;
+
+            const StartPageState prev = s->cpp_data.state;
+            bool bg_changed = false;
+            bool layout_changed = false;
+            bool privacy_changed = false;
+
             for (const auto& upd : change.updated) {
                 if (upd.profile_id != s->cpp_data.profile_id) continue;
-                if (upd.key == orion::settings::start_page::show_reading_list.key()) {
-                    g_reading_list_explicit_profiles.insert(s->cpp_data.profile_id);
-                }
-                if (upd.key == orion::settings::start_page::show_privacy_summary.key()) {
-                    g_privacy_summary_explicit_profiles.insert(s->cpp_data.profile_id);
-                }
-                if (upd.realm == "settings::start_page"
-                    || upd.key == orion::settings::search::search_engine.key()
-                    || upd.key == orion::settings::websites::content_blockers_setting_for_all_websites.key()
-                    || upd.key == orion::settings::websites::tracking_prevention_setting_for_all_websites.key()) {
-                    reload_sp = true;
+                if (upd.realm == "settings::start_page") {
+                    apply_start_page_setting_kv(
+                        s->cpp_data.state,
+                        upd.key,
+                        upd.new_value,
+                        &bg_changed,
+                        &layout_changed
+                    );
+                } else if (upd.key == orion::settings::search::search_engine.key()) {
+                    auto eng = s->cpp_data.state.search_engine;
+                    if (!orion::settings::unmarshal_value(upd.new_value, &eng)) {
+                        s->cpp_data.state.search_engine = eng;
+                        gtk_label_set_label(s->search_engine_badge, search_engine_display_name(eng));
+                    }
+                } else if (upd.key == orion::settings::websites::content_blockers_setting_for_all_websites.key()) {
+                    auto cb_val = orion::settings::ContentBlockersWebsiteSetting::on;
+                    if (!orion::settings::unmarshal_value(upd.new_value, &cb_val)) {
+                        s->cpp_data.state.content_blockers_enabled =
+                            (cb_val != orion::settings::ContentBlockersWebsiteSetting::off);
+                        privacy_changed = true;
+                    }
+                } else if (upd.key == orion::settings::websites::tracking_prevention_setting_for_all_websites.key()) {
+                    auto tp_val = orion::settings::TrackingPreventionWebsiteSetting::on;
+                    if (!orion::settings::unmarshal_value(upd.new_value, &tp_val)) {
+                        s->cpp_data.state.tracking_prevention_enabled =
+                            (tp_val != orion::settings::TrackingPreventionWebsiteSetting::off);
+                        privacy_changed = true;
+                    }
                 }
             }
-            if (reload_sp) {
-                load_all_settings(s);
+
+            if (layout_changed) {
+                apply_layout_and_visibility(s);
+            } else if (bg_changed) {
+                apply_background(s);
+            }
+
+            const auto& cur = s->cpp_data.state;
+            const bool tile_size_changed = (cur.tile_size != prev.tile_size);
+            const bool cols_changed = (cur.favorites_columns != prev.favorites_columns);
+
+            if ((!prev.show_favorites && cur.show_favorites) || (cur.show_favorites && tile_size_changed)) {
+                refresh_favorites(s);
+            }
+            if ((!prev.show_frequently_visited && cur.show_frequently_visited) ||
+                (cur.show_frequently_visited && (tile_size_changed || cols_changed))) {
+                refresh_top_sites(s, false);
+            }
+            if (!prev.show_reading_list && cur.show_reading_list) {
+                refresh_reading_list(s);
+            }
+            if (!prev.show_privacy_summary && cur.show_privacy_summary) {
+                load_privacy_settings_and_refresh(s);
+            } else if (privacy_changed && cur.show_privacy_summary && !s->compact_popover_mode) {
+                refresh_privacy_report(s);
             }
         }
     );
@@ -1751,8 +2004,12 @@ attach_observers(SearchRecommendations* self)
             auto strong = weak.lock();
             if (!strong) return;
             SearchRecommendations* s = SEARCH_RECOMMENDATIONS(strong.get());
-            if (s->cpp_data.state.show_frequently_visited) {
-                refresh_top_sites(s);
+            g_top_sites_cache.erase(s->cpp_data.profile_id.value);
+            if (!s->cpp_data.state.show_frequently_visited) return;
+            if (gtk_widget_get_mapped(GTK_WIDGET(s))) {
+                refresh_top_sites(s, true);
+            } else {
+                s->cpp_data.top_sites_dirty = true;
             }
         }
     );
@@ -1821,11 +2078,40 @@ on_quick_search_activate(GtkEntry* entry, gpointer user_data)
 }
 
 static void
-on_add_favorite_clicked(GtkButton* button, gpointer user_data)
+on_start_page_capture_pressed(
+    GtkGestureClick* /*gesture*/,
+    gint /*n_press*/,
+    gdouble x,
+    gdouble y,
+    gpointer user_data)
 {
-    (void)button;
     SearchRecommendations* self = SEARCH_RECOMMENDATIONS(user_data);
-    present_favorite_editor_dialog(self, std::nullopt, "", "");
+    GtkRoot* root = gtk_widget_get_root(GTK_WIDGET(self));
+    if (!root || !GTK_IS_WINDOW(root)) return;
+
+    GtkWidget* focus_widget = gtk_window_get_focus(GTK_WINDOW(root));
+    if (!focus_widget) return;
+
+    const bool focus_is_editable =
+        GTK_IS_EDITABLE(focus_widget) ||
+        GTK_IS_TEXT(focus_widget) ||
+        gtk_widget_get_ancestor(focus_widget, GTK_TYPE_ENTRY) != nullptr ||
+        gtk_widget_get_ancestor(focus_widget, GTK_TYPE_SEARCH_ENTRY) != nullptr;
+    if (!focus_is_editable) return;
+
+    GtkWidget* picked = gtk_widget_pick(GTK_WIDGET(self), x, y, GTK_PICK_DEFAULT);
+    if (picked) {
+        if (picked == GTK_WIDGET(self->quick_search_entry) ||
+            gtk_widget_is_ancestor(picked, GTK_WIDGET(self->quick_search_entry)) ||
+            widget_is_in_css_class_ancestor(picked, "sp-search-bar") ||
+            gtk_widget_get_ancestor(picked, GTK_TYPE_EDITABLE) != nullptr ||
+            GTK_IS_BUTTON(picked) ||
+            gtk_widget_get_ancestor(picked, GTK_TYPE_BUTTON) != nullptr) {
+            return;
+        }
+    }
+
+    gtk_window_set_focus(GTK_WINDOW(root), nullptr);
 }
 
 static void
@@ -2001,6 +2287,15 @@ search_recommendations_init(SearchRecommendations* self)
         );
     }
 
+    // Click-outside-to-unfocus: clicking anywhere on the Start Page canvas outside
+    // quick_search_entry and interactive tiles/buttons clears focus from any active
+    // search/address input cleanly.
+    GtkGesture* bg_click = gtk_gesture_click_new();
+    gtk_gesture_single_set_button(GTK_GESTURE_SINGLE(bg_click), 1);
+    gtk_event_controller_set_propagation_phase(GTK_EVENT_CONTROLLER(bg_click), GTK_PHASE_CAPTURE);
+    g_signal_connect(bg_click, "pressed", G_CALLBACK(on_start_page_capture_pressed), self);
+    gtk_widget_add_controller(GTK_WIDGET(self), GTK_EVENT_CONTROLLER(bg_click));
+
     apply_layout_and_visibility(self);
     update_clock_display(self);
 }
@@ -2045,6 +2340,9 @@ search_recommendations_map(GtkWidget* widget)
     SearchRecommendations* self = SEARCH_RECOMMENDATIONS(widget);
     update_clock_display(self);
     schedule_next_clock_tick(self);
+    if (self->cpp_data.top_sites_dirty && self->cpp_data.state.show_frequently_visited) {
+        refresh_top_sites(self, false);
+    }
 }
 
 static void
@@ -2076,7 +2374,6 @@ search_recommendations_class_init(SearchRecommendationsClass* klass)
 
     gtk_widget_class_bind_template_callback(widget_class, on_show_preferences_popover_button_clicked);
     gtk_widget_class_bind_template_callback(widget_class, on_quick_search_activate);
-    gtk_widget_class_bind_template_callback(widget_class, on_add_favorite_clicked);
 
     gtk_widget_class_bind_template_child(widget_class, SearchRecommendations, sp_bg_picture);
     gtk_widget_class_bind_template_child(widget_class, SearchRecommendations, sp_bg_scrim);
@@ -2090,7 +2387,6 @@ search_recommendations_class_init(SearchRecommendationsClass* klass)
     gtk_widget_class_bind_template_child(widget_class, SearchRecommendations, quick_search_entry);
     gtk_widget_class_bind_template_child(widget_class, SearchRecommendations, search_engine_badge);
     gtk_widget_class_bind_template_child(widget_class, SearchRecommendations, favorites_section);
-    gtk_widget_class_bind_template_child(widget_class, SearchRecommendations, add_favorite_button);
     gtk_widget_class_bind_template_child(widget_class, SearchRecommendations, favorites_flowbox);
     gtk_widget_class_bind_template_child(widget_class, SearchRecommendations, frequently_visited_section);
     gtk_widget_class_bind_template_child(widget_class, SearchRecommendations, top_sites_flowbox);

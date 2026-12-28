@@ -269,7 +269,7 @@ SETTING_VALUE(settings::start_page, show_frequently_visited, bool, true);
 SETTING_VALUE(settings::start_page, show_reading_list, bool, false);
 SETTING_VALUE(settings::start_page, show_privacy_summary, bool, false);
 SETTING_VALUE(settings::start_page, background_style, StartPageBackgroundStyle, StartPageBackgroundStyle::wallpaper_preset);
-SETTING_VALUE(settings::start_page, wallpaper_preset, std::string, "tahoe");
+SETTING_VALUE(settings::start_page, wallpaper_preset, std::string, "dynamic");
 SETTING_VALUE(settings::start_page, background_image_path, std::string, "");
 SETTING_VALUE(settings::start_page, background_blur, int64_t, 0);
 SETTING_VALUE(settings::start_page, background_dim, int64_t, 20);

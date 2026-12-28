@@ -540,14 +540,25 @@ init(int argc, char** argv, char** envp, int* exit_status)
     std::vector<std::string> launch_args;
     launch_args.reserve(static_cast<size_t>(argc) + 1);
     bool positional_only = false;
+    bool skip_next_uri_normalization = false;
     for (int i = 0; i < argc; ++i) {
         std::string arg = argv[i] ? argv[i] : "";
         if (i == 0) {
             launch_args.push_back(std::move(arg));
             continue;
         }
+        if (skip_next_uri_normalization) {
+            skip_next_uri_normalization = false;
+            launch_args.push_back(std::move(arg));
+            continue;
+        }
         if (!positional_only && arg == "--") {
             positional_only = true;
+            launch_args.push_back(std::move(arg));
+            continue;
+        }
+        if (!positional_only && arg == "--focus-tab") {
+            skip_next_uri_normalization = true;
             launch_args.push_back(std::move(arg));
             continue;
         }
@@ -593,15 +604,10 @@ init(int argc, char** argv, char** envp, int* exit_status)
         GVariant* args = g_variant_ref_sink(g_variant_new_strv(strv.data(), static_cast<gssize>(strv.size())));
         defer([args]{ g_variant_unref(args); });
 
-#if NDEBUG
         g_action_group_activate_action(G_ACTION_GROUP(app), "remote-activate", args);
         if (GDBusConnection* conn = g_application_get_dbus_connection(app)) {
             g_dbus_connection_flush_sync(conn, nullptr, nullptr);
         }
-#else
-        RAISE(orion::ErrorCode::assert, "attempted debug launch but another instance of the app was already running,\n"
-            "close that to ensure you're interacting with a new instance");
-#endif
     }
     else
     {

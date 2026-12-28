@@ -234,7 +234,7 @@ manage_website_data_dialog_init(ManageWebsiteDataDialog* win)
     g_signal_connect(done_btn, "clicked", G_CALLBACK(on_done_clicked), win);
     gtk_box_append(win->footer_box, done_btn);
 
-    // Reparent template sheet_body into pure-GPU Tahoe sheet chrome
+    // Reparent template sheet_body into pure-GPU CirrusKit sheet chrome
     GtkWidget* body = GTK_WIDGET(win->sheet_body);
     g_object_ref(body);
     adw_dialog_set_child(ADW_DIALOG(win), nullptr);

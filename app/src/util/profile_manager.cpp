@@ -188,10 +188,7 @@ void
 open_new_window_with_uri(
     orion::ProfileId profile_id, FocusMode focus_mode, PrivateMode private_mode, const std::string& uri)
 {
-    // Find a unique window name - relevant only for private windows
-    find_unique_window_name(profile_id, PrivateMode::yes,
-    [profile_id,focus_mode,private_mode,uri](std::string unique_private_name){
-
+    auto create_and_open = [profile_id, focus_mode, private_mode, uri](std::string unique_private_name) {
         orion::CreateWindowQuery query{
             .profile_id = profile_id,
             .is_tab_group = true,
@@ -205,29 +202,38 @@ open_new_window_with_uri(
         } else {
             query.is_private = true;
             query.icon_name = "hand-openyay-symbolic";
-            query.name = unique_private_name;
+            query.name = std::move(unique_private_name);
         }
 
-        global_core_api->create_window(query, [profile_id,private_mode,uri](orion::CreateWindowReply reply){
+        global_core_api->create_window(query, [profile_id, private_mode, uri](orion::CreateWindowReply reply){
             VERIFY_LOG(reply.err);
             orion::WindowId window_id = reply.id;
 
-            orion::CreateTabQuery query{
+            orion::CreateTabQuery tab_query{
                 .window_id = reply.id,
                 .uri = uri,
             };
 
             if (uri == "" || uri == "orion://newtab/") {
-                query.name = _("Start Page");
+                tab_query.name = _("Start Page");
             }
 
-            global_core_api->create_tab(query, [profile_id,window_id,private_mode](orion::CreateTabReply reply){
+            global_core_api->create_tab(tab_query, [profile_id, window_id, private_mode](orion::CreateTabReply reply){
                 VERIFY_LOG(reply.err);
                 
                 open_window(profile_id, window_id, private_mode);
             });
         });
-    });
+    };
+
+    if (private_mode == PrivateMode::no) {
+        // Non-private tab group windows always have an empty name; skip redundant DB lookups.
+        create_and_open({});
+        return;
+    }
+
+    // Find a unique window name - relevant only for private windows
+    find_unique_window_name(profile_id, PrivateMode::yes, std::move(create_and_open));
 }
 
 void
@@ -359,14 +365,14 @@ register_window_change_observer(orion::ProfileId profile_id)
 // - new_window
 // - new_private_window.
 static void
-open_impl(orion::ProfileId profile_id, bool from_snapshot)
+open_impl(orion::ProfileId profile_id, bool from_snapshot, const std::string& initial_uri = {})
 {
     register_window_change_observer(profile_id);
 
     orion::gtk::WeakRefWrapper app_weak(g_application_get_default());
 
     global_core_api->get_setting(profile_id, ::orion::settings::general::app_opens_with,
-    [app_weak, profile_id, from_snapshot](GetSettingReply<AppOpensWith> setting_reply){
+    [app_weak, profile_id, from_snapshot, initial_uri](GetSettingReply<AppOpensWith> setting_reply){
         VERIFY_LOG(setting_reply.err);
 
         AppOpensWith opens_with = setting_reply.value;
@@ -374,22 +380,25 @@ open_impl(orion::ProfileId profile_id, bool from_snapshot)
         if (!app_opens_with_restored_session(opens_with) && !from_snapshot) {
             // Clean up backend: delete unsaved tab groups (both private and non-private)
             // and reset has_ui_window flags
-            cleanup_backend_windows(profile_id, opens_with, [profile_id,opens_with]{
+            cleanup_backend_windows(profile_id, opens_with, [profile_id, opens_with, initial_uri]{
                 PrivateMode private_mode = PrivateMode::no;
                 if (opens_with == AppOpensWith::new_private_window) {
                     private_mode = PrivateMode::yes;
                 }
-                open_new_window(profile_id, FocusMode::no, private_mode);
+                if (!initial_uri.empty()) {
+                    open_new_window_with_uri(profile_id, FocusMode::no, private_mode, initial_uri);
+                } else {
+                    open_new_window(profile_id, FocusMode::no, private_mode);
+                }
             });
             return;
         }
 
         global_core_api->get_windows_by_query(profile_id,
-        [app_weak,profile_id,opens_with](orion::GetWindowsReply reply){
+        [app_weak, profile_id, opens_with, initial_uri](orion::GetWindowsReply reply){
             VERIFY_LOG(reply.err);
 
-            const auto& windows = reply.windows;
-
+            std::vector<orion::WindowDto> windows = std::move(reply.windows);
             std::vector<orion::WindowId> delete_window_ids{};
 
             if (opens_with == AppOpensWith::all_non_private_windows_from_last_session) {
@@ -399,46 +408,44 @@ open_impl(orion::ProfileId profile_id, bool from_snapshot)
                         delete_window_ids.push_back(window.id);
                     }
                 }
+                if (!delete_window_ids.empty()) {
+                    std::erase_if(windows, [](const orion::WindowDto& w) { return w.is_private; });
+                }
             }
 
-            // Do not capture a (stale) copy of windows vector here, perform another get query instead
-            // to get a fresh list of windows (some of them might have been deleted). The same is true
-            // for selected window.
-            auto perform = [app_weak,profile_id,opens_with]{
-                global_core_api->get_windows_by_query(profile_id,
-                [app_weak,profile_id,opens_with](orion::GetWindowsReply reply){
+            // Reuse the already-fetched window list directly (avoiding a redundant second
+            // get_windows_by_query SQLite roundtrip on startup).
+            auto perform = [app_weak, profile_id, opens_with, initial_uri, windows = std::move(windows)]() mutable {
+                global_core_api->get_selected_window_id(profile_id,
+                [app_weak, profile_id, opens_with, initial_uri, windows = std::move(windows)](orion::GetSelectedWindowIdReply reply){
                     VERIFY_LOG(reply.err);
-                    const auto& windows = reply.windows;
+
+                    orion::GetSelectedWindowIdReply selected_window = reply;
+
+                    auto app_strong = app_weak.lock();
+                    if (!app_strong) return;
+                    GApplication* app = G_APPLICATION(app_strong.get());
                     
-                    global_core_api->get_selected_window_id(profile_id,
-                    [app_weak,profile_id,opens_with,windows](orion::GetSelectedWindowIdReply reply){
-                        VERIFY_LOG(reply.err);
+                    // Find and show all windows that have a UI window
+                    std::vector<orion::WindowDto> owning_windows;
+                    std::copy_if(
+                        windows.begin(), windows.end(),
+                        std::back_inserter(owning_windows),
+                        [](const orion::WindowDto& window){ return window.has_ui_window; }
+                    );
 
-                        orion::GetSelectedWindowIdReply selected_window = reply;
-
-                        auto app_strong = app_weak.lock();
-                        if (!app_strong) return;
-                        GApplication* app = G_APPLICATION(app_strong.get());
-                        
-                        // Find and show all windows that have a UI window
-                        std::vector<orion::WindowDto> owning_windows;
-                        std::copy_if(
-                            windows.begin(), windows.end(),
-                            std::back_inserter(owning_windows),
-                            [](const orion::WindowDto& window){ return window.has_ui_window; }
+                    if (selected_window.window_id.value) {
+                        // Reorder owning windows so that the selected window is the first one
+                        std::stable_partition(
+                            owning_windows.begin(), owning_windows.end(),
+                            [selected_window](const orion::WindowDto& window){
+                                return window.id == selected_window.window_id;
+                            }
                         );
+                    }
 
-                        if (selected_window.window_id.value) {
-                            // Reorder owning windows so that the selected window is the first one
-                            std::stable_partition(
-                                owning_windows.begin(), owning_windows.end(),
-                                [selected_window](const orion::WindowDto& window){
-                                    return window.id == selected_window.window_id;
-                                }
-                            );
-                        }
-
-                        if (!owning_windows.empty()) {
+                    if (!owning_windows.empty()) {
+                        if (initial_uri.empty()) {
                             // Show all windows that should have a UI window
                             for (const orion::WindowDto& window : owning_windows) {
                                 orion::PrivateMode private_mode = window.is_private
@@ -448,31 +455,121 @@ open_impl(orion::ProfileId profile_id, bool from_snapshot)
                                 gtk_window_present(GTK_WINDOW(win));
                             }
                         } else {
-                            // No windows with a UI window
-                            if (selected_window.window_id.value && selected_window.window_exists) {
-                                orion::WindowId window_id = selected_window.window_id;
-                                orion::PrivateMode private_mode = selected_window.is_private
-                                    ? orion::PrivateMode::yes
-                                    : orion::PrivateMode::no;
+                            // Pre-create and select the CLI URI tab in the target restored window so
+                            // it loads immediately as the active tab without flashing another page first.
+                            size_t target_idx = 0;
+                            for (size_t i = 0; i < owning_windows.size(); ++i) {
+                                if (!owning_windows[i].is_private) {
+                                    target_idx = i;
+                                    break;
+                                }
+                            }
+                            const orion::WindowId target_window_id = owning_windows[target_idx].id;
+
+                            orion::CreateTabQuery tab_query{
+                                .window_id = target_window_id,
+                                .uri = initial_uri,
+                            };
+                            global_core_api->create_tab(tab_query,
+                            [app_weak, profile_id, owning_windows = std::move(owning_windows), target_idx, target_window_id]
+                            (orion::CreateTabReply tab_reply) {
+                                VERIFY_LOG(tab_reply.err);
+                                auto show_all = [app_weak, profile_id, owning_windows, target_idx]() {
+                                    auto strong = app_weak.lock();
+                                    if (!strong) return;
+                                    GApplication* app_ptr = G_APPLICATION(strong.get());
+                                    for (size_t i = 0; i < owning_windows.size(); ++i) {
+                                        if (i == target_idx) continue;
+                                        const orion::WindowDto& window = owning_windows[i];
+                                        orion::PrivateMode private_mode = window.is_private
+                                            ? orion::PrivateMode::yes
+                                            : orion::PrivateMode::no;
+                                        MainWindow* win = main_window_new_from_backend(app_ptr, profile_id, window.id, private_mode);
+                                        gtk_window_present(GTK_WINDOW(win));
+                                    }
+                                    const orion::WindowDto& target_win = owning_windows[target_idx];
+                                    orion::PrivateMode target_private = target_win.is_private
+                                        ? orion::PrivateMode::yes
+                                        : orion::PrivateMode::no;
+                                    MainWindow* win = main_window_new_from_backend(app_ptr, profile_id, target_win.id, target_private);
+                                    gtk_window_present(GTK_WINDOW(win));
+                                };
+
+                                if (tab_reply.id.value) {
+                                    orion::UpdateWindowQuery update_query{
+                                        .id = target_window_id,
+                                        .selected_tab_id = tab_reply.id,
+                                        .update_selected_tab_id = true,
+                                    };
+                                    global_core_api->update_window(update_query, [show_all](orion::Error err) {
+                                        VERIFY_LOG(err);
+                                        show_all();
+                                    });
+                                } else {
+                                    show_all();
+                                }
+                            });
+                        }
+                    } else {
+                        // No windows with a UI window
+                        if (selected_window.window_id.value && selected_window.window_exists) {
+                            orion::WindowId window_id = selected_window.window_id;
+                            orion::PrivateMode private_mode = selected_window.is_private
+                                ? orion::PrivateMode::yes
+                                : orion::PrivateMode::no;
+                            if (initial_uri.empty()) {
                                 MainWindow* win = main_window_new_from_backend(app, profile_id, window_id, private_mode);
                                 gtk_window_present(GTK_WINDOW(win));
                             } else {
-                                // No selected window or the selected window does not exist
-                                PrivateMode private_mode = PrivateMode::no;
-                                if (opens_with == AppOpensWith::new_private_window) {
-                                    private_mode = PrivateMode::yes;
-                                }
+                                orion::CreateTabQuery tab_query{
+                                    .window_id = window_id,
+                                    .uri = initial_uri,
+                                };
+                                global_core_api->create_tab(tab_query,
+                                [app_weak, profile_id, window_id, private_mode](orion::CreateTabReply tab_reply) {
+                                    VERIFY_LOG(tab_reply.err);
+                                    auto show_win = [app_weak, profile_id, window_id, private_mode]() {
+                                        auto strong = app_weak.lock();
+                                        if (!strong) return;
+                                        MainWindow* win = main_window_new_from_backend(
+                                            G_APPLICATION(strong.get()), profile_id, window_id, private_mode);
+                                        gtk_window_present(GTK_WINDOW(win));
+                                    };
+                                    if (tab_reply.id.value) {
+                                        orion::UpdateWindowQuery update_query{
+                                            .id = window_id,
+                                            .selected_tab_id = tab_reply.id,
+                                            .update_selected_tab_id = true,
+                                        };
+                                        global_core_api->update_window(update_query, [show_win](orion::Error err) {
+                                            VERIFY_LOG(err);
+                                            show_win();
+                                        });
+                                    } else {
+                                        show_win();
+                                    }
+                                });
+                            }
+                        } else {
+                            // No selected window or the selected window does not exist
+                            PrivateMode private_mode = PrivateMode::no;
+                            if (opens_with == AppOpensWith::new_private_window) {
+                                private_mode = PrivateMode::yes;
+                            }
+                            if (!initial_uri.empty()) {
+                                open_new_window_with_uri(profile_id, FocusMode::no, private_mode, initial_uri);
+                            } else {
                                 open_new_window(profile_id, FocusMode::no, private_mode);
                             }
                         }
-                    });
+                    }
                 });
             };
 
             if (delete_window_ids.empty()) {
                 perform();
             } else {
-                global_core_api->delete_windows(delete_window_ids, [perform](orion::Error err){
+                global_core_api->delete_windows(delete_window_ids, [perform = std::move(perform)](orion::Error err) mutable {
                     VERIFY_LOG(err);
                     perform();
                 });
@@ -482,10 +579,10 @@ open_impl(orion::ProfileId profile_id, bool from_snapshot)
 }
 
 void
-open(orion::ProfileId profile_id)
+open(orion::ProfileId profile_id, const std::string& initial_uri)
 {
-    orion::log_verbose("profile::open: profile_id=%lld", profile_id.value);
-    open_impl(profile_id, false);
+    orion::log_verbose("profile::open: profile_id=%lld initial_uri=%s", profile_id.value, initial_uri.c_str());
+    open_impl(profile_id, false, initial_uri);
 }
 
 void

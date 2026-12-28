@@ -9,7 +9,7 @@
     <file alias="css/reader_mode_fonts.css" compressed="true">data/css/reader_mode_fonts.css</file>
 
     <!-- Curated photographic Start Page wallpapers -->
-    <file alias="wallpapers/tahoe-twilight.jpg">data/wallpapers/tahoe-twilight.jpg</file>
+    <file alias="wallpapers/sierra-twilight.jpg">data/wallpapers/sierra-twilight.jpg</file>
     <file alias="wallpapers/alpine-morning.jpg">data/wallpapers/alpine-morning.jpg</file>
     <file alias="wallpapers/pacific-coast.jpg">data/wallpapers/pacific-coast.jpg</file>
     <file alias="wallpapers/sierra-dunes.jpg">data/wallpapers/sierra-dunes.jpg</file>

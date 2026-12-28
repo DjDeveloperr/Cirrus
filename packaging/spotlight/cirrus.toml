@@ -1,0 +1,20 @@
+version = 1
+id = "cirrus"
+name = "Cirrus Browser"
+description = "Switch open Cirrus tabs, search bookmarks & history, or open URLs"
+icon = "com.cirrus.Browser"
+accent = "#0a84ff"
+tab = "Browser"
+keywords = ["c", "cirrus", "tab", "tabs", "b", "web", "bm", "hist"]
+global_search = true
+min_query_len = 2
+debounce_ms = 80
+timeout_ms = 1500
+priority = 92
+supports_status = true
+supports_empty_query = true
+enabled = true
+
+[transport]
+kind = "stdio"
+command = ["~/.local/bin/spotlight-provider-cirrus"]

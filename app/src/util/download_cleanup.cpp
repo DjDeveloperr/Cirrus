@@ -17,7 +17,7 @@ cleanup_downloads(
         orion::settings::RemoveDownloadItemsMode mode = reply.value;
         orion::Error err = MAKE_ERROR(ErrorCode::not_implemented, "cleanup_downloads: unhandled RemoveDownloadItemsMode");
 
-        switch (reply.value) {
+        switch (mode) {
             case orion::settings::RemoveDownloadItemsMode::manually:
                 if (trigger == CleanupDownloadsTrigger::manual) {
                     orion::DeleteDownloadsQuery query{
@@ -33,6 +33,7 @@ cleanup_downloads(
                         );
                         if (done_cb) done_cb(orion::Error::ok());
                     });
+                    return;
                 }
                 err = orion::Error::ok();
                 break;
@@ -54,6 +55,7 @@ cleanup_downloads(
                         }
                         if (done_cb) done_cb(orion::Error::ok());
                     });
+                    return;
                 }
                 err = orion::Error::ok();
                 break;
@@ -65,7 +67,7 @@ cleanup_downloads(
             case orion::settings::RemoveDownloadItemsMode::not_set:
                 break;
         }
-        done_cb(err);
+        if (done_cb) done_cb(err);
     });
 }
 

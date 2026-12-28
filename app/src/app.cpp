@@ -11,6 +11,7 @@
 #include <cctype>
 #include <filesystem>
 #include <iostream>
+#include <optional>
 #include <string>
 #include <chrono>
 #include <sys/stat.h>
@@ -116,6 +117,11 @@ namespace {
 
         std::vector<std::string> pending_startup_args;
         std::vector<std::string> pending_extra_window_uris;
+        std::string pending_window_activation_token;
+        std::optional<orion::TabId> pending_focus_tab_id;
+        std::string pending_focus_activation_token;
+        orion::ProfileId default_profile_id = orion::ProfileId{0};
+        guint deferred_startup_cleanup_id = 0;
     };
 }
 
@@ -1310,10 +1316,10 @@ orion_app_apply_current_theme(OrionApp* app)
 
     switch (theme) {
         case orion::settings::Theme::light:
-            adw_style_manager_set_color_scheme(style_manager, ADW_COLOR_SCHEME_PREFER_LIGHT);
+            adw_style_manager_set_color_scheme(style_manager, ADW_COLOR_SCHEME_FORCE_LIGHT);
             break;
         case orion::settings::Theme::dark:
-            adw_style_manager_set_color_scheme(style_manager, ADW_COLOR_SCHEME_PREFER_DARK);
+            adw_style_manager_set_color_scheme(style_manager, ADW_COLOR_SCHEME_FORCE_DARK);
             break;
         case orion::settings::Theme::monochrome_black:
         case orion::settings::Theme::monochrome_graphite:
@@ -1685,6 +1691,17 @@ orion_app_handle_tabs_change(OrionApp* app, const orion::TabsChange& change)
     }
 }
 
+struct ParsedCliArgs {
+    std::vector<std::string> uris;
+    bool new_window = false;
+    bool private_mode = false;
+    bool had_rejected_uris = false;
+    std::optional<orion::TabId> focus_tab_id;
+    std::string activation_token;
+};
+
+static ParsedCliArgs parse_cli_args(const std::vector<std::string>& args, bool is_remote);
+
 void
 orion_app_startup(OrionApp* self)
 {
@@ -1709,8 +1726,9 @@ orion_app_startup(OrionApp* self)
 
     self->is_running = true;
 
-    // Open the default profile
-    global_core_api->get_default_profile_id([](orion::GetDefaultProfileIdReply reply) {
+    // Open the default profile immediately without blocking behind startup cleanup
+    orion::gtk::WeakRefWrapper app_weak(self);
+    global_core_api->get_default_profile_id([app_weak](orion::GetDefaultProfileIdReply reply) {
         VERIFY_LOG(reply.err);
         orion::ProfileId default_profile_id = reply.profile_id;
 
@@ -1732,17 +1750,72 @@ orion_app_startup(OrionApp* self)
         orion::libsecret::test_libsecret(APPLICATION_ID);
         orion::punycode::punycode_test();
 #endif
-        
+
         //orion::libsecret::log_password_items(APPLICATION_ID);
         //orion::polkit::verify_password();
         //orion::portal_secret::test_portal_secret();
         //orion::libportal::test_libportal();
 
-        orion_app_for_each_profile(orion_app_get_profile_fns_for_quit_and_start(true),
-        [default_profile_id](orion::Error err){
-            VERIFY_LOG(err);
-            orion::profile::open(default_profile_id);
-        });
+        std::string initial_uri;
+        if (auto app_strong = app_weak.lock()) {
+            OrionApp* app = ORION_APP(app_strong.get());
+            app->cpp_data.default_profile_id = default_profile_id;
+
+            // Apply saved theme immediately BEFORE opening the initial window so frame 1
+            // renders directly in the user's theme with zero Light-to-Dark flash.
+            orion_app_update_theme(app, default_profile_id);
+
+            // Consume the first CLI URI on cold launch so profile::open() creates the
+            // initial tab directly with that URI (zero Start Page flash).
+            if (!app->cpp_data.pending_startup_args.empty()) {
+                ParsedCliArgs parsed = parse_cli_args(app->cpp_data.pending_startup_args, /*is_remote=*/false);
+                if (!parsed.private_mode && !parsed.new_window && !parsed.focus_tab_id.has_value() && !parsed.uris.empty()) {
+                    initial_uri = parsed.uris.front();
+                    if (parsed.uris.size() > 1) {
+                        app->cpp_data.pending_extra_window_uris.insert(
+                            app->cpp_data.pending_extra_window_uris.end(),
+                            parsed.uris.begin() + 1,
+                            parsed.uris.end());
+                    }
+                    if (!parsed.activation_token.empty()) {
+                        app->cpp_data.pending_window_activation_token = std::move(parsed.activation_token);
+                    }
+                    app->cpp_data.pending_startup_args.clear();
+                }
+            }
+
+            // Defer non-critical download & private cache cleanup until after first paint.
+            if (app->cpp_data.deferred_startup_cleanup_id == 0) {
+                auto* weak_holder = new orion::gtk::WeakRefWrapper(app);
+                app->cpp_data.deferred_startup_cleanup_id = g_timeout_add_seconds_full(
+                    G_PRIORITY_LOW,
+                    3,
+                    +[](gpointer user_data) -> gboolean {
+                        auto* holder = static_cast<orion::gtk::WeakRefWrapper*>(user_data);
+                        auto strong = holder->lock();
+                        if (!strong) {
+                            return G_SOURCE_REMOVE;
+                        }
+                        OrionApp* app = ORION_APP(strong.get());
+                        app->cpp_data.deferred_startup_cleanup_id = 0;
+                        if (!app->is_running || app->is_quitting) {
+                            return G_SOURCE_REMOVE;
+                        }
+                        orion_app_for_each_profile(
+                            orion_app_get_profile_fns_for_quit_and_start(true),
+                            [](orion::Error err) {
+                                VERIFY_LOG(err);
+                            });
+                        return G_SOURCE_REMOVE;
+                    },
+                    weak_holder,
+                    +[](gpointer user_data) {
+                        delete static_cast<orion::gtk::WeakRefWrapper*>(user_data);
+                    });
+            }
+        }
+
+        orion::profile::open(default_profile_id, initial_uri);
     });
 
     self->cpp_data.tabs_change_observer = global_core_api->tabs_change().add_observer(
@@ -1794,14 +1867,6 @@ orion_app_dbus_unregister(GApplication* app, GDBusConnection* conn, const char* 
 {
     orion::log_verbose("orion_app_dbus_unregister");
 }
-
-struct ParsedCliArgs {
-    std::vector<std::string> uris;
-    bool new_window = false;
-    bool private_mode = false;
-    bool had_rejected_uris = false;
-    std::string activation_token;
-};
 
 static bool
 is_allowed_cli_uri(const std::string& uri, bool is_remote)
@@ -1893,7 +1958,17 @@ parse_cli_args(const std::vector<std::string>& args, bool is_remote)
 {
     ParsedCliArgs parsed;
     constexpr std::string_view kActivationTokenPrefix = "--orion-activation-token=";
+    constexpr std::string_view kFocusTabPrefix = "--focus-tab=";
     bool positional_only = false;
+
+    auto try_set_focus_tab = [&parsed](const std::string& raw_id) {
+        int64_t tab_id_val = 0;
+        if (!orion::str::try_parse_int64(raw_id, &tab_id_val) && tab_id_val > 0) {
+            parsed.focus_tab_id = orion::TabId{tab_id_val};
+        } else {
+            orion::log_warning("parse_cli_args: invalid --focus-tab id: %s", raw_id.c_str());
+        }
+    };
 
     // Skip argv[0] (executable path)
     for (size_t i = 1; i < args.size(); ++i) {
@@ -1909,6 +1984,16 @@ parse_cli_args(const std::vector<std::string>& args, bool is_remote)
             }
             if (arg.rfind(kActivationTokenPrefix, 0) == 0) {
                 parsed.activation_token = arg.substr(kActivationTokenPrefix.size());
+                continue;
+            }
+            if (arg == "--focus-tab") {
+                if (i + 1 < args.size()) {
+                    try_set_focus_tab(args[++i]);
+                }
+                continue;
+            }
+            if (arg.rfind(kFocusTabPrefix, 0) == 0) {
+                try_set_focus_tab(arg.substr(kFocusTabPrefix.size()));
                 continue;
             }
             if (arg == "--private" || arg == "--incognito" || arg == "--private-window" || arg == "--inprivate") {
@@ -1941,6 +2026,38 @@ parse_cli_args(const std::vector<std::string>& args, bool is_remote)
     }
 
     return parsed;
+}
+
+static bool
+focus_tab_by_id(OrionApp* self, orion::TabId tab_id, const std::string& activation_token)
+{
+    if (!self || tab_id.value <= 0) {
+        return false;
+    }
+
+    for (GList* l = gtk_application_get_windows(GTK_APPLICATION(self)); l != nullptr; l = l->next) {
+        if (!MAIN_IS_WINDOW(l->data)) {
+            continue;
+        }
+        MainWindow* win = MAIN_WINDOW(l->data);
+        OrionWebviewTabView* tab_view = main_window_get_webview_tab_view(win);
+        if (!tab_view) {
+            continue;
+        }
+        AdwTabPage* page = orion_webview_tab_view_get_page_with_tab_id(tab_view, tab_id);
+        if (!page) {
+            continue;
+        }
+
+        orion_webview_tab_view_set_selected_page(tab_view, page);
+        if (!activation_token.empty()) {
+            gtk_window_set_startup_id(GTK_WINDOW(win), activation_token.c_str());
+        }
+        gtk_window_present(GTK_WINDOW(win));
+        return true;
+    }
+
+    return false;
 }
 
 static MainWindow*
@@ -2049,6 +2166,24 @@ open_parsed_cli_args(
     MainWindow* loaded_window_override = nullptr,
     bool reuse_empty_initial_tab = false)
 {
+    if (parsed.focus_tab_id.has_value()) {
+        if (focus_tab_by_id(self, *parsed.focus_tab_id, parsed.activation_token)) {
+            return;
+        }
+        if (parsed.uris.empty() && !parsed.new_window && !parsed.private_mode) {
+            if (MainWindow* existing = loaded_window_override ? loaded_window_override : find_target_main_window(self, false)) {
+                if (!parsed.activation_token.empty()) {
+                    gtk_window_set_startup_id(GTK_WINDOW(existing), parsed.activation_token.c_str());
+                }
+                gtk_window_present(GTK_WINDOW(existing));
+            } else {
+                self->cpp_data.pending_focus_tab_id = parsed.focus_tab_id;
+                self->cpp_data.pending_focus_activation_token = parsed.activation_token;
+            }
+            return;
+        }
+    }
+
     if (!parsed.uris.empty() && !parsed.new_window && !parsed.private_mode) {
         MainWindow* target = loaded_window_override ? loaded_window_override : find_target_main_window(self, false);
         if (target && main_window_get_webview_tab_view(target)) {
@@ -2057,7 +2192,9 @@ open_parsed_cli_args(
         }
     }
 
-    orion::ProfileId profile_id = orion::ProfileId{1};
+    orion::ProfileId profile_id = self->cpp_data.default_profile_id.value
+        ? self->cpp_data.default_profile_id
+        : orion::ProfileId{1};
     orion::profile::FocusMode focus_mode = orion::profile::FocusMode::no;
     orion::PrivateMode private_mode = parsed.private_mode ? orion::PrivateMode::yes : orion::PrivateMode::no;
 
@@ -2081,7 +2218,10 @@ open_parsed_cli_args(
 
     if (!parsed.uris.empty()) {
         if (parsed.uris.size() > 1) {
-            self->cpp_data.pending_extra_window_uris.assign(parsed.uris.begin() + 1, parsed.uris.end());
+            self->cpp_data.pending_extra_window_uris.insert(
+                self->cpp_data.pending_extra_window_uris.end(),
+                parsed.uris.begin() + 1,
+                parsed.uris.end());
         }
         orion::profile::open_new_window_with_uri(profile_id, focus_mode, private_mode, parsed.uris.front());
         return;
@@ -2106,6 +2246,20 @@ orion_app_handle_window_loaded(OrionApp* self, MainWindow* win)
         return;
     }
 
+    if (self->cpp_data.pending_focus_tab_id.has_value()) {
+        if (focus_tab_by_id(self, *self->cpp_data.pending_focus_tab_id, self->cpp_data.pending_focus_activation_token)) {
+            self->cpp_data.pending_focus_tab_id.reset();
+            self->cpp_data.pending_focus_activation_token.clear();
+        }
+    }
+
+    if (!self->cpp_data.pending_window_activation_token.empty()) {
+        std::string token = std::move(self->cpp_data.pending_window_activation_token);
+        self->cpp_data.pending_window_activation_token.clear();
+        gtk_window_set_startup_id(GTK_WINDOW(win), token.c_str());
+        gtk_window_present(GTK_WINDOW(win));
+    }
+
     if (!self->cpp_data.pending_extra_window_uris.empty()) {
         auto extra_uris = std::move(self->cpp_data.pending_extra_window_uris);
         self->cpp_data.pending_extra_window_uris.clear();
@@ -2120,8 +2274,18 @@ orion_app_handle_window_loaded(OrionApp* self, MainWindow* win)
     self->cpp_data.pending_startup_args.clear();
 
     ParsedCliArgs parsed = parse_cli_args(args, /*is_remote=*/false);
-    if (parsed.uris.empty() && !parsed.private_mode) {
+    if (parsed.uris.empty() && !parsed.private_mode && !parsed.focus_tab_id.has_value()) {
         return;
+    }
+
+    if (parsed.focus_tab_id.has_value()) {
+        if (!focus_tab_by_id(self, *parsed.focus_tab_id, parsed.activation_token)) {
+            self->cpp_data.pending_focus_tab_id = parsed.focus_tab_id;
+            self->cpp_data.pending_focus_activation_token = parsed.activation_token;
+        }
+        if (parsed.uris.empty() && !parsed.private_mode) {
+            return;
+        }
     }
 
     if (parsed.private_mode) {
@@ -2155,7 +2319,7 @@ on_remote_activate(GAction* action, GVariant* parameter, OrionApp* self)
     }
 
     ParsedCliArgs parsed = parse_cli_args(args, /*is_remote=*/true);
-    if (parsed.uris.empty() && parsed.had_rejected_uris && !parsed.new_window && !parsed.private_mode) {
+    if (parsed.uris.empty() && parsed.had_rejected_uris && !parsed.new_window && !parsed.private_mode && !parsed.focus_tab_id.has_value()) {
         return;
     }
     open_parsed_cli_args(self, parsed);
@@ -2179,6 +2343,10 @@ void
 orion_app_cleanup(OrionApp* self)
 {
     orion::log_verbose("orion_app_cleanup");
+    if (self->cpp_data.deferred_startup_cleanup_id != 0) {
+        g_source_remove(self->cpp_data.deferred_startup_cleanup_id);
+        self->cpp_data.deferred_startup_cleanup_id = 0;
+    }
     dew_mpris_shutdown();
     orion::icp::shutdown_managed_daemon();
 

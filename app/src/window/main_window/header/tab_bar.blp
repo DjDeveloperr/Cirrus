@@ -160,12 +160,13 @@ template $TabBar : Box {
               styles [
                 "tab"
               ]
-              spacing: 8;
+              spacing: 6;
               halign:fill;
               width-request: bind $get_tab_bar(row.root) as <$TabBar>.tab-width as <int>;
               Box {
                 halign: center;
-                spacing:4;
+                hexpand: true;
+                spacing: 6;
                 orientation:horizontal;
                 Image {
                   halign:center;

@@ -6,6 +6,8 @@
 
 #include <gtk/gtk.h>
 
+#include <unordered_map>
+
 #include <core/settings.h>
 
 #include "util/css_util.h"
@@ -279,318 +281,205 @@ bind_to_settings(ProfileDataHolder* self, orion::ProfileId profile_id)
 {
     orion::gtk::WeakRefWrapper self_weak(self);
 
-    {
-        for(const auto* setting : get_forwarded_settings_array())
-        {
-            orion::GetSettingQuery query {
-                .profile_id = profile_id,
-                .key = setting->key(),
-                .realm = setting->realm(),
-                .key_name = setting->key_name(),
-                .type = setting->type(),
-                .default_value = setting->default_value_as_string()
-            };
+#if defined(ENABLE_WEBKIT) && ENABLE_WEBKIT
+    // NOTE: these enables are updated on the UI thread inside the single batched settings reply
+    // before the settings_change observer acts on them.
+    auto font_size_observer_enable = std::make_shared<bool>(false);
+    auto dark_mode_observer_enable = std::make_shared<bool>(false);
+    auto element_blocker_list_observer_enable = std::make_shared<bool>(false);
+    auto font_family_observer_enable = std::make_shared<bool>(false);
+    auto disable_sticky_observer_enable = std::make_shared<bool>(false);
+    auto enable_page_tweaks_observer_enable = std::make_shared<bool>(false);
+#endif
 
-            std::string action_name = orion::gtk::setting_db_key_to_action_name(query.key);
+    // Batch-load all profile settings (all FORWARDED_REALMS + website-specific page tweaks)
+    // in a single SQLite query instead of 100+ individual roundtrips on startup.
+    global_core_api->get_settings_by_key_prefix(
+        profile_id,
+        "",
+        [self_weak
+#if defined(ENABLE_WEBKIT) && ENABLE_WEBKIT
+         ,
+         font_size_observer_enable,
+         dark_mode_observer_enable,
+         element_blocker_list_observer_enable,
+         font_family_observer_enable,
+         disable_sticky_observer_enable,
+         enable_page_tweaks_observer_enable
+#endif
+        ](orion::GetSettingsByKeyPrefixReply reply) {
+            VERIFY_LOG(reply.err);
 
-            global_core_api->get_setting_raw(query, [self_weak, action_name](orion::GetSettingReply<std::string> reply){
-                VERIFY_LOG(reply.err);
+            auto self_strong = self_weak.lock();
+            if (!self_strong) return;
+            ProfileDataHolder* self = APP_PROFILE_DATA_HOLDER(self_strong.get());
 
-                auto self_strong = self_weak.lock();
-                if(!self_strong) return;
-                ProfileDataHolder* self = APP_PROFILE_DATA_HOLDER(self_strong.get());
+            std::unordered_map<std::string, orion::RawSettingDto> db_settings;
+            db_settings.reserve(reply.settings.size());
+            for (const auto& raw : reply.settings) {
+                db_settings.emplace(raw.key, raw);
+            }
 
-                if(self->wrapper.settings_map.contains(action_name))
-                {
-                    orion::log_error("attempted to init setting but already had value for action name %s", action_name.c_str());
-                    return;
+            for (const auto* setting : get_forwarded_settings_array()) {
+                const std::string key = setting->key();
+                std::string value;
+                auto it = db_settings.find(key);
+                if (it != db_settings.end()) {
+                    const std::string expected_type = setting->type();
+                    if (it->second.type != expected_type) {
+                        orion::log_error(
+                            "expected type %s of key %s, got %s from database",
+                            expected_type.c_str(),
+                            key.c_str(),
+                            it->second.type.c_str());
+                        continue;
+                    }
+                    value = it->second.value;
+                } else {
+                    value = setting->default_value_as_string();
                 }
 
-                self->wrapper.settings_map[action_name] = reply.value;
+                std::string action_name = orion::gtk::setting_db_key_to_action_name(key);
+                if (self->wrapper.settings_map.contains(action_name)) {
+                    orion::log_error("attempted to init setting but already had value for action name %s", action_name.c_str());
+                    continue;
+                }
+
+                self->wrapper.settings_map[action_name] = value;
 
                 g_action_group_action_added(G_ACTION_GROUP(self), action_name.c_str());
-                
-                g_signal_emit(self, obj_signals[SIG_SETTING_CHANGED], 0, orion::gtk::setting_action_name_to_db_key(action_name), reply.value.c_str());
-            });
-        }
-    }
+
+                g_signal_emit(self, obj_signals[SIG_SETTING_CHANGED], 0, orion::gtk::setting_action_name_to_db_key(action_name), value.c_str());
+            }
 
 #if defined(ENABLE_WEBKIT) && ENABLE_WEBKIT
-    //NOTE: these enables can never really be thread safe, as there is a timeframe between the gets getting dispatched and actually executing
-    //where these enables should already be set to true for things like a filter function
-    //currently, both the observer cb and filter are guaranteed to run on ui thread, which makes this safe for both
-    auto font_size_observer_enable = std::make_shared<bool>(false);
-    {
-        orion::GetAllValuesForWebsiteSettingQuery query{
-            .profile_id = profile_id,
-            .key_name = orion::settings::website::specific::page_tweaks_font_size.key_name()
-        };
+            const std::string kEnablePageTweaksKey = orion::settings::website::specific::enable_page_tweaks.key_name();
+            const std::string kFontSizeKey = orion::settings::website::specific::page_tweaks_font_size.key_name();
+            const std::string kForceDarkModeKey = orion::settings::website::specific::page_tweaks_force_dark_mode.key_name();
+            const std::string kElementBlockerKey = orion::settings::website::specific::page_tweaks_element_blocker_list.key_name();
+            const std::string kFontFamilyKey = orion::settings::website::specific::page_tweaks_font_family.key_name();
+            const std::string kDisableStickyKey = orion::settings::website::specific::page_tweaks_disable_sticky.key_name();
 
-        global_core_api->get_all_values_for_website_setting(query, [self_weak, font_size_observer_enable](orion::GetAllValuesForWebsiteSettingReply reply){
-            VERIFY_LOG(reply.err);
-
-            *font_size_observer_enable = true;
-
-            auto self_strong = self_weak.lock();
-            if (!self_strong) return;
-            ProfileDataHolder* self = APP_PROFILE_DATA_HOLDER(self_strong.get());
-
-            std::vector<orion::settings::PageZoom> to_invalidate{};
-            
+            // First pass: populate page_tweaks_disable_filter so subsequent style-sheet
+            // allow-lists already reflect disabled websites without needing a second rebuild.
             for (const orion::RawSettingDto& setting : reply.settings) {
                 std::string website;
                 std::string key_name;
                 if (!orion::parse_website_specific_setting_key(setting.key, &website, &key_name)) continue;
-                if (key_name != orion::settings::website::specific::page_tweaks_font_size.key_name()) continue;
-
-                orion::settings::PageZoom value = orion::settings::PageZoom::not_set;
-                if(orion::Error err = orion::settings::unmarshal_value(setting.value, &value))
-                {
-                    LOG_ERROR(err);
-                    continue;
-                }
-
-                if (value == orion::settings::PageZoom::not_set ||
-                    value == orion::settings::PageZoom::zoom_100) continue; //skips default values to clutter things up less
-
-                //presuming that this is the first place to interact with the map
-                if(!(self->wrapper.page_tweaks_font_size_map->contains(value)))
-                {
-                    to_invalidate.push_back(value);
-                }
-
-                auto& pair = (*self->wrapper.page_tweaks_font_size_map)[value];
-
-                pair.first.insert(website);
-            }
-            if(to_invalidate.size()) invalidate_page_tweaks_font_size_style_sheets(self, to_invalidate);
-        });
-    }
-    
-
-
-    auto dark_mode_observer_enable = std::make_shared<bool>(false);
-    {
-        orion::GetAllValuesForWebsiteSettingQuery query{
-            .profile_id = profile_id,
-            .key_name = orion::settings::website::specific::page_tweaks_force_dark_mode.key_name()
-        };
-
-        global_core_api->get_all_values_for_website_setting(query, [self_weak, dark_mode_observer_enable](orion::GetAllValuesForWebsiteSettingReply reply){
-            VERIFY_LOG(reply.err);
-
-            *dark_mode_observer_enable = true;
-
-            auto self_strong = self_weak.lock();
-            if (!self_strong) return;
-            ProfileDataHolder* self = APP_PROFILE_DATA_HOLDER(self_strong.get());
-
-            bool invalidate = false;
-            
-            for (const orion::RawSettingDto& setting : reply.settings) {
-                std::string website;
-                std::string key_name;
-                if (!orion::parse_website_specific_setting_key(setting.key, &website, &key_name)) continue;
-                if (key_name != orion::settings::website::specific::page_tweaks_force_dark_mode.key_name()) continue;
-
-                bool enabled = false;
-                if(orion::Error err = orion::settings::unmarshal_value(setting.value, &enabled))
-                {
-                    LOG_ERROR(err);
-                    continue;
-                }
-
-                if(enabled)
-                {
-                    invalidate = true;
-
-                    self->wrapper.page_tweaks_force_dark_mode_filter.insert(website);
-                }
-            }
-            if(invalidate) invalidate_page_tweaks_dark_mode_style_sheet(self);
-        });
-    }
-
-
-
-    auto element_blocker_list_observer_enable = std::make_shared<bool>(false);
-    {
-        orion::GetAllValuesForWebsiteSettingQuery query{
-            .profile_id = profile_id,
-            .key_name = orion::settings::website::specific::page_tweaks_element_blocker_list.key_name()
-        };
-
-        global_core_api->get_all_values_for_website_setting(query, [self_weak, element_blocker_list_observer_enable](orion::GetAllValuesForWebsiteSettingReply reply){
-            VERIFY_LOG(reply.err);
-
-            *element_blocker_list_observer_enable = true;
-
-            auto self_strong = self_weak.lock();
-            if (!self_strong) return;
-            ProfileDataHolder* self = APP_PROFILE_DATA_HOLDER(self_strong.get());
-
-            for (const orion::RawSettingDto& setting : reply.settings) {
-                std::string website;
-                std::string key_name;
-                if (!orion::parse_website_specific_setting_key(setting.key, &website, &key_name)) continue;
-                if (key_name != orion::settings::website::specific::page_tweaks_element_blocker_list.key_name()) continue;
-
-                //fun fact: WebKitUserContentManager class documentation still lists:
-                //"User style sheets can be added and removed at any time, but they will affect the web pages loaded afterwards."
-                //if being pedantic about the linguistics, it is correct - but the style sheets will also affect the current page, tested empyricially, last line of
-                //WebUserContentController.cpp::WebUserContentController::addUserStyleSheets() shows that this is a guarantee
-
-                std::string exact_match = "*://" + website + "/*";
-                std::string subdomain_match = "*://*." + website + "/*";
-                std::vector<const gchar*> allow_list = {exact_match.c_str(), subdomain_match.c_str(), NULL};
-
-                std::string source = orion::page_tweaks_element_blocker_css_from_selectors_setting(setting.value);
-                WebKitUserStyleSheet* sheet = webkit_user_style_sheet_new_for_world(
-                    source.c_str(),
-                    WEBKIT_USER_CONTENT_INJECT_TOP_FRAME, //TODO: do we perhaps want to inject all?
-                    WEBKIT_USER_STYLE_LEVEL_USER,
-                    PAGE_TWEAKS_SCRIPT_WORLD,
-                    allow_list.data(),
-                    NULL
-                );
-                self->wrapper.page_tweaks_element_blockers_map->emplace(website, sheet);
-            }
-            g_object_notify_by_pspec(G_OBJECT(self), obj_properties[PROP_PAGE_TWEAKS_ELEMENT_BLOCKERS]);
-        });
-    }
-
-
-
-    auto font_family_observer_enable = std::make_shared<bool>(false);
-    {
-        orion::GetAllValuesForWebsiteSettingQuery query{
-            .profile_id = profile_id,
-            .key_name = orion::settings::website::specific::page_tweaks_font_family.key_name()
-        };
-
-        global_core_api->get_all_values_for_website_setting(query, [self_weak, font_family_observer_enable](orion::GetAllValuesForWebsiteSettingReply reply){
-            VERIFY_LOG(reply.err);
-
-            *font_family_observer_enable = true;
-
-            auto self_strong = self_weak.lock();
-            if (!self_strong) return;
-            ProfileDataHolder* self = APP_PROFILE_DATA_HOLDER(self_strong.get());
-            
-            std::vector<std::string> to_invalidate = {};
-            for (const orion::RawSettingDto& setting : reply.settings) {
-                std::string website;
-                std::string key_name;
-                if (!orion::parse_website_specific_setting_key(setting.key, &website, &key_name)) continue;
-                if (key_name != orion::settings::website::specific::page_tweaks_font_family.key_name()) continue;
-
-
-                //presuming that this is the first place to interact with the map
-                if(!(self->wrapper.page_tweaks_font_family_map->contains(setting.value)))
-                {
-                    to_invalidate.push_back(setting.value);
-                }
-
-                auto& pair = (*self->wrapper.page_tweaks_font_family_map)[setting.value];
-
-                pair.first.insert(website);
-            }
-            invalidate_page_tweaks_font_family_style_sheets(self, to_invalidate);
-        });
-    }
-
-
-
-    auto disable_sticky_observer_enable = std::make_shared<bool>(false);
-    {
-        orion::GetAllValuesForWebsiteSettingQuery query{
-            .profile_id = profile_id,
-            .key_name = orion::settings::website::specific::page_tweaks_disable_sticky.key_name()
-        };
-
-        global_core_api->get_all_values_for_website_setting(query, [self_weak, disable_sticky_observer_enable](orion::GetAllValuesForWebsiteSettingReply reply){
-            VERIFY_LOG(reply.err);
-
-            *disable_sticky_observer_enable = true;
-
-            auto self_strong = self_weak.lock();
-            if (!self_strong) return;
-            ProfileDataHolder* self = APP_PROFILE_DATA_HOLDER(self_strong.get());
-
-            bool invalidate = false;
-            
-            for (const orion::RawSettingDto& setting : reply.settings) {
-                std::string website;
-                std::string key_name;
-                if (!orion::parse_website_specific_setting_key(setting.key, &website, &key_name)) continue;
-                if (key_name != orion::settings::website::specific::page_tweaks_disable_sticky.key_name()) continue;
-
-                bool enabled = false;
-                if(orion::Error err = orion::settings::unmarshal_value(setting.value, &enabled))
-                {
-                    LOG_ERROR(err);
-                    continue;
-                }
-
-                if(enabled)
-                {
-                    invalidate = true;
-
-                    self->wrapper.page_tweaks_disable_sticky_filter.insert(website);
-                }
-            }
-            if(invalidate) invalidate_page_tweaks_disable_sticky_filter(self);
-        });
-    }
-
-
-
-    auto enable_page_tweaks_observer_enable = std::make_shared<bool>(false);
-    {
-        orion::GetAllValuesForWebsiteSettingQuery query{
-            .profile_id = profile_id,
-            .key_name = orion::settings::website::specific::enable_page_tweaks.key_name()
-        };
-
-        global_core_api->get_all_values_for_website_setting(query, [self_weak, enable_page_tweaks_observer_enable](orion::GetAllValuesForWebsiteSettingReply reply){
-            VERIFY_LOG(reply.err);
-
-            auto self_strong = self_weak.lock();
-            if (!self_strong) return;
-            ProfileDataHolder* self = APP_PROFILE_DATA_HOLDER(self_strong.get());
-            
-            for (const orion::RawSettingDto& setting : reply.settings) {
-                std::string website;
-                std::string key_name;
-                if (!orion::parse_website_specific_setting_key(setting.key, &website, &key_name)) continue;
-                if (key_name != orion::settings::website::specific::enable_page_tweaks.key_name()) continue;
+                if (key_name != kEnablePageTweaksKey) continue;
 
                 bool value = true;
-                if(orion::Error err = orion::settings::unmarshal_value(setting.value, &value))
-                {
+                if (orion::Error err = orion::settings::unmarshal_value(setting.value, &value)) {
                     LOG_ERROR(err);
                     continue;
                 }
-
-                if (value) continue;
-
-                self->wrapper.page_tweaks_disable_filter.insert(website);
+                if (!value) {
+                    self->wrapper.page_tweaks_disable_filter.insert(website);
+                }
             }
-            if(self->wrapper.page_tweaks_disable_filter.has_contents())
-            {
+
+            std::vector<orion::settings::PageZoom> font_size_to_invalidate{};
+            bool invalidate_dark_mode = false;
+            bool has_element_blockers = false;
+            std::vector<std::string> font_family_to_invalidate{};
+            bool invalidate_disable_sticky = false;
+
+            for (const orion::RawSettingDto& setting : reply.settings) {
+                std::string website;
+                std::string key_name;
+                if (!orion::parse_website_specific_setting_key(setting.key, &website, &key_name)) continue;
+
+                if (key_name == kFontSizeKey) {
+                    orion::settings::PageZoom value = orion::settings::PageZoom::not_set;
+                    if (orion::Error err = orion::settings::unmarshal_value(setting.value, &value)) {
+                        LOG_ERROR(err);
+                        continue;
+                    }
+                    if (value == orion::settings::PageZoom::not_set ||
+                        value == orion::settings::PageZoom::zoom_100) continue;
+
+                    if (!(self->wrapper.page_tweaks_font_size_map->contains(value))) {
+                        font_size_to_invalidate.push_back(value);
+                    }
+                    auto& pair = (*self->wrapper.page_tweaks_font_size_map)[value];
+                    pair.first.insert(website);
+                } else if (key_name == kForceDarkModeKey) {
+                    bool enabled = false;
+                    if (orion::Error err = orion::settings::unmarshal_value(setting.value, &enabled)) {
+                        LOG_ERROR(err);
+                        continue;
+                    }
+                    if (enabled) {
+                        invalidate_dark_mode = true;
+                        self->wrapper.page_tweaks_force_dark_mode_filter.insert(website);
+                    }
+                } else if (key_name == kElementBlockerKey) {
+                    std::string exact_match = "*://" + website + "/*";
+                    std::string subdomain_match = "*://*." + website + "/*";
+                    std::vector<const gchar*> allow_list = {exact_match.c_str(), subdomain_match.c_str(), NULL};
+
+                    std::string source = orion::page_tweaks_element_blocker_css_from_selectors_setting(setting.value);
+                    WebKitUserStyleSheet* sheet = webkit_user_style_sheet_new_for_world(
+                        source.c_str(),
+                        WEBKIT_USER_CONTENT_INJECT_TOP_FRAME,
+                        WEBKIT_USER_STYLE_LEVEL_USER,
+                        PAGE_TWEAKS_SCRIPT_WORLD,
+                        allow_list.data(),
+                        NULL
+                    );
+                    self->wrapper.page_tweaks_element_blockers_map->emplace(website, sheet);
+                    has_element_blockers = true;
+                } else if (key_name == kFontFamilyKey) {
+                    if (!(self->wrapper.page_tweaks_font_family_map->contains(setting.value))) {
+                        font_family_to_invalidate.push_back(setting.value);
+                    }
+                    auto& pair = (*self->wrapper.page_tweaks_font_family_map)[setting.value];
+                    pair.first.insert(website);
+                } else if (key_name == kDisableStickyKey) {
+                    bool enabled = false;
+                    if (orion::Error err = orion::settings::unmarshal_value(setting.value, &enabled)) {
+                        LOG_ERROR(err);
+                        continue;
+                    }
+                    if (enabled) {
+                        invalidate_disable_sticky = true;
+                        self->wrapper.page_tweaks_disable_sticky_filter.insert(website);
+                    }
+                }
+            }
+
+            if (!font_size_to_invalidate.empty()) {
+                invalidate_page_tweaks_font_size_style_sheets(self, font_size_to_invalidate);
+            }
+            if (invalidate_dark_mode) {
                 invalidate_page_tweaks_dark_mode_style_sheet(self);
-                auto all_values = enchantum::values<orion::settings::PageZoom>;
-                std::vector<orion::settings::PageZoom> to_invalidate(all_values.cbegin() + 1, all_values.cend());
-                invalidate_page_tweaks_font_size_style_sheets(self, to_invalidate);
-
+            }
+            if (has_element_blockers) {
                 g_object_notify_by_pspec(G_OBJECT(self), obj_properties[PROP_PAGE_TWEAKS_ELEMENT_BLOCKERS]);
-                g_object_notify_by_pspec(G_OBJECT(self), obj_properties[PROP_PAGE_TWEAKS_DISABLE_STICKY_FILTER]);
+            }
+            if (!font_family_to_invalidate.empty()) {
+                invalidate_page_tweaks_font_family_style_sheets(self, font_family_to_invalidate);
+            }
+            if (invalidate_disable_sticky) {
+                invalidate_page_tweaks_disable_sticky_filter(self);
+            }
+            if (self->wrapper.page_tweaks_disable_filter.has_contents()) {
+                if (!has_element_blockers) {
+                    g_object_notify_by_pspec(G_OBJECT(self), obj_properties[PROP_PAGE_TWEAKS_ELEMENT_BLOCKERS]);
+                }
+                if (!invalidate_disable_sticky) {
+                    g_object_notify_by_pspec(G_OBJECT(self), obj_properties[PROP_PAGE_TWEAKS_DISABLE_STICKY_FILTER]);
+                }
             }
 
+            *font_size_observer_enable = true;
+            *dark_mode_observer_enable = true;
+            *element_blocker_list_observer_enable = true;
+            *font_family_observer_enable = true;
+            *disable_sticky_observer_enable = true;
             *enable_page_tweaks_observer_enable = true;
-        });
-    }
 #endif
+        });
 
     //single largescale observer to reduce amount of copies of change object
     self->wrapper.settings_observer = global_core_api->settings_change().add_observer(

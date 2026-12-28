@@ -1,5 +1,7 @@
 #pragma once
 
+#include <string>
+
 #include <core/core_api.h>
 
 namespace orion {
@@ -16,8 +18,9 @@ enum class FocusMode { no, yes };
  * - Open a new tab group (if configured to start fresh)
  * 
  * @param profile_id The profile to open
+ * @param initial_uri Optional initial URI to open directly on cold launch without flashing Start Page
  */
-void open(orion::ProfileId profile_id);
+void open(orion::ProfileId profile_id, const std::string& initial_uri = {});
 
 /**
  * @brief Opens a profile from a snapshot

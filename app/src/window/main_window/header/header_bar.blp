@@ -60,6 +60,7 @@ template $HeaderBar : Box {
               hexpand: false;
               halign: fill;
               valign: center;
+              spacing: 6;
 
               // Sidebar Button with label
               Box sidebar_button_box {
@@ -93,7 +94,6 @@ template $HeaderBar : Box {
                   halign: center;
                   valign: center;
                   spacing: 0;
-                  styles ["orion-nav-cluster"]
                   Button back_button {
                     name: "back";
                     tooltip-text: _("Show Previous Page");
@@ -202,8 +202,10 @@ template $HeaderBar : Box {
           } // end of CenterBox [start]
 
           [center]
-          // Address widget centered cleanly across the full title bar width like macOS Tahoe Safari.
-          Adw.Clamp {
+          // Address widget centered cleanly across the full title bar width like Cirrus Safari.
+          // In Compact Tabs mode, middle_clamp's maximum-size is relaxed so middle_box spans the full
+          // center width for [address_and_search] + [compact_tab_bar] + [new_tab].
+          Adw.Clamp middle_clamp {
             maximum-size: 580;
             tightening-threshold: 420;
             hexpand: true;
@@ -212,6 +214,8 @@ template $HeaderBar : Box {
             child: Box middle_box { // the original HeaderBarCenter
               hexpand: true;
               halign: fill;
+              valign: center;
+              spacing: 6;
 
               // When AdwClamp is used instead of AdwBin here, then maximum-size in combination with
               // tightening-threshold will clamp the Address widget's width which is needed because
@@ -342,7 +346,7 @@ template $HeaderBar : Box {
             hexpand: false;
             halign: end;
             valign: center;
-            spacing: 8;
+            spacing: 6;
 
             Button manage_bookmarks_button {
               visible: false;
@@ -357,8 +361,7 @@ template $HeaderBar : Box {
               hexpand: false;
               halign: end;
               valign: center;
-              spacing: 0;
-              styles ["orion-toolbar-actions"]
+              spacing: 6;
 
               Box add_page_to_box {
                 name: "bookmark";
@@ -390,6 +393,7 @@ template $HeaderBar : Box {
                 $TabBar compact_tab_bar {
                   hexpand: true;
                   halign:fill;
+                  styles ["orion-compact-tab-bar"]
                 }
                 /*
                 DropTarget tab_bar_drop_target {
@@ -500,7 +504,7 @@ template $HeaderBar : Box {
                 MenuButton overflow_menu_button {
                   name: "overflow-menu-button";
                   tooltip-text: _("More Tools…");
-                  icon-name: "ph-dots-three-symbolic"; // TODO: use bigger icon if possible
+                  icon-name: "ph-squares-four-symbolic";
                   valign: center;
                   // Menu model is set programmatically in the C code
                   styles ["toolbar-button"]

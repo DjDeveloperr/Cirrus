@@ -897,19 +897,71 @@ resolve_managed_daemon_command(DaemonCommand* out)
     return false;
 }
 
+bool
+is_socket_file_present(const std::string& path)
+{
+    struct stat st{};
+    return ::stat(path.c_str(), &st) == 0 && S_ISSOCK(st.st_mode);
+}
+
+std::string
+valid_xdg_runtime_dir()
+{
+    const char* runtime_dir = std::getenv("XDG_RUNTIME_DIR");
+    if (!runtime_dir || runtime_dir[0] == '\0') {
+        return {};
+    }
+    struct stat st{};
+    if (::stat(runtime_dir, &st) == 0 && S_ISDIR(st.st_mode)) {
+        return std::string(runtime_dir);
+    }
+    return {};
+}
+
+bool
+any_shared_runtime_daemon_available()
+{
+    const std::string runtime_dir = valid_xdg_runtime_dir();
+    if (runtime_dir.empty()) {
+        return false;
+    }
+    const std::string keychain_sock = runtime_dir + "/icp-keychain.sock";
+    if (is_socket_file_present(keychain_sock) && is_daemon_available(keychain_sock)) {
+        return true;
+    }
+    const std::string orion_sock = runtime_dir + "/icp-orion.sock";
+    if (is_socket_file_present(orion_sock) && is_daemon_available(orion_sock)) {
+        return true;
+    }
+    return false;
+}
+
 } // namespace
 
 bool
 ensure_daemon_running(const std::string& socket_path)
 {
     const std::string target_socket = socket_path.empty() ? default_socket_path() : socket_path;
-    if (is_daemon_available(target_socket)) {
+    if (is_daemon_available(target_socket) || (socket_path.empty() && any_shared_runtime_daemon_available())) {
         return true;
     }
 
     std::lock_guard<std::mutex> lock(g_managed_daemon_mutex);
-    if (is_daemon_available(target_socket)) {
+    // Double-check both icp-keychain.sock and icp-orion.sock under the lock so we
+    // never spawn a duplicate daemon when one is already listening on either socket.
+    if (is_daemon_available(target_socket) || (socket_path.empty() && any_shared_runtime_daemon_available())) {
         return true;
+    }
+
+    std::string spawn_socket = target_socket;
+    if (socket_path.empty()) {
+        const char* override_env = std::getenv("ICP_ORION_SOCKET");
+        if (!override_env || override_env[0] == '\0') {
+            const std::string runtime_dir = valid_xdg_runtime_dir();
+            if (!runtime_dir.empty()) {
+                spawn_socket = runtime_dir + "/icp-orion.sock";
+            }
+        }
     }
 
     // Reap previous child if it already exited.
@@ -942,7 +994,7 @@ ensure_daemon_running(const std::string& socket_path)
         }
         if (pid == 0) {
             ::setsid();
-            ::setenv("ICP_ORION_SOCKET", target_socket.c_str(), 1);
+            ::setenv("ICP_ORION_SOCKET", spawn_socket.c_str(), 1);
             int devnull = ::open("/dev/null", O_RDWR);
             if (devnull >= 0) {
                 ::dup2(devnull, STDIN_FILENO);
@@ -967,12 +1019,12 @@ ensure_daemon_running(const std::string& socket_path)
     // Wait briefly (up to 2s) for the sidecar socket to become ready.
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2000);
     while (std::chrono::steady_clock::now() < deadline) {
-        if (is_daemon_available(target_socket)) {
+        if (is_daemon_available(spawn_socket) || (socket_path.empty() && any_shared_runtime_daemon_available())) {
             return true;
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
     }
-    return is_daemon_available(target_socket);
+    return is_daemon_available(spawn_socket) || (socket_path.empty() && any_shared_runtime_daemon_available());
 }
 
 void
@@ -1042,12 +1094,22 @@ default_socket_path()
         return std::string(override_env);
     }
 
-    const char* runtime_dir = std::getenv("XDG_RUNTIME_DIR");
-    if (runtime_dir && runtime_dir[0] != '\0') {
-        struct stat st{};
-        if (::stat(runtime_dir, &st) == 0 && S_ISDIR(st.st_mode)) {
-            return std::string(runtime_dir) + "/icp-orion.sock";
+    const std::string runtime_dir = valid_xdg_runtime_dir();
+    if (!runtime_dir.empty()) {
+        const std::string keychain_sock = runtime_dir + "/icp-keychain.sock";
+        const std::string orion_sock = runtime_dir + "/icp-orion.sock";
+
+        // Prefer whichever shared socket is actively listening (native Passwords app or Cirrus).
+        if (is_socket_file_present(keychain_sock) && is_daemon_available(keychain_sock)) {
+            return keychain_sock;
         }
+        if (is_socket_file_present(orion_sock) && is_daemon_available(orion_sock)) {
+            return orion_sock;
+        }
+        if (is_socket_file_present(keychain_sock)) {
+            return keychain_sock;
+        }
+        return orion_sock;
     }
 
     return std::string("/tmp/icp-orion-") + std::to_string(static_cast<unsigned long>(::getuid())) + ".sock";

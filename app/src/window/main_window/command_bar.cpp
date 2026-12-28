@@ -1531,7 +1531,7 @@ command_bar_init(CommandBar* self)
     gtk_widget_init_template(GTK_WIDGET(self));
 
     // Wrap the card inside a pure-GPU CirrusGlassCard (CK_CARD_SPOTLIGHT) so the
-    // Spotlight command palette renders with smoked Tahoe glass, specular rim, and spring entrance.
+    // Spotlight command palette renders with smoked Liquid Glass, specular rim, and spring entrance.
     g_object_ref(self->card);
     adw_clamp_set_child(self->card_clamp, nullptr);
     GtkWidget* glass_card = cirrus_glass_card_new(CK_CARD_SPOTLIGHT, 16.0f);

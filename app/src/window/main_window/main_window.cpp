@@ -16,6 +16,7 @@
 #include <sstream>
 #include <set>
 #include <algorithm>
+#include <cmath>
 #include <memory>
 #include <format>
 #include <chrono>
@@ -53,6 +54,7 @@
 #include "window/main_window/header/bookmarks_bar.h"
 #include "window/main_window/sidebar/reading_list_toggle_group.h"
 #include "window/main_window/sidebar/sidebar.h"
+#include "window/main_window/sidebar/sidebar_current_window_tabs_view.h"
 #include "cirruskit/cirrus_kit.h"
 #include "cirruskit/menu_hover_controller.h"
 #include "window/main_window/js_sidebar/js_sidebar.h"
@@ -190,6 +192,10 @@ struct _MainWindow
     double sidebar_drag_start_local_x;
     guint pending_sidebar_visibility_tick_id;
     gboolean pending_sidebar_visible;
+    gboolean initial_sidebar_sync_done;
+    gboolean initial_show_sidebar_loaded;
+    gboolean initial_tab_layout_loaded;
+    guint initial_sidebar_sync_idle_id;
     AdwOverlaySplitView* js_sidebar_split_view;
 
 
@@ -1261,6 +1267,10 @@ main_window_dispose(GObject* object)
             self->pending_sidebar_visibility_tick_id);
         self->pending_sidebar_visibility_tick_id = 0;
     }
+    if (self->initial_sidebar_sync_idle_id != 0) {
+        g_source_remove(self->initial_sidebar_sync_idle_id);
+        self->initial_sidebar_sync_idle_id = 0;
+    }
 
     if (self->tab_overview_close_timer_id != 0) {
         g_source_remove(self->tab_overview_close_timer_id);
@@ -1402,9 +1412,63 @@ deferred_apply_sidebar_visibility_tick(GtkWidget* widget, GdkFrameClock* /*clock
     return G_SOURCE_REMOVE;
 }
 
+static void
+apply_overlay_split_view_sidebar_state(
+    AdwOverlaySplitView* split_view,
+    gboolean set_collapsed,
+    gboolean collapsed,
+    gboolean show_sidebar,
+    gboolean animate)
+{
+    if (!split_view) return;
+    GtkWidget* split = GTK_WIDGET(split_view);
+    if (!animate && gtk_widget_get_mapped(split)) {
+        GtkSettings* settings = gtk_widget_get_settings(split);
+        gboolean prev_anim = TRUE;
+        if (settings) {
+            g_object_get(settings, "gtk-enable-animations", &prev_anim, NULL);
+            if (prev_anim) {
+                g_object_set(settings, "gtk-enable-animations", FALSE, NULL);
+            }
+        }
+        if (set_collapsed) {
+            adw_overlay_split_view_set_collapsed(split_view, collapsed);
+        }
+        adw_overlay_split_view_set_show_sidebar(split_view, show_sidebar);
+        if (settings && prev_anim) {
+            g_object_set(settings, "gtk-enable-animations", TRUE, NULL);
+        }
+        return;
+    }
+    if (set_collapsed) {
+        adw_overlay_split_view_set_collapsed(split_view, collapsed);
+    }
+    adw_overlay_split_view_set_show_sidebar(split_view, show_sidebar);
+}
+
+static gboolean
+finish_initial_sidebar_sync_idle(gpointer user_data)
+{
+    MainWindow* self = MAIN_WINDOW(user_data);
+    self->initial_sidebar_sync_idle_id = 0;
+    self->initial_sidebar_sync_done = TRUE;
+    return G_SOURCE_REMOVE;
+}
+
+static void
+main_window_maybe_finish_initial_sidebar_sync(MainWindow* self)
+{
+    if (!self || self->initial_sidebar_sync_done) return;
+    if (!self->initial_show_sidebar_loaded || !self->initial_tab_layout_loaded) return;
+    if (self->initial_sidebar_sync_idle_id == 0) {
+        self->initial_sidebar_sync_idle_id = g_idle_add_full(
+            G_PRIORITY_LOW, finish_initial_sidebar_sync_idle, self, nullptr);
+    }
+}
+
 // Does not persist the setting
 static void
-change_sidebar_visibility(MainWindow* self, gboolean is_visible)
+change_sidebar_visibility(MainWindow* self, gboolean is_visible, gboolean animate = TRUE)
 {
     GtkWidget* split = GTK_WIDGET(self->overlay_split_view);
     if (self->pending_sidebar_visibility_tick_id != 0) {
@@ -1412,9 +1476,13 @@ change_sidebar_visibility(MainWindow* self, gboolean is_visible)
         self->pending_sidebar_visibility_tick_id = 0;
     }
 
-    // Guard against Libadwaita's AdwOverlaySplitView NaN spring-animation bug
-    // when show-sidebar toggles on a mapped split view before its first allocation.
-    if (gtk_widget_get_mapped(split) && gtk_widget_get_width(split) <= 0) {
+    if (!animate) {
+        // Cold-launch initial sync: snap cleanly to the final open/closed state with zero slide-in glitch
+        apply_overlay_split_view_sidebar_state(
+            self->overlay_split_view, FALSE, FALSE, is_visible, FALSE);
+    } else if (gtk_widget_get_mapped(split) && gtk_widget_get_width(split) <= 0) {
+        // Guard against Libadwaita's AdwOverlaySplitView NaN spring-animation bug
+        // when show-sidebar toggles on a mapped split view before its first allocation.
         self->pending_sidebar_visible = is_visible;
         self->pending_sidebar_visibility_tick_id =
             gtk_widget_add_tick_callback(split, deferred_apply_sidebar_visibility_tick, self, nullptr);
@@ -1467,34 +1535,47 @@ main_window_toggle_show_sidebar_setting(MainWindow* self)
 static void
 main_window_sync_sidebar(MainWindow* self)
 {
+    const gboolean animate = self->initial_sidebar_sync_done;
+
     if (self->webkit_fullscreen) {
         // Fullscreen was triggered from WebKit, always hide sidebar
-        change_sidebar_visibility(self, FALSE);
+        change_sidebar_visibility(self, FALSE, animate);
         return;
     }
 
     gboolean show_sidebar = orion::gtk::get_boolean_action_state(G_ACTION_MAP(self), "toggle-sidebar");
     gboolean auto_show_sidebar = main_window_get_auto_show_sidebar_in_current_screen_mode(self);
 
-    adw_overlay_split_view_set_collapsed(self->overlay_split_view, auto_show_sidebar);
-    
-    change_sidebar_visibility(self, show_sidebar);
+    if (!animate) {
+        GtkWidget* split = GTK_WIDGET(self->overlay_split_view);
+        if (self->pending_sidebar_visibility_tick_id != 0) {
+            gtk_widget_remove_tick_callback(split, self->pending_sidebar_visibility_tick_id);
+            self->pending_sidebar_visibility_tick_id = 0;
+        }
+        apply_overlay_split_view_sidebar_state(
+            self->overlay_split_view, TRUE, auto_show_sidebar, show_sidebar, FALSE);
+        header_bar_set_sidebar_button_visible(self->header_bar, auto_show_sidebar || !show_sidebar);
+        return;
+    }
 
-    // New policy: never hide Tag Groups button (Window List button) even if Sidebar is open
-    // GtkButton* window_list_button = header_bar_get_window_list_button(self->header_bar);
-    // // If Auto Show Sidebar is enabled, then never hide Window List Button in the top header bar
-    // gtk_widget_set_visible(GTK_WIDGET(window_list_button), auto_show_sidebar || !show_sidebar);
+    adw_overlay_split_view_set_collapsed(self->overlay_split_view, auto_show_sidebar);
+    change_sidebar_visibility(self, show_sidebar, TRUE);
 }
 
 static void
 main_window_on_sidebar_toggled(gpointer user_data, gboolean active)
 {
     MainWindow* self = MAIN_WINDOW(user_data);
+    self->initial_sidebar_sync_done = TRUE;
+    if (self->initial_sidebar_sync_idle_id != 0) {
+        g_source_remove(self->initial_sidebar_sync_idle_id);
+        self->initial_sidebar_sync_idle_id = 0;
+    }
     gboolean auto_show_sidebar = main_window_get_auto_show_sidebar_in_current_screen_mode(self);
     if (!auto_show_sidebar) {
         main_window_set_show_sidebar_setting(self, active);
     }
-    change_sidebar_visibility(self, active);
+    change_sidebar_visibility(self, active, TRUE);
 }
 
 static void
@@ -1727,6 +1808,18 @@ main_window_update_bookmarks_bar_visibility(MainWindow* self)
     // focus_mode, not ui_hidden: fullscreen auto-hide also sets ui_hidden and can leave it set after fullscreen ends
     gboolean visible = self->show_bookmarks_bar_setting && !self->sidebar_layout && !self->focus_mode;
     gtk_widget_set_visible(GTK_WIDGET(self->bookmarks_bar), visible);
+}
+
+static void
+main_window_apply_tab_layout_classes(MainWindow* self, orion::settings::TabLayout layout)
+{
+    const gboolean is_vertical = (layout == orion::settings::TabLayout::vertical);
+    const gboolean is_compact = (layout == orion::settings::TabLayout::compact);
+    const gboolean is_normal = !is_vertical && !is_compact;
+
+    set_css_class(GTK_WIDGET(self), "orion-sidebar-layout", is_vertical);
+    set_css_class(GTK_WIDGET(self), "orion-compact-layout", is_compact);
+    set_css_class(GTK_WIDGET(self), "orion-normal-tabs-layout", is_normal);
 }
 
 static void
@@ -2027,7 +2120,10 @@ main_window_setup_settings(MainWindow* self)
                 main_window_set_show_sidebar_setting(self, TRUE);
             }
             gtk_widget_set_visible(GTK_WIDGET(self->tab_bar), tab_layout == orion::settings::TabLayout::standard);
+            main_window_apply_tab_layout_classes(self, tab_layout);
             main_window_apply_sidebar_layout(self, tab_layout == orion::settings::TabLayout::vertical);
+            self->initial_tab_layout_loaded = TRUE;
+            main_window_maybe_finish_initial_sidebar_sync(self);
 
             GAction* action = g_action_map_lookup_action(G_ACTION_MAP(self), "tab-layout-setting");
             std::string target;
@@ -2072,6 +2168,7 @@ main_window_setup_settings(MainWindow* self)
                 }
             }
             gtk_widget_set_visible(GTK_WIDGET(self->tab_bar), change.new_value == orion::settings::TabLayout::standard);
+            main_window_apply_tab_layout_classes(self, change.new_value);
             main_window_apply_sidebar_layout(self, change.new_value == orion::settings::TabLayout::vertical);
             
             GAction* action = g_action_map_lookup_action(G_ACTION_MAP(self), "tab-layout-setting");
@@ -2542,6 +2639,8 @@ main_window_setup_settings(MainWindow* self)
 
             orion::gtk::set_boolean_action_state(G_ACTION_MAP(self), "toggle-sidebar", reply.value);
             main_window_sync_sidebar(self);
+            self->initial_show_sidebar_loaded = TRUE;
+            main_window_maybe_finish_initial_sidebar_sync(self);
         }
     );
 
@@ -3805,9 +3904,68 @@ on_main_window_notify_is_active(MainWindow* win, GParamSpec* pspec, gpointer use
 }
 
 static void
+main_window_unfocus_editable_if_clicked_outside(MainWindow* win, gdouble x, gdouble y)
+{
+    if (!win) return;
+    if (win->command_bar && command_bar_is_open(win->command_bar)) {
+        return;
+    }
+
+    if (GListModel* dialogs = adw_application_window_get_dialogs(ADW_APPLICATION_WINDOW(win))) {
+        const guint n_dialogs = g_list_model_get_n_items(dialogs);
+        g_object_unref(dialogs);
+        if (n_dialogs > 0) {
+            return;
+        }
+    }
+
+    GtkWidget* focused = gtk_window_get_focus(GTK_WINDOW(win));
+    if (!focused) return;
+
+    // Do not interfere with inputs hosted inside open popovers
+    if (gtk_widget_get_ancestor(focused, GTK_TYPE_POPOVER) != nullptr) {
+        return;
+    }
+
+    auto is_editable_widget = [](GtkWidget* w) -> bool {
+        return w && (GTK_IS_EDITABLE(w) || GTK_IS_TEXT(w) || GTK_IS_ENTRY(w) || GTK_IS_SEARCH_ENTRY(w));
+    };
+
+    GtkWidget* target_entry = nullptr;
+    for (GtkWidget* w = focused; w != nullptr && w != GTK_WIDGET(win); w = gtk_widget_get_parent(w)) {
+        if (ORION_IS_ADDRESS_ENTRY(w) || GTK_IS_ENTRY(w) || GTK_IS_SEARCH_ENTRY(w) ||
+            gtk_widget_has_css_class(w, "sp-search-bar"))
+        {
+            target_entry = w;
+            if (ORION_IS_ADDRESS_ENTRY(w) || gtk_widget_has_css_class(w, "sp-search-bar")) {
+                break;
+            }
+        }
+    }
+    if (!target_entry && is_editable_widget(focused)) {
+        target_entry = focused;
+    }
+    if (!target_entry) {
+        return;
+    }
+
+    graphene_rect_t rect{};
+    if (gtk_widget_compute_bounds(target_entry, GTK_WIDGET(win), &rect)) {
+        const graphene_point_t pt = GRAPHENE_POINT_INIT(static_cast<float>(x), static_cast<float>(y));
+        if (graphene_rect_contains_point(&rect, &pt)) {
+            return;
+        }
+    }
+
+    gtk_window_set_focus(GTK_WINDOW(win), nullptr);
+}
+
+static void
 on_main_window_primary_pressed(MainWindow* win, gint n_press, gdouble x, gdouble y)
 {
+    (void)n_press;
     g_signal_emit(win, signals[SIG_PRIMARY_PRESSED], 0, x, y);
+    main_window_unfocus_editable_if_clicked_outside(win, x, y);
     //main_window_popdown_all_popovers(win);
 }
 
@@ -4459,6 +4617,29 @@ main_window_sync_trackpad_gestures(MainWindow* self)
         self->wrapper.trackpad_gestures->sync_active_webview();
     }
     sync_active_webview_top_inset(self);
+}
+
+void
+main_window_set_tab_swipe_progress(MainWindow* self, double progress)
+{
+    if (!self) return;
+
+    const bool is_reset = (std::fabs(progress) < 0.001);
+    const double effective = is_reset ? 0.0 : progress;
+
+    if (self->sidebar && (is_reset || self->sidebar_layout)) {
+        sidebar_current_window_tabs_view_set_swipe_progress(self->sidebar, effective);
+    }
+    if (self->tab_bar && (is_reset || gtk_widget_get_visible(GTK_WIDGET(self->tab_bar)))) {
+        tab_bar_set_swipe_progress(self->tab_bar, effective);
+    }
+    if (self->header_bar) {
+        if (TabBar* compact_tab_bar = header_bar_get_compact_page_content_tabbar(self->header_bar);
+            compact_tab_bar && (is_reset || gtk_widget_get_visible(GTK_WIDGET(compact_tab_bar))))
+        {
+            tab_bar_set_swipe_progress(compact_tab_bar, effective);
+        }
+    }
 }
 
 void
@@ -6181,7 +6362,7 @@ main_window_snapshot(GtkWidget* widget, GtkSnapshot* snapshot)
     }
 
     // 2. Render each presented AdwDialog (Touch ID / Passkeys / Keychain / Alerts / Settings)
-    //    over a live GPU Tahoe Liquid Glass card sampling bg_node (reusing cached 0.25x blur).
+    //    over a live GPU Liquid Glass card sampling bg_node (reusing cached 0.25x blur).
     if (has_visible_dialog) {
         GdkTexture* dialog_blur_tex = acquire_card_blur_backdrop(self, widget, bg_node, w, h, dark);
         for (GtkWidget* dlg = gtk_widget_get_next_sibling(base_content);

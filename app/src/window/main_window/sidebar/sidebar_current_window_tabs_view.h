@@ -12,7 +12,24 @@ struct WindowIdChangedData
     GtkGridView* pinned_tabs_grid_view;
 };
 
+#define ORION_TYPE_TABS_TRANSFORM_BIN (orion_tabs_transform_bin_get_type())
+G_DECLARE_FINAL_TYPE(OrionTabsTransformBin, orion_tabs_transform_bin, ORION, TABS_TRANSFORM_BIN, GtkWidget)
+
+GtkWidget* orion_tabs_transform_bin_get_child(OrionTabsTransformBin* self);
+void orion_tabs_transform_bin_set_child(OrionTabsTransformBin* self, GtkWidget* child);
+void orion_tabs_transform_bin_set_offset(OrionTabsTransformBin* self, float offset_x, float offset_y);
+float orion_tabs_transform_bin_get_offset_x(OrionTabsTransformBin* self);
+float orion_tabs_transform_bin_get_offset_y(OrionTabsTransformBin* self);
+
 void sidebar_tabs_list_view_setup_tabs_lists(Sidebar* self, OrionWebviewTabView* orion_webview_tab_view);
+// Attaches Apple-style vertical rubberband overscroll to the vertical tabs scrolled window.
+void sidebar_tabs_list_view_attach_overscroll(
+    Sidebar* self, GtkScrolledWindow* scrolled_window, OrionTabsTransformBin* transform_bin);
+// Registers the floating morphing pill overlay used during 3-finger vertical tab swipes.
+void sidebar_current_window_tabs_view_setup_morph_indicator(
+    Sidebar* self, GtkOverlay* overlay, GtkWidget* indicator);
+// Updates the live morphing tab-switch indicator (-1.0 = prev tab, 0.0 = idle, +1.0 = next tab).
+void sidebar_current_window_tabs_view_set_swipe_progress(Sidebar* self, double progress);
 // Re-evaluates which tabs the tabs list shows (a favourite tile took or released a tab, layout changed).
 void sidebar_tabs_list_view_refilter(Sidebar* self);
 void sidebar_tabs_list_view_map(GtkListView* view, gpointer user_data);

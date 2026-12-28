@@ -188,6 +188,27 @@ template $Sidebar: Box {
           margin-top: 3;
         }
 
+        // Vertical tabs layout: horizontal Workspace / Space pill strip
+        ScrolledWindow workspace_strip_scrolled {
+          visible: false;
+          hexpand: true;
+          vexpand: false;
+          hscrollbar-policy: external;
+          vscrollbar-policy: never;
+          propagate-natural-width: false;
+          propagate-natural-height: true;
+          styles ["orion-workspace-strip"]
+
+          $OrionTabsTransformBin workspace_strip_nudge_bin {
+            child: Box workspace_strip_box {
+              orientation: horizontal;
+              spacing: 4;
+              halign: start;
+              valign: center;
+            };
+          }
+        }
+
         Box window_page_1 {
           orientation: vertical;
           vexpand: true;
@@ -215,11 +236,17 @@ template $Sidebar: Box {
             }
           }
 
-          // Box pinned_tabs_box {
-          //   hexpand: false;
-          //   vexpand: false;
-          //   homogeneous: false;
-          //   orientation: vertical;
+          $OrionTabsTransformBin tabs_nudge_bin {
+            vexpand: true;
+            hexpand: true;
+            child: Overlay tabs_morph_overlay {
+              vexpand: true;
+              hexpand: true;
+
+              Box {
+                orientation: vertical;
+                vexpand: true;
+                hexpand: true;
 
             // Sidebar layout: "Pinned" section label (shown while there are pinned tabs)
             Label pinned_section_label {
@@ -412,14 +439,15 @@ template $Sidebar: Box {
             }
           }
 
-          ScrolledWindow {
+          ScrolledWindow tabs_scrolled_window {
             vexpand: true;
             propagate-natural-height: true;
-            Box {
-              hexpand: true;
-              vexpand: true;
-              halign: fill;
-              orientation: vertical;
+            $OrionTabsTransformBin tabs_overscroll_bin {
+              child: Box {
+                hexpand: true;
+                vexpand: true;
+                halign: fill;
+                orientation: vertical;
 
               ListView tabs_list_view {
                 name: "tabs-list-view";
@@ -653,6 +681,7 @@ template $Sidebar: Box {
               PopoverMenu tabs_list_view_popover_menu {
                 flags: nested;
               }
+              };
             }
             DropTarget {
               drop => $on_tabs_list_view_drop_target_drop();
@@ -667,6 +696,18 @@ template $Sidebar: Box {
               button: 3; //corresponds to GTK_BUTTON_SECONDARY
               released => $on_tabs_list_view_secondary_released(template);
             }
+          }
+              }
+
+              [overlay]
+              Box tab_morph_indicator {
+                visible: false;
+                can-target: false;
+                halign: start;
+                valign: start;
+                styles ["orion-tab-morph-indicator"]
+              }
+            };
           }
 
           Button new_tab_button {

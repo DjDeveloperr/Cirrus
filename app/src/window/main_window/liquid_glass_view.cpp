@@ -203,7 +203,7 @@ get_pill_tx(GtkWidget* widget)
     return std::clamp(static_cast<float>(milli) / 1000.0f, -300.0f, 300.0f);
 }
 
-// Clean matte macOS Tahoe Safari capsule renderer for solid-bar fallback (zero glossy plastic sheen).
+// Clean matte Cirrus capsule renderer for solid-bar fallback (zero glossy plastic sheen).
 void
 append_matte_toolbar_pill(
     GtkSnapshot* snapshot,
@@ -219,7 +219,7 @@ append_matte_toolbar_pill(
     GskRoundedRect rrect;
     gsk_rounded_rect_init_from_rect(&rrect, rect, clamped_radius);
 
-    // 1. Subtle flat matte smoked fill matching macOS Tahoe Safari dark/light toolbar capsules
+    // 1. Subtle flat matte smoked fill matching Cirrus dark/light toolbar capsules
     gtk_snapshot_push_rounded_clip(snapshot, &rrect);
     {
         const GdkRGBA fill = dark
@@ -319,7 +319,7 @@ build_toolbar_strip_blur_node(
     return gtk_snapshot_free_to_node(strip_snap);
 }
 
-// True macOS Tahoe Safari floating Liquid Glass toolbar capsule: samples a single shared
+// True Cirrus floating Liquid Glass toolbar capsule: samples a single shared
 // 0.5x downscaled GPU frosted top-strip texture (or node fallback) instead of running a
 // separate full-resolution blur pass for every toolbar pill.
 void
@@ -923,7 +923,7 @@ orion_liquid_glass_view_snapshot(GtkWidget* widget, GtkSnapshot* snapshot)
         }
     }
 
-    // 2. Floating macOS Tahoe Safari Liquid Glass toolbar (true live scroll-under when
+    // 2. Floating Cirrus Liquid Glass toolbar (true live scroll-under when
     //    extend_content_to_top_edge is active, or seamless page-matched fallback otherwise)
     if (self->top_bar && gtk_widget_get_visible(self->top_bar) && bar_h > 0.5f) {
         if (self->extend_content_to_top_edge) {
@@ -1488,7 +1488,7 @@ orion_liquid_glass_append_card_with_backdrop(
             dark ? 44.0f : 32.0f);
     }
 
-    // 2. Rounded Tahoe Liquid Glass interior
+    // 2. Rounded Liquid Glass interior
     gtk_snapshot_push_rounded_clip(snapshot, &rrect);
     {
         if (cached_blur_tex) {
@@ -2415,17 +2415,17 @@ orion_wallpaper_glass_snapshot(GtkWidget* widget, GtkSnapshot* snapshot)
     }
 
     // Mode 3 (Desktop Glass fallback when compositor plugin isn't active):
-    // 1. Base surface behind blurred desktop wallpaper
-    const GdkRGBA base_bg = dark
-        ? GdkRGBA{0.0f, 0.0f, 0.0f, 1.0f}
-        : GdkRGBA{0.95f, 0.95f, 0.97f, 1.0f};
-    gtk_snapshot_append_color(snapshot, &base_bg, &rect);
-
-    // 2. Desktop wallpaper mapped at 1:1 monitor aspect-fill scale through cached GPU Liquid Glass frost
-    //    (pre-rendered once at 1/4 resolution so non-libglass compositors never pay per-frame radius-34 blur!)
+    // 1. Load desktop wallpaper once if available (non-libglass compositors)
     if (!self->wallpaper && !self->wallpaper_load_attempted) {
         reload_wallpaper_texture(self, false);
     }
+
+    const GdkRGBA base_bg = dark
+        ? GdkRGBA{20.0f / 255.0f, 21.0f / 255.0f, 25.0f / 255.0f, 0.96f}
+        : GdkRGBA{242.0f / 255.0f, 243.0f / 255.0f, 247.0f / 255.0f, 0.96f};
+
+    // 2. Desktop wallpaper mapped at 1:1 monitor aspect-fill scale through cached GPU Liquid Glass frost
+    //    (pre-rendered once at 1/4 resolution so non-libglass compositors never pay per-frame radius-34 blur!)
     if (self->wallpaper) {
         const int iw = std::max(1, static_cast<int>(std::lround(w)));
         const int ih = std::max(1, static_cast<int>(std::lround(h)));
@@ -2500,11 +2500,41 @@ orion_wallpaper_glass_snapshot(GtkWidget* widget, GtkSnapshot* snapshot)
                 }
             }
         }
-
-        if (self->blurred_wallpaper_cache) {
-            gtk_snapshot_append_texture(snapshot, self->blurred_wallpaper_cache, &rect);
-        }
     }
+
+    // Non-wallpaper / non-libglass fallback: paint a clean adaptive frosted sidebar surface
+    // instead of falling through to pitch black in Light Mode.
+    if (!self->wallpaper || !self->blurred_wallpaper_cache) {
+        const graphene_point_t p0 = GRAPHENE_POINT_INIT(0.0f, 0.0f);
+        const graphene_point_t p1 = GRAPHENE_POINT_INIT(0.0f, h);
+        const GskColorStop light_fallback_stops[3] = {
+            {0.0f,  GdkRGBA{246.0f / 255.0f, 247.0f / 255.0f, 250.0f / 255.0f, 0.96f}},
+            {0.50f, GdkRGBA{242.0f / 255.0f, 243.0f / 255.0f, 247.0f / 255.0f, 0.96f}},
+            {1.0f,  GdkRGBA{236.0f / 255.0f, 238.0f / 255.0f, 243.0f / 255.0f, 0.96f}},
+        };
+        const GskColorStop dark_fallback_stops[3] = {
+            {0.0f,  GdkRGBA{23.0f / 255.0f, 24.0f / 255.0f, 29.0f / 255.0f, 0.96f}},
+            {0.50f, GdkRGBA{20.0f / 255.0f, 21.0f / 255.0f, 25.0f / 255.0f, 0.96f}},
+            {1.0f,  GdkRGBA{17.0f / 255.0f, 18.0f / 255.0f, 22.0f / 255.0f, 0.96f}},
+        };
+        gtk_snapshot_append_linear_gradient(
+            snapshot, &rect, &p0, &p1, dark ? dark_fallback_stops : light_fallback_stops, 3);
+
+        const graphene_rect_t right_rim = GRAPHENE_RECT_INIT(w - 1.0f, 0.0f, 1.0f, h);
+        const GdkRGBA right_col = dark
+            ? GdkRGBA{1.0f, 1.0f, 1.0f, 0.08f}
+            : GdkRGBA{0.0f, 0.0f, 0.0f, 0.08f};
+        gtk_snapshot_append_color(snapshot, &right_col, &right_rim);
+
+        if (self->child && gtk_widget_get_visible(self->child)) {
+            gtk_widget_snapshot_child(widget, self->child, snapshot);
+        }
+        return;
+    }
+
+    // Wallpaper glass mode (when desktop wallpaper texture is active)
+    gtk_snapshot_append_color(snapshot, &base_bg, &rect);
+    gtk_snapshot_append_texture(snapshot, self->blurred_wallpaper_cache, &rect);
 
     // 3. Translucent Liquid Glass tint scrim for crisp tab legibility
     {
@@ -2516,9 +2546,9 @@ orion_wallpaper_glass_snapshot(GtkWidget* widget, GtkSnapshot* snapshot)
             {1.0f,  GdkRGBA{0.00f, 0.00f, 0.00f, 0.66f}},
         };
         const GskColorStop light_stops[3] = {
-            {0.0f,  GdkRGBA{1.00f, 1.00f, 1.00f, 0.50f}},
-            {0.50f, GdkRGBA{1.00f, 1.00f, 1.00f, 0.54f}},
-            {1.0f,  GdkRGBA{0.99f, 0.99f, 1.00f, 0.58f}},
+            {0.0f,  GdkRGBA{0.98f, 0.985f, 0.995f, 0.74f}},
+            {0.50f, GdkRGBA{0.97f, 0.975f, 0.990f, 0.78f}},
+            {1.0f,  GdkRGBA{0.95f, 0.960f, 0.980f, 0.82f}},
         };
         gtk_snapshot_append_linear_gradient(
             snapshot, &rect, &p0, &p1, dark ? dark_stops : light_stops, 3);

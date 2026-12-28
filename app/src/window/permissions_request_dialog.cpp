@@ -158,7 +158,7 @@ permissions_request_dialog_init(PermissionsRequestDialog* win)
 
     wrap_in_section_card(win->info_card_host, GTK_WIDGET(win->info_card_content));
 
-    // Stacked Tahoe CirrusButtons matching macOS permission prompt hierarchy
+    // Stacked CirrusButtons matching macOS permission prompt hierarchy
     GtkWidget* allow_once_btn = cirrus_button_new(_("Allow Once"), CK_BUTTON_PRIMARY);
     gtk_widget_set_hexpand(allow_once_btn, TRUE);
     gtk_widget_set_halign(allow_once_btn, GTK_ALIGN_FILL);
@@ -184,7 +184,7 @@ permissions_request_dialog_init(PermissionsRequestDialog* win)
     g_signal_connect(dont_allow_btn, "clicked", G_CALLBACK(on_dont_allow_button_clicked), win);
     gtk_box_append(win->footer_box, dont_allow_btn);
 
-    // Reparent template sheet_body into pure-GPU Tahoe sheet chrome
+    // Reparent template sheet_body into pure-GPU CirrusKit sheet chrome
     GtkWidget* body = GTK_WIDGET(win->sheet_body);
     g_object_ref(body);
     adw_dialog_set_child(ADW_DIALOG(win), nullptr);

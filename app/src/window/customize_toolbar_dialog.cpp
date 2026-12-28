@@ -35,6 +35,7 @@ struct _CustomizeToolbarDialog
     GtkBox* default_set_card_content;
     GtkBox* footer_box;
 
+    GtkWidget* reset_button;
     GtkWidget* done_button;
     GtkPopover* overflow_menu_popover;
     GtkListView* overflow_menu_listview;
@@ -125,12 +126,31 @@ create_toolbar_item_button_from_dto(orion::ToolbarItemDto dto)
     if (detail.translated_name.empty()) {
         orion::log_warning(
             "create_toolbar_item_button_from_dto: failed to get toolbar item details for item type %lld",
-            dto.item_type
+            static_cast<long long>(dto.item_type)
         );
         return NULL;
     }
 
-    return create_toolbar_item_button(detail.icon_name.c_str(), detail.translated_name.c_str());
+    // Match Cirrus's live titlebar sf-* symbols for preview fidelity
+    const char* icon_name = detail.icon_name.c_str();
+    switch (dto.item_type) {
+        case orion::ToolbarItemType::bookmark:
+            icon_name = "sf-star-symbolic";
+            break;
+        case orion::ToolbarItemType::new_tab:
+            icon_name = "sf-plus-symbolic";
+            break;
+        case orion::ToolbarItemType::tab_overview:
+            icon_name = "sf-square-on-square-symbolic";
+            break;
+        case orion::ToolbarItemType::downloads:
+            icon_name = "sf-arrow-down-circle-symbolic";
+            break;
+        default:
+            break;
+    }
+
+    return create_toolbar_item_button(icon_name, detail.translated_name.c_str());
 }
 
 static GtkWidget*
@@ -144,7 +164,7 @@ create_toolbar_item_widget_impl(orion::ToolbarItemDto dto)
             gtk_widget_set_halign(GTK_WIDGET(box), GTK_ALIGN_CENTER);
             gtk_box_append(box, GTK_WIDGET(box2));
 
-            GtkButton* button = GTK_BUTTON(gtk_button_new_from_icon_name("dock-left-symbolic"));
+            GtkButton* button = GTK_BUTTON(gtk_button_new_from_icon_name("sf-sidebar-left-symbolic"));
             gtk_widget_set_tooltip_text(GTK_WIDGET(button), _("Show Sidebar"));
             gtk_widget_set_can_target(GTK_WIDGET(button), FALSE);
             gtk_box_append(box2, GTK_WIDGET(button));
@@ -189,11 +209,11 @@ create_toolbar_item_widget_impl(orion::ToolbarItemDto dto)
             gtk_widget_set_halign(GTK_WIDGET(box2), GTK_ALIGN_CENTER);
             gtk_box_append(box, GTK_WIDGET(box2));
 
-            GtkButton* button = GTK_BUTTON(gtk_button_new_from_icon_name("left-symbolic"));
+            GtkButton* button = GTK_BUTTON(gtk_button_new_from_icon_name("sf-chevron-left-symbolic"));
             gtk_widget_set_can_target(GTK_WIDGET(button), FALSE);
             gtk_box_append(box2, GTK_WIDGET(button));
 
-            GtkButton* button2 = GTK_BUTTON(gtk_button_new_from_icon_name("right-symbolic"));
+            GtkButton* button2 = GTK_BUTTON(gtk_button_new_from_icon_name("sf-chevron-right-symbolic"));
             gtk_widget_set_can_target(GTK_WIDGET(button2), FALSE);
             gtk_box_append(box2, GTK_WIDGET(button2));
 
@@ -232,11 +252,11 @@ create_toolbar_item_widget_impl(orion::ToolbarItemDto dto)
             gtk_widget_set_halign(GTK_WIDGET(box2), GTK_ALIGN_CENTER);
             gtk_box_append(box, GTK_WIDGET(box2));
 
-            GtkButton* button = GTK_BUTTON(gtk_button_new_from_icon_name("loupe-minus-large-symbolic"));
+            GtkButton* button = GTK_BUTTON(gtk_button_new_from_icon_name("ph-magnifying-glass-minus-symbolic"));
             gtk_widget_set_can_target(GTK_WIDGET(button), FALSE);
             gtk_box_append(box2, GTK_WIDGET(button));
 
-            GtkButton* button2 = GTK_BUTTON(gtk_button_new_from_icon_name("loupe-plus-large-symbolic"));
+            GtkButton* button2 = GTK_BUTTON(gtk_button_new_from_icon_name("ph-magnifying-glass-plus-symbolic"));
             gtk_widget_set_can_target(GTK_WIDGET(button2), FALSE);
             gtk_box_append(box2, GTK_WIDGET(button2));
 
@@ -313,6 +333,27 @@ create_drag_source(ToolbarItem* item, DragSourcePrepareCb prepare_cb)
         }, G_CONNECT_DEFAULT
     );
     return drag_source;
+}
+
+static void
+on_reset_to_default_button_clicked(CirrusButton*, gpointer user_data)
+{
+    CustomizeToolbarDialog* dialog = CUSTOMIZE_TOOLBAR_DIALOG(user_data);
+    MainWindow* win = orion::gtk::get_root_main_window(GTK_WIDGET(dialog));
+    if (!win) {
+        orion::log_warning("on_reset_to_default_button_clicked: root widget is not MainWindow");
+        return;
+    }
+    orion::ProfileId profile_id = main_window_get_current_profile_id(win);
+    orion::ResetToolbarItemsQuery query{
+        .profile_id = profile_id,
+        .is_compact_tab_layout = dialog->is_compact_tab_layout,
+        .in_toolbar = true,
+        .in_overflow_menu = false,
+    };
+    global_core_api->reset_toolbar_items(query, [](orion::Error err){
+        VERIFY_LOG(err);
+    });
 }
 
 static void
@@ -571,6 +612,36 @@ handle_toolbar_item_dnd_drop_to_current_toolbar(
                 });
                 break;
             }
+            case ToolbarItemSource::overflow_menu_listview: {
+                // Move an existing overflow menu item back onto the current toolbar
+                bool cannot_move = current_types.find(toolbar_item_get_item_type(dropped_item)) != current_types.end()
+                    && !toolbar_item_get_can_be_in_toolbar_multiple_times(dropped_item);
+                if (cannot_move) {
+                    orion::log_verbose("handle_toolbar_item_dnd_drop_to_current_toolbar: item already present in toolbar, ignoring");
+                    return;
+                }
+
+                const orion::ToolbarItemId item_id = toolbar_item_get_id(dropped_item);
+                orion::UpdateToolbarItemQuery update_query{
+                    .id = item_id,
+                    .in_overflow_menu = false,
+                    .update_in_overflow_menu = true,
+                };
+
+                global_core_api->update_toolbar_item(update_query, [item_id, next_item_id](orion::Error err){
+                    VERIFY_LOG(err);
+                    if (err) return;
+
+                    orion::MoveToolbarItemQuery move_query{
+                        .id = item_id,
+                        .next_item_id = next_item_id,
+                    };
+                    global_core_api->move_toolbar_item(move_query, [](orion::Error move_err){
+                        VERIFY_LOG(move_err);
+                    });
+                });
+                break;
+            }
             default:
                 orion::log_warning(
                     "handle_toolbar_item_dnd_drop_to_current_toolbar: unknown source %lld for dropped item",
@@ -620,7 +691,8 @@ on_current_toolbar_drop_target_drop(GtkDropTarget* self, const GValue* val, gdou
         );
         switch (source) {
             case ToolbarItemSource::current_toolbar_box:
-            case ToolbarItemSource::available_toolbar_box: {
+            case ToolbarItemSource::available_toolbar_box:
+            case ToolbarItemSource::overflow_menu_listview: {
                 GtkWidget* widget = gtk_event_controller_get_widget(GTK_EVENT_CONTROLLER(self));
                 if (!widget) {
                     orion::log_warning("on_current_toolbar_drop_target_drop: failed to get widget from event controller");
@@ -845,6 +917,59 @@ on_overflow_menu_toolbar_item_drop_target_drop(
         });
         return TRUE;
     }
+    else if (toolbar_item_get_source(dropped_item) == ToolbarItemSource::current_toolbar_box)
+    {
+        // Moving an existing item from the Current Toolbar into the Overflow Menu
+        if (!toolbar_item_get_can_be_in_overflow_menu(dropped_item)) {
+            return FALSE;
+        }
+
+        const orion::ToolbarItemId item_id = toolbar_item_get_id(dropped_item);
+        const orion::ToolbarItemType item_type = toolbar_item_get_item_type(dropped_item);
+
+        bool already_in_overflow = false;
+        if (!toolbar_item_get_can_be_in_overflow_menu_multiple_times(dropped_item)) {
+            GtkSelectionModel* selection = gtk_list_view_get_model(dialog->overflow_menu_listview);
+            GListModel* list = selection ? gtk_no_selection_get_model(GTK_NO_SELECTION(selection)) : nullptr;
+            if (list) {
+                const guint n_items = g_list_model_get_n_items(list);
+                for (guint i = 0; i < n_items; ++i) {
+                    orion::gtk::GObjectPtr ref(G_OBJECT(g_list_model_get_item(list, i)));
+                    if (toolbar_item_get_item_type(APP_TOOLBAR_ITEM(ref.get())) == item_type) {
+                        already_in_overflow = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        if (already_in_overflow) {
+            // Item is already present in the overflow menu; remove the duplicate from the toolbar
+            global_core_api->delete_toolbar_items({item_id}, [](orion::Error err){
+                VERIFY_LOG(err);
+            });
+            return TRUE;
+        }
+
+        orion::UpdateToolbarItemQuery update_query{
+            .id = item_id,
+            .in_overflow_menu = true,
+            .update_in_overflow_menu = true,
+        };
+        global_core_api->update_toolbar_item(update_query, [item_id, next_item_id](orion::Error err){
+            VERIFY_LOG(err);
+            if (err) return;
+
+            orion::MoveToolbarItemQuery move_query{
+                .id = item_id,
+                .next_item_id = next_item_id,
+            };
+            global_core_api->move_toolbar_item(move_query, [](orion::Error move_err){
+                VERIFY_LOG(move_err);
+            });
+        });
+        return TRUE;
+    }
     else
     {
         orion::MoveToolbarItemQuery query{
@@ -950,10 +1075,10 @@ on_overflow_menu_toolbar_item_drop_target_accept(GtkDropTarget* self, GdkDrop* d
     GdkContentProvider* provider = gdk_drag_get_content(gdk_drop_get_drag(drop));
     GValue drop_value = G_VALUE_INIT;
     g_value_init(&drop_value, TOOLBAR_ITEM_TYPE);
+    defer([&drop_value]{ g_value_unset(&drop_value); });
     GError* error = NULL;
     if (!gdk_content_provider_get_value(provider, &drop_value, &error)) {
         defer([error]{ g_error_free(error); });
-        defer([&drop_value]{ g_value_unset(&drop_value); });
         orion::log_warning(
             "on_overflow_menu_toolbar_item_drop_target_accept: failed to get value from content provider: %s",
             error->message
@@ -963,10 +1088,16 @@ on_overflow_menu_toolbar_item_drop_target_accept(GtkDropTarget* self, GdkDrop* d
 
     ToolbarItem* item = APP_TOOLBAR_ITEM(g_value_get_object(&drop_value));
     ToolbarItemSource source = toolbar_item_get_source(item);
-    if (source != ToolbarItemSource::overflow_menu_listview && source != ToolbarItemSource::available_toolbar_box) {
+    if (source != ToolbarItemSource::overflow_menu_listview &&
+        source != ToolbarItemSource::available_toolbar_box &&
+        source != ToolbarItemSource::current_toolbar_box) {
         orion::log_verbose(
-            "on_overflow_menu_toolbar_item_drop_target_accept: dropped item source is not overflow menu nor available box, ignoring drop"
+            "on_overflow_menu_toolbar_item_drop_target_accept: unsupported dropped item source, ignoring drop"
         );
+        return FALSE;
+    }
+
+    if (source != ToolbarItemSource::overflow_menu_listview && !toolbar_item_get_can_be_in_overflow_menu(item)) {
         return FALSE;
     }
 
@@ -1073,11 +1204,167 @@ current_toolbar_create_drop_target(CustomizeToolbarDialog* dialog)
     return drop_target;
 }
 
+static void
+remove_current_toolbar_item_widget(GtkWidget* item_widget)
+{
+    if (!item_widget) return;
+    orion::ToolbarItemId id = get_toolbar_item_widget_id(item_widget);
+    if (id == orion::ToolbarItemId{0}) {
+        return;
+    }
+    // Clear stored ID immediately to prevent duplicate delete requests on rapid clicks
+    set_toolbar_item_widget_id(item_widget, orion::ToolbarItemId{0});
+    global_core_api->delete_toolbar_items({id}, [](orion::Error err){
+        VERIFY_LOG(err);
+    });
+}
+
+static void
+on_current_toolbar_item_remove_clicked(GtkButton*, gpointer user_data)
+{
+    remove_current_toolbar_item_widget(GTK_WIDGET(user_data));
+}
+
+static void
+on_current_toolbar_item_clicked(GtkGestureClick* gesture, gint /*n_press*/, gdouble x, gdouble y, gpointer user_data)
+{
+    GtkWidget* widget = GTK_WIDGET(user_data);
+    if (!widget || !gtk_widget_contains(widget, x, y)) {
+        return;
+    }
+    if (!gtk_gesture_is_recognized(GTK_GESTURE(gesture))) {
+        return;
+    }
+    remove_current_toolbar_item_widget(widget);
+}
+
+static void
+on_available_item_clicked(GtkGestureClick* gesture, gint /*n_press*/, gdouble x, gdouble y, gpointer user_data)
+{
+    GtkWidget* widget = gtk_event_controller_get_widget(GTK_EVENT_CONTROLLER(gesture));
+    if (!widget || !gtk_widget_contains(widget, x, y)) {
+        return;
+    }
+    if (!gtk_gesture_is_recognized(GTK_GESTURE(gesture))) {
+        return;
+    }
+    CustomizeToolbarDialog* dialog = CUSTOMIZE_TOOLBAR_DIALOG(user_data);
+    MainWindow* win = orion::gtk::get_root_main_window(GTK_WIDGET(dialog));
+    if (!win) {
+        return;
+    }
+
+    const char* name = gtk_widget_get_name(widget);
+    if (!name) return;
+    auto type_it = orion::global_toolbar_item_types.find(name);
+    if (type_it == orion::global_toolbar_item_types.end()) {
+        return;
+    }
+    const orion::ToolbarItemType item_type = type_it->second;
+    const orion::ProfileId profile_id = main_window_get_current_profile_id(win);
+
+    orion::ToolbarItemDto probe_dto{
+        .profile_id = profile_id,
+        .item_type = item_type,
+    };
+    ToolbarItem* probe_item = toolbar_item_new_from_dto(probe_dto);
+    const bool allow_multiple = toolbar_item_get_can_be_in_toolbar_multiple_times(probe_item);
+    g_object_unref(probe_item);
+
+    orion::GetToolbarItemsQuery query{
+        .profile_id = profile_id,
+        .exclude_in_overflow_menu = true,
+        .is_compact_tab_layout = dialog->is_compact_tab_layout,
+    };
+
+    orion::gtk::WeakRefWrapper dialog_weak(dialog);
+    global_core_api->get_toolbar_items(query,
+    [profile_id, item_type, allow_multiple, dialog_weak](orion::GetToolbarItemsReply reply){
+        VERIFY_LOG(reply.err);
+        auto dialog_strong = dialog_weak.lock();
+        if (!dialog_strong) return;
+        CustomizeToolbarDialog* dialog = CUSTOMIZE_TOOLBAR_DIALOG(dialog_strong.get());
+
+        if (!allow_multiple) {
+            for (const orion::ToolbarItemDto& existing : reply.items) {
+                if (existing.item_type == item_type) {
+                    return;
+                }
+            }
+        }
+
+        // Smart insertion point: leading nav items go before address_and_search; action items go
+        // before overflow_menu (or at the trailing end of the toolbar).
+        orion::ToolbarItemId next_item_id{0};
+        const bool is_leading_item =
+            item_type == orion::ToolbarItemType::sidebar ||
+            item_type == orion::ToolbarItemType::back_forward ||
+            item_type == orion::ToolbarItemType::tab_groups;
+
+        if (is_leading_item) {
+            for (const orion::ToolbarItemDto& existing : reply.items) {
+                if (existing.item_type == orion::ToolbarItemType::flexible_space ||
+                    existing.item_type == orion::ToolbarItemType::address_and_search) {
+                    next_item_id = existing.id;
+                    break;
+                }
+            }
+        } else {
+            bool passed_address = false;
+            for (const orion::ToolbarItemDto& existing : reply.items) {
+                if (existing.item_type == orion::ToolbarItemType::address_and_search) {
+                    passed_address = true;
+                } else if (passed_address && existing.item_type == orion::ToolbarItemType::overflow_menu) {
+                    next_item_id = existing.id;
+                    break;
+                }
+            }
+        }
+
+        orion::CreateToolbarItemQuery create_query{
+            .profile_id = profile_id,
+            .item_type = item_type,
+            .next_item_id = next_item_id,
+            .is_compact_tab_layout = dialog->is_compact_tab_layout,
+            .in_overflow_menu = false,
+        };
+        global_core_api->create_toolbar_item(create_query, [](orion::CreateToolbarItemReply create_reply){
+            VERIFY_LOG(create_reply.err);
+        });
+    });
+}
+
 static GtkWidget*
 create_toolbar_item_widget(CustomizeToolbarDialog* dialog, orion::ToolbarItemDto dto, ToolbarItemSource source)
 {
-    GtkWidget* widget = create_toolbar_item_widget_impl(dto);
-    if (!widget) return NULL;
+    GtkWidget* inner_widget = create_toolbar_item_widget_impl(dto);
+    if (!inner_widget) return NULL;
+
+    GtkWidget* widget = inner_widget;
+    const bool removable_in_current =
+        (source == ToolbarItemSource::current_toolbar_box) &&
+        (dto.item_type != orion::ToolbarItemType::address_and_search);
+
+    if (removable_in_current) {
+        GtkOverlay* overlay = GTK_OVERLAY(gtk_overlay_new());
+        gtk_overlay_set_child(overlay, inner_widget);
+
+        GtkButton* remove_btn = GTK_BUTTON(gtk_button_new_from_icon_name("window-close-symbolic"));
+        gtk_widget_set_halign(GTK_WIDGET(remove_btn), GTK_ALIGN_END);
+        gtk_widget_set_valign(GTK_WIDGET(remove_btn), GTK_ALIGN_START);
+        gtk_widget_set_size_request(GTK_WIDGET(remove_btn), 18, 18);
+        gtk_widget_add_css_class(GTK_WIDGET(remove_btn), "flat");
+        gtk_widget_add_css_class(GTK_WIDGET(remove_btn), "circular");
+        gtk_widget_add_css_class(GTK_WIDGET(remove_btn), "toolbar-item-remove-badge");
+        gtk_widget_set_tooltip_text(GTK_WIDGET(remove_btn), _("Remove from Toolbar"));
+        if (GtkWidget* img = gtk_button_get_child(remove_btn); img && GTK_IS_IMAGE(img)) {
+            gtk_image_set_pixel_size(GTK_IMAGE(img), 10);
+        }
+        g_signal_connect(remove_btn, "clicked", G_CALLBACK(on_current_toolbar_item_remove_clicked), overlay);
+        gtk_overlay_add_overlay(overlay, GTK_WIDGET(remove_btn));
+
+        widget = GTK_WIDGET(overlay);
+    }
 
     gtk_widget_set_name(widget, orion::toolbar_item_type_to_string(dto.item_type).c_str());
 
@@ -1093,15 +1380,29 @@ create_toolbar_item_widget(CustomizeToolbarDialog* dialog, orion::ToolbarItemDto
             gtk_widget_add_controller(widget, GTK_EVENT_CONTROLLER(drag_source));
             GtkDropTarget* drag_target = current_toolbar_create_drop_target(dialog);
             gtk_widget_add_controller(widget, GTK_EVENT_CONTROLLER(drag_target));
+            if (removable_in_current) {
+                gtk_widget_set_cursor_from_name(widget, "pointer");
+                gtk_widget_set_tooltip_text(widget, _("Click to remove, or drag to reorder"));
+                GtkGesture* click = gtk_gesture_click_new();
+                gtk_gesture_single_set_button(GTK_GESTURE_SINGLE(click), GDK_BUTTON_PRIMARY);
+                g_signal_connect(click, "released", G_CALLBACK(on_current_toolbar_item_clicked), widget);
+                gtk_widget_add_controller(widget, GTK_EVENT_CONTROLLER(click));
+            }
             break;
         }
         case ToolbarItemSource::available_toolbar_box: {
+            gtk_widget_set_cursor_from_name(widget, "pointer");
+            gtk_widget_set_tooltip_text(widget, _("Click or drag to add to toolbar"));
             GtkDragSource* drag_source = create_drag_source(item, on_available_box_item_drag_source_prepare);
             gtk_widget_add_controller(widget, GTK_EVENT_CONTROLLER(drag_source));
+            GtkGesture* click = gtk_gesture_click_new();
+            gtk_gesture_single_set_button(GTK_GESTURE_SINGLE(click), GDK_BUTTON_PRIMARY);
+            g_signal_connect(click, "released", G_CALLBACK(on_available_item_clicked), dialog);
+            gtk_widget_add_controller(widget, GTK_EVENT_CONTROLLER(click));
             break;
         }
         default:
-            // Do not set drag source nor drag target
+            g_object_unref(item);
             break;
     }
     return widget;
@@ -1217,8 +1518,8 @@ find_first_available_toolbar_item_widget_by_type(CustomizeToolbarDialog* self, o
             orion::log_warning("find_first_available_toolbar_item_widget_by_type: child widget has no name, skipping");
             continue;
         }
-        orion::ToolbarItemType child_item_type = orion::global_toolbar_item_types.at(name);
-        if (child_item_type == item_type) {
+        auto it = orion::global_toolbar_item_types.find(name);
+        if (it != orion::global_toolbar_item_types.end() && it->second == item_type) {
             return child;
         }
     }
@@ -1354,8 +1655,8 @@ handle_toolbar_item_delete_from_toolbar(CustomizeToolbarDialog* self, orion::Too
                 orion::log_warning("handle_toolbar_item_delete_from_toolbar: child widget has no name, skipping");
                 continue;
             }
-            orion::ToolbarItemType item_type = orion::global_toolbar_item_types.at(name);
-            if (item_type == dto.item_type) {
+            auto it = orion::global_toolbar_item_types.find(name);
+            if (it != orion::global_toolbar_item_types.end() && it->second == dto.item_type) {
                 update_available_toolbar_item_disabled_state(self, child, dto);
             }
         }
@@ -1397,12 +1698,16 @@ register_toolbar_items_observer(CustomizeToolbarDialog* self, orion::ProfileId p
         }
 
         for (const orion::ToolbarItemDto& dto : change.deleted) {
+            if (dto.profile_id != profile_id) continue;
+            if (dto.is_compact_tab_layout != self->is_compact_tab_layout) continue;
             orion::log_verbose("toolbar_items_change: deleted item id=%lld", dto.id.value);
             handle_toolbar_item_delete_from_overflow_menu(self, dto.id);
             handle_toolbar_item_delete_from_toolbar(self, dto);
         }
 
         for (const orion::ToolbarItemDto& dto : change.created) {
+            if (dto.profile_id != profile_id) continue;
+            if (dto.is_compact_tab_layout != self->is_compact_tab_layout) continue;
             orion::log_verbose(
                 "toolbar_items_change: created item id=%lld position=%lld category_position=%lld item_type=%s",
                 dto.id.value,
@@ -1571,11 +1876,6 @@ customize_toolbar_dialog_map(GtkWidget* widget, gpointer user_data)
                         continue;
                     }
 
-                    GtkDragSource* drag_source = gtk_drag_source_new();
-                    gtk_drag_source_set_actions(drag_source, GDK_ACTION_MOVE);
-                    g_signal_connect(drag_source, "prepare", G_CALLBACK(on_available_box_item_drag_source_prepare), NULL);
-                    gtk_widget_add_controller(widget, GTK_EVENT_CONTROLLER(drag_source));
-
                     sync_available_toolbar_item_disabled_state(widget, dto, reply.items);
 
                     adw_wrap_box_append(dialog->available_toolbar_items_box, widget);
@@ -1661,16 +1961,21 @@ customize_toolbar_dialog_init(CustomizeToolbarDialog* self)
     adw_dialog_set_follows_content_size(ADW_DIALOG(self), TRUE);
     adw_dialog_set_can_close(ADW_DIALOG(self), TRUE);
 
-    // Wrap the 4 regions in pure-GPU Tahoe section glass cards
+    // Wrap the 4 regions in pure-GPU CirrusKit section glass cards
     wrap_in_section_card(self->current_toolbar_card_host, GTK_WIDGET(self->current_toolbar_card_content), 10, 12, TRUE, FALSE);
     wrap_in_section_card(self->available_card_host, GTK_WIDGET(self->available_card_content), 12, 14, TRUE, TRUE);
     wrap_in_section_card(self->overflow_card_host, GTK_WIDGET(self->overflow_card_content), 12, 12, FALSE, TRUE);
     wrap_in_section_card(self->default_set_card_host, GTK_WIDGET(self->default_set_card_content), 10, 12, TRUE, FALSE);
 
-    // Align primary Done CirrusButton to the trailing edge of the footer bar
+    // Align Reset to Default & primary Done CirrusButtons to the trailing edge of the footer bar
     GtkWidget* spacer = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
     gtk_widget_set_hexpand(spacer, TRUE);
     gtk_box_append(self->footer_box, spacer);
+
+    GtkWidget* reset_btn = cirrus_button_new(_("Reset to Default"), CK_BUTTON_SECONDARY);
+    g_signal_connect(reset_btn, "clicked", G_CALLBACK(on_reset_to_default_button_clicked), self);
+    gtk_box_append(self->footer_box, reset_btn);
+    self->reset_button = reset_btn;
 
     GtkWidget* done_btn = cirrus_button_new(_("Done"), CK_BUTTON_PRIMARY);
     gtk_widget_set_size_request(done_btn, 88, -1);
@@ -1678,11 +1983,11 @@ customize_toolbar_dialog_init(CustomizeToolbarDialog* self)
     gtk_box_append(self->footer_box, done_btn);
     self->done_button = done_btn;
 
-    // Reparent template sheet_body into pure-GPU Tahoe sheet chrome
+    // Reparent template sheet_body into pure-GPU CirrusKit sheet chrome
     GtkWidget* body = GTK_WIDGET(self->sheet_body);
     g_object_ref(body);
     adw_dialog_set_child(ADW_DIALOG(self), nullptr);
-    self->chrome_card = cirrus_sheet_chrome_new(_("Customize Toolbar"), body, 1080, ADW_DIALOG(self));
+    self->chrome_card = cirrus_sheet_chrome_new(_("Customize Toolbar"), body, 800, ADW_DIALOG(self));
     g_object_unref(body);
     adw_dialog_set_child(ADW_DIALOG(self), self->chrome_card);
 

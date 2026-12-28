@@ -392,7 +392,7 @@ page_tweaks_popover_init(PageTweaksPopover* win)
 
     gtk_widget_init_template(GTK_WIDGET(win));
 
-    // Build pure CirrusKit layout inside the Tahoe sheet chrome
+    // Build pure CirrusKit layout inside the CirrusKit sheet chrome
     GtkWidget* body = gtk_box_new(GTK_ORIENTATION_VERTICAL, 16);
     gtk_widget_set_margin_top(body, 14);
     gtk_widget_set_margin_bottom(body, 18);

@@ -47,6 +47,8 @@ std::string sidebar_page_type_to_toggle_action(orion::settings::SidebarPage page
 // and a Downloads / tab groups / Settings footer instead of the classic sidebar chrome.
 void sidebar_set_sidebar_layout(Sidebar* self, gboolean enabled);
 gboolean sidebar_get_sidebar_layout(Sidebar* self);
+// Refreshes the horizontal Workspace / Space pill strip at the top of the vertical tab bar.
+void sidebar_refresh_workspaces(Sidebar* self);
 // Hosts for the header bar's address bar and Back/Forward buttons (see header_bar_set_sidebar_hosts)
 GtkBox* sidebar_get_address_host(Sidebar* self);
 GtkBox* sidebar_get_nav_host(Sidebar* self);

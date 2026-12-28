@@ -2,7 +2,7 @@ using Gtk 4.0;
 using Adw 1;
 
 template $CustomizeToolbarDialog: Adw.Dialog {
-  content-width: 1080;
+  content-width: 800;
   title: _("Customize Toolbar");
   name: "customize-toolbar-dialog";
   styles ["cirrus-sheet-host"]
@@ -11,14 +11,14 @@ template $CustomizeToolbarDialog: Adw.Dialog {
 
   Box sheet_body {
     orientation: vertical;
-    spacing: 14;
+    spacing: 12;
     halign: fill;
     hexpand: true;
     vexpand: true;
-    margin-top: 14;
-    margin-start: 18;
-    margin-end: 18;
-    margin-bottom: 16;
+    margin-top: 12;
+    margin-start: 16;
+    margin-end: 16;
+    margin-bottom: 14;
 
     // 1. Current Toolbar region
     Box {
@@ -91,7 +91,7 @@ template $CustomizeToolbarDialog: Adw.Dialog {
       hexpand: true;
       vexpand: true;
       orientation: horizontal;
-      spacing: 14;
+      spacing: 12;
 
       // 2. Available Items region
       Box {
@@ -114,7 +114,7 @@ template $CustomizeToolbarDialog: Adw.Dialog {
 
           Box available_card_content {
             orientation: vertical;
-            spacing: 10;
+            spacing: 8;
             hexpand: true;
             vexpand: true;
 
@@ -126,19 +126,19 @@ template $CustomizeToolbarDialog: Adw.Dialog {
             }
 
             Label {
-              label: _("Drag your favorite items into the toolbar above…");
+              label: _("Click or drag your favorite items into the toolbar above…");
               halign: start;
               xalign: 0;
               styles ["cirrus-row-subtitle"]
             }
 
             Adw.Clamp {
-              tightening-threshold: 1000;
-              maximum-size: 1000;
+              tightening-threshold: 520;
+              maximum-size: 560;
 
               Adw.WrapBox available_toolbar_items_box {
-                child-spacing: 16;
-                line-spacing: 16;
+                child-spacing: 12;
+                line-spacing: 12;
                 halign: start;
 
                 // Items are filled dynamically
@@ -152,7 +152,7 @@ template $CustomizeToolbarDialog: Adw.Dialog {
       Box {
         orientation: vertical;
         spacing: 6;
-        width-request: 260;
+        width-request: 220;
         hexpand: false;
         vexpand: true;
 
@@ -165,7 +165,7 @@ template $CustomizeToolbarDialog: Adw.Dialog {
 
         Box overflow_card_host {
           orientation: vertical;
-          width-request: 260;
+          width-request: 220;
           hexpand: false;
           vexpand: true;
 
@@ -176,10 +176,10 @@ template $CustomizeToolbarDialog: Adw.Dialog {
             vexpand: true;
 
             Label {
-              label: _("Drag and drop items here to keep them within reach but out of your toolbar…");
+              label: _("Drag items here to keep them within reach but out of your toolbar…");
               wrap: true;
               xalign: 0;
-              max-width-chars: 30;
+              max-width-chars: 26;
               styles ["cirrus-row-subtitle"]
             }
 
@@ -271,7 +271,7 @@ template $CustomizeToolbarDialog: Adw.Dialog {
           hexpand: true;
 
           Label {
-            label: _("… or drag the default set into the toolbar.");
+            label: _("… drag the default set into the toolbar, or click Reset to Default below.");
             halign: start;
             xalign: 0;
             styles ["cirrus-row-subtitle"]
@@ -288,7 +288,7 @@ template $CustomizeToolbarDialog: Adw.Dialog {
 
               ScrolledWindow {
                 vscrollbar-policy: never;
-                height-request: 96;
+                height-request: 84;
 
                 Box default_toolbar_box {
                   orientation: horizontal;

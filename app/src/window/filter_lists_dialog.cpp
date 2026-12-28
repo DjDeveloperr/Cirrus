@@ -847,7 +847,7 @@ filter_lists_dialog_init(FilterListsDialog* self)
     gtk_widget_set_sensitive(GTK_WIDGET(self->done_button), FALSE);
     gtk_box_append(self->footer_box, GTK_WIDGET(self->done_button));
 
-    // Reparent template sheet_body into pure-GPU Tahoe sheet chrome
+    // Reparent template sheet_body into pure-GPU CirrusKit sheet chrome
     GtkWidget* body = GTK_WIDGET(self->sheet_body);
     g_object_ref(body);
     adw_dialog_set_child(ADW_DIALOG(self), nullptr);

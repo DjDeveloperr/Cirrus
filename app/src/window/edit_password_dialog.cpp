@@ -453,7 +453,7 @@ edit_password_dialog_init(EditPasswordDialog* self)
     self->save_password_button = CIRRUS_BUTTON(save_btn);
     gtk_box_append(self->footer_box, save_btn);
 
-    // Reparent template sheet_body into pure-GPU Tahoe sheet chrome
+    // Reparent template sheet_body into pure-GPU CirrusKit sheet chrome
     GtkWidget* body = GTK_WIDGET(self->sheet_body);
     g_object_ref(body);
     adw_dialog_set_child(ADW_DIALOG(self), nullptr);

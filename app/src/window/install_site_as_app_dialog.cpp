@@ -515,7 +515,7 @@ install_site_as_app_dialog_init(InstallSiteAsAppDialog* self)
     self->create_button = CIRRUS_BUTTON(create_btn);
     gtk_box_append(self->footer_box, create_btn);
 
-    // Reparent template sheet_body into pure-GPU Tahoe sheet chrome
+    // Reparent template sheet_body into pure-GPU CirrusKit sheet chrome
     GtkWidget* body = GTK_WIDGET(self->sheet_body);
     g_object_ref(body);
     adw_dialog_set_child(ADW_DIALOG(self), nullptr);

@@ -84,6 +84,8 @@ struct _SettingsDialog
     AdwSwitchRow* icloud_require_auth_row;
     AdwActionRow* icloud_account_row;
     GtkButton* icloud_manage_account_button;
+    AdwActionRow* passwords_app_row;
+    bool passwords_app_installed;
     orion::icp::Status icloud_status;
     bool icloud_updating_ui;
     bool icloud_sync_pending;
@@ -1584,6 +1586,114 @@ on_websites_settings_sidebar_row_selected(GtkListBox* sidebar, GtkListBoxRow* ro
     settings_dialog_refresh_configured_websites(self);
 }
 
+static std::string
+find_passwords_app_binary()
+{
+    const char* home = g_get_home_dir();
+    if (home && home[0] != '\0') {
+        std::string local_bin = std::string(home) + "/.local/bin/passwords";
+        if (g_file_test(local_bin.c_str(), G_FILE_TEST_IS_EXECUTABLE)) {
+            return local_bin;
+        }
+    }
+
+    static constexpr const char* kSystemBins[] = {
+        "/usr/local/bin/passwords",
+        "/usr/bin/passwords",
+    };
+    for (const char* path : kSystemBins) {
+        if (g_file_test(path, G_FILE_TEST_IS_EXECUTABLE)) {
+            return std::string(path);
+        }
+    }
+
+    if (char* in_path = g_find_program_in_path("passwords")) {
+        std::string found(in_path);
+        g_free(in_path);
+        return found;
+    }
+
+    return {};
+}
+
+static bool
+has_passwords_desktop_entry()
+{
+    static constexpr const char* kDesktopFile = "com.djdeveloperr.Passwords.desktop";
+
+    const char* user_data_dir = g_get_user_data_dir();
+    if (user_data_dir && user_data_dir[0] != '\0') {
+        std::string candidate = std::string(user_data_dir) + "/applications/" + kDesktopFile;
+        if (g_file_test(candidate.c_str(), G_FILE_TEST_IS_REGULAR)) {
+            return true;
+        }
+    }
+
+    const char* const* sys_dirs = g_get_system_data_dirs();
+    if (sys_dirs) {
+        for (size_t i = 0; sys_dirs[i] != nullptr; ++i) {
+            std::string candidate = std::string(sys_dirs[i]) + "/applications/" + kDesktopFile;
+            if (g_file_test(candidate.c_str(), G_FILE_TEST_IS_REGULAR)) {
+                return true;
+            }
+        }
+    }
+
+    return false;
+}
+
+static bool
+is_passwords_app_installed()
+{
+    return !find_passwords_app_binary().empty() || has_passwords_desktop_entry();
+}
+
+static void
+on_open_passwords_app_clicked(CirrusButton*, gpointer)
+{
+    static constexpr const char* kDesktopId = "com.djdeveloperr.Passwords.desktop";
+
+    bool launched = false;
+    GList* apps = g_app_info_get_all();
+    for (GList* l = apps; l != nullptr; l = l->next) {
+        GAppInfo* info = G_APP_INFO(l->data);
+        if (info && g_strcmp0(g_app_info_get_id(info), kDesktopId) == 0) {
+            GError* err = nullptr;
+            if (g_app_info_launch(info, nullptr, nullptr, &err)) {
+                launched = true;
+            } else {
+                orion::log_warning(
+                    "settings_dialog: failed to launch %s via GAppInfo: %s",
+                    kDesktopId,
+                    err ? err->message : "unknown error"
+                );
+                g_clear_error(&err);
+            }
+            break;
+        }
+    }
+    g_list_free_full(apps, g_object_unref);
+
+    if (launched) {
+        return;
+    }
+
+    std::string exec = find_passwords_app_binary();
+    if (exec.empty()) {
+        exec = "passwords";
+    }
+    char* argv[] = { exec.data(), nullptr };
+    GError* err = nullptr;
+    if (!g_spawn_async(nullptr, argv, nullptr, G_SPAWN_SEARCH_PATH, nullptr, nullptr, nullptr, &err)) {
+        orion::log_warning(
+            "settings_dialog: failed to spawn Passwords app (%s): %s",
+            exec.c_str(),
+            err ? err->message : "unknown error"
+        );
+        g_clear_error(&err);
+    }
+}
+
 static void
 settings_dialog_apply_icloud_status(SettingsDialog* self, const orion::icp::Status& status)
 {
@@ -1593,8 +1703,27 @@ settings_dialog_apply_icloud_status(SettingsDialog* self, const orion::icp::Stat
 
     self->icloud_status = status;
     self->icloud_sync_pending = status.syncing;
+    self->passwords_app_installed = is_passwords_app_installed();
 
-    const std::string summary = orion::gtk::format_icloud_status_summary(status);
+    if (self->passwords_app_row) {
+        gtk_widget_set_visible(GTK_WIDGET(self->passwords_app_row), self->passwords_app_installed ? TRUE : FALSE);
+        adw_action_row_set_subtitle(
+            self->passwords_app_row,
+            status.connected
+                ? _("Connected · Synced with Passwords app")
+                : _("Manage saved logins, passkeys, and verification codes in the native Passwords app")
+        );
+    }
+
+    std::string summary = orion::gtk::format_icloud_status_summary(status);
+    if (self->passwords_app_installed && status.connected && !status.syncing) {
+        if (status.logged_in) {
+            summary += " · ";
+            summary += _("Synced with Passwords app");
+        } else {
+            summary = _("Connected · Synced with Passwords app");
+        }
+    }
     adw_action_row_set_subtitle(self->icloud_status_row, summary.c_str());
 
     if (self->icloud_security_row) {
@@ -1834,13 +1963,15 @@ settings_dialog_init(SettingsDialog* win)
     std::construct_at(&win->icloud_status);
     win->icloud_updating_ui = false;
     win->icloud_sync_pending = false;
+    win->passwords_app_row = nullptr;
+    win->passwords_app_installed = is_passwords_app_installed();
     win->syncing_nav_sidebar = false;
 
 	gtk_widget_init_template(GTK_WIDGET(win));
     adw_dialog_set_follows_content_size(ADW_DIALOG(win), FALSE);
     adw_dialog_set_can_close(ADW_DIALOG(win), TRUE);
 
-    // Populate clean macOS Tahoe left navigation rail
+    // Populate clean Cirrus left navigation rail
     if (win->settings_sidebar) {
         gtk_widget_set_size_request(GTK_WIDGET(win->settings_sidebar), cirruskit::ui_scale_px(184), -1);
     }
@@ -1879,7 +2010,7 @@ settings_dialog_init(SettingsDialog* win)
         gtk_box_append(win->detail_close_host, close_btn);
     }
 
-    // Wrap the clean two-pane sheet_body directly in a single Tahoe glass sheet (zero redundant nesting!)
+    // Wrap the clean two-pane sheet_body directly in a single Liquid Glass sheet (zero redundant nesting!)
     GtkWidget* body = GTK_WIDGET(win->sheet_body);
     gtk_widget_add_css_class(body, "cirrus-settings-dialog");
     g_object_ref(body);
@@ -1924,6 +2055,25 @@ settings_dialog_init(SettingsDialog* win)
     g_signal_connect(win->configured_websites_list_view, "map", G_CALLBACK(on_configured_websites_list_view_map), win);
     g_signal_connect(win->icloud_keychain_group, "map", G_CALLBACK(on_icloud_keychain_group_map), win);
     g_signal_connect(win->icloud_require_auth_row, "notify::active", G_CALLBACK(on_icloud_require_auth_notify_active), win);
+
+    if (win->icloud_keychain_group) {
+        AdwActionRow* passwords_row = ADW_ACTION_ROW(adw_action_row_new());
+        adw_preferences_row_set_title(ADW_PREFERENCES_ROW(passwords_row), _("Passwords App"));
+        adw_action_row_set_subtitle(
+            passwords_row,
+            _("Manage saved logins, passkeys, and verification codes in the native Passwords app")
+        );
+        adw_action_row_set_subtitle_lines(passwords_row, 2);
+
+        GtkWidget* open_passwords_btn = cirrus_button_new(_("Open Passwords App"), CK_BUTTON_SECONDARY);
+        gtk_widget_set_valign(open_passwords_btn, GTK_ALIGN_CENTER);
+        g_signal_connect(open_passwords_btn, "clicked", G_CALLBACK(on_open_passwords_app_clicked), win);
+        adw_action_row_add_suffix(passwords_row, open_passwords_btn);
+
+        gtk_widget_set_visible(GTK_WIDGET(passwords_row), win->passwords_app_installed ? TRUE : FALSE);
+        adw_preferences_group_add(win->icloud_keychain_group, GTK_WIDGET(passwords_row));
+        win->passwords_app_row = passwords_row;
+    }
 
     GtkSelectionModel* selection = gtk_stack_get_pages(win->stack);
     defer([selection]{ g_object_unref(selection); });

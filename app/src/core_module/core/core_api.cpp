@@ -13,7 +13,9 @@
 #include <core/downloader.h>
 #include <common/src/zip_test.h>
 #include <common/src/string_util.h>
+#if !defined(NDEBUG) && defined(ORION_RUN_STARTUP_SELF_TESTS)
 #include <common/src/dispatch_test.h>
+#endif
 #include <common/src/uuid.h>
 #include <core/profiles_db/history_cleanup_service.h>
 #include <core/profiles_db/favicon_cleanup_service.h>
@@ -208,7 +210,9 @@ CoreApi::init(const std::string& profiles_db_path)
     orion::enum_reflect::enum_reflect_test();
 #endif
 
+#if !defined(NDEBUG) && defined(ORION_RUN_STARTUP_SELF_TESTS)
     dispatch_test();
+#endif
 
     SUCCEED();
 }

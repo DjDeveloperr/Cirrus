@@ -1,6 +1,7 @@
 #define ENABLE_VERBOSE_LOGS 0
 #define ENABLE_TAB_DEBUG_INFO !NDEBUG && 0
 
+#include <algorithm>
 #include <cmath>
 #include <string>
 
@@ -17,15 +18,12 @@
 
 #include "window/scaled_container/forced_size_container.h"
 
-//check tab_bar_update_tab_width for usage, meaning
-#define MAX_TABS_WITHOUT_SCROLL 5
-#define TAB_WIDTH_EXPONENTIAL_COEFFICIENT 1/10
-#define MIN_TITLE_WIDTH 80 //value selected to add up to 120 with MIN_FAVICON_SIZE, 
+#define NORMAL_TAB_MAX_WIDTH 240
+#define NORMAL_TAB_MIN_WIDTH 110
+#define COMPACT_TAB_MAX_WIDTH 200
+#define COMPACT_TAB_MIN_WIDTH 88
+#define MIN_TITLE_WIDTH 72
 #define MIN_FAVICON_SIZE 16
-#define BUTTON_WIDTH 24 //obtained from gtk inspector, inaccuracy shouldn't be fatal, will just cause an overly low minimum
-//size request that will be ignored in favour of the actual minimum width of the tab widget
-//recommend making a custom "tab box" widget that will handle this more gracefully
-#define SPACING 8
 
 struct _TabBar
 {
@@ -45,6 +43,7 @@ struct _TabBar
     bool show_favicons_inside_tabs;
     bool always_show_titles_setting;
     bool show_titles;
+    double swipe_progress;
 };
 
 enum {
@@ -231,48 +230,40 @@ on_tab_width_anim_done(AdwAnimation* anim, gpointer user_data)
     }
 }
 
+void
+tab_bar_set_swipe_progress(TabBar* self, double progress)
+{
+    g_return_if_fail(APP_IS_TAB_BAR(self));
+    const double clamped = std::clamp(progress, -1.0, 1.0);
+    if (std::abs(self->swipe_progress - clamped) < 1e-4) {
+        return;
+    }
+    self->swipe_progress = clamped;
+    gtk_widget_queue_draw(GTK_WIDGET(self));
+}
+
 static void
 tab_bar_update_tab_width(TabBar* tab_bar, bool animate)
 {
     GListModel* model = G_LIST_MODEL(gtk_list_view_get_model(tab_bar->unpinned_view));
     if(!model) return;
-    int px_width = gtk_widget_get_width(GTK_WIDGET(tab_bar->unpinned_tabs_scrolled_window));
-    int n_pages = g_list_model_get_n_items(model);
+    const int px_width = gtk_widget_get_width(GTK_WIDGET(tab_bar->unpinned_tabs_scrolled_window));
+    const int n_pages = static_cast<int>(g_list_model_get_n_items(model));
 
+    const bool is_compact = gtk_widget_has_css_class(GTK_WIDGET(tab_bar), "orion-compact-tab-bar");
+    const int max_tab_width = is_compact ? COMPACT_TAB_MAX_WIDTH : NORMAL_TAB_MAX_WIDTH;
+    const int min_tab_width = is_compact ? COMPACT_TAB_MIN_WIDTH : NORMAL_TAB_MIN_WIDTH;
 
-    bool force_show_titles = tab_bar->always_show_titles_setting || (!tab_bar->show_favicons_inside_tabs);
-    bool actually_show_titles = true;
-    int min_width = (force_show_titles?(MIN_TITLE_WIDTH + SPACING):0)+(tab_bar->show_favicons_inside_tabs?(MIN_FAVICON_SIZE + SPACING):0)+BUTTON_WIDTH;
-
-    //holds the potential maximum tab size that would be output throught he px_width division codepath
-    //0.985 constant to guarantee that error caused by converting between floating point and integer doesn't cause scrollbar to appear
-    int divisor = std::max(1, std::min(n_pages, MAX_TABS_WITHOUT_SCROLL));
-    int result = px_width*(0.985/divisor);
-
-    if(result>min_width)
-    {
-        if(n_pages>MAX_TABS_WITHOUT_SCROLL)
-        {
-            //reverse exponential going down to safe minimum
-            //since exponential will never be negative, this will always be >= MIN_TAB_PX_WIDTH_WITH_TITLE
-            result = (
-                (result-min_width) * std::exp(-((float)n_pages-MAX_TABS_WITHOUT_SCROLL)*TAB_WIDTH_EXPONENTIAL_COEFFICIENT) 
-                + min_width);
-        }
-    }
-    else
-    {
-        result = min_width;
+    int result = max_tab_width;
+    if (n_pages > 0 && px_width > 0) {
+        // 0.985 margin avoids floating-point rounding triggering an unintended horizontal scrollbar
+        const double available = static_cast<double>(px_width) * 0.985;
+        const int per_tab = static_cast<int>(std::floor(available / static_cast<double>(n_pages)));
+        result = std::clamp(per_tab, min_tab_width, max_tab_width);
     }
 
-    if(!force_show_titles)
-    {
-        int min_width_for_title = BUTTON_WIDTH + SPACING + MIN_TITLE_WIDTH + (tab_bar->show_favicons_inside_tabs?(SPACING + MIN_FAVICON_SIZE):0);
-        if(result < min_width_for_title)
-        {
-            actually_show_titles = false;
-        }
-    }
+    const bool force_show_titles = tab_bar->always_show_titles_setting || (!tab_bar->show_favicons_inside_tabs);
+    const bool actually_show_titles = force_show_titles || (result >= MIN_TITLE_WIDTH);
 
     if(tab_bar->show_titles != actually_show_titles)
     {
@@ -735,6 +726,21 @@ format_tab_bar_tooltip(AdwTabPage* page, OrionWebviewTabContent* content)
     return base;
 }
 
+GtkWidget*
+find_tab_pill_widget(GtkWidget* row)
+{
+    if (!row) return nullptr;
+    if (gtk_widget_has_css_class(row, "tab")) {
+        return row;
+    }
+    for (GtkWidget* ch = gtk_widget_get_first_child(row); ch != nullptr; ch = gtk_widget_get_next_sibling(ch)) {
+        if (gtk_widget_has_css_class(ch, "tab")) {
+            return ch;
+        }
+    }
+    return row;
+}
+
 struct TabBarSleepingWatcher {
     GWeakRef row_weak;
     GWeakRef page_weak;
@@ -742,6 +748,7 @@ struct TabBarSleepingWatcher {
     gulong suspended_handler_id = 0;
     gulong title_handler_id = 0;
     gulong icon_handler_id = 0;
+    gulong selected_handler_id = 0;
 
     TabBarSleepingWatcher()
     {
@@ -776,14 +783,21 @@ struct TabBarSleepingWatcher {
             if (icon_handler_id != 0) {
                 g_signal_handler_disconnect(page_obj, icon_handler_id);
             }
+            if (selected_handler_id != 0) {
+                g_signal_handler_disconnect(page_obj, selected_handler_id);
+            }
             g_object_unref(page_obj);
         }
         title_handler_id = 0;
         icon_handler_id = 0;
+        selected_handler_id = 0;
         g_weak_ref_set(&page_weak, nullptr);
 
         if (GtkWidget* row = GTK_WIDGET(g_weak_ref_get(&row_weak))) {
             gtk_widget_remove_css_class(row, "cirrus-tab-sleeping");
+            if (GtkWidget* tab_pill = find_tab_pill_widget(row)) {
+                gtk_widget_remove_css_class(tab_pill, "selected");
+            }
             gtk_widget_set_tooltip_text(row, nullptr);
             g_object_unref(row);
         }
@@ -797,6 +811,14 @@ struct TabBarSleepingWatcher {
 
         AdwTabPage* page = ADW_TAB_PAGE(g_weak_ref_get(&page_weak));
         defer([page]{ if (page) g_object_unref(page); });
+
+        if (GtkWidget* tab_pill = find_tab_pill_widget(row)) {
+            if (page && adw_tab_page_get_selected(page)) {
+                gtk_widget_add_css_class(tab_pill, "selected");
+            } else {
+                gtk_widget_remove_css_class(tab_pill, "selected");
+            }
+        }
 
         OrionWebviewTabContent* content = ORION_WEBVIEW_TAB_CONTENT(g_weak_ref_get(&content_weak));
         if (!content && page) {
@@ -838,6 +860,7 @@ struct TabBarSleepingWatcher {
         g_weak_ref_set(&page_weak, page);
         title_handler_id = g_signal_connect(page, "notify::title", G_CALLBACK(on_page_or_content_notify), this);
         icon_handler_id = g_signal_connect(page, "notify::icon", G_CALLBACK(on_page_or_content_notify), this);
+        selected_handler_id = g_signal_connect(page, "notify::selected", G_CALLBACK(on_page_or_content_notify), this);
 
         GtkWidget* page_child = adw_tab_page_get_child(page);
         if (page_child && ORION_IS_WEBVIEW_TAB_CONTAINER(page_child)) {
@@ -943,6 +966,86 @@ on_preview_event_controller_enter(GtkPopover* preview_popover, gdouble x, gdoubl
 
 
 static void
+tab_bar_snapshot_swipe_highlight(TabBar* tab_bar, GtkWidget* widget, GtkSnapshot* snapshot, const graphene_point_t& scroller_origin)
+{
+    if (std::abs(tab_bar->swipe_progress) < 1e-4) {
+        return;
+    }
+
+    GtkWidget* selected_row = nullptr;
+    for (GtkWidget* row = gtk_widget_get_first_child(GTK_WIDGET(tab_bar->unpinned_view));
+         row != nullptr;
+         row = gtk_widget_get_next_sibling(row)) {
+        if ((gtk_widget_get_state_flags(row) & GTK_STATE_FLAG_SELECTED) != 0) {
+            selected_row = row;
+            break;
+        }
+    }
+    if (!selected_row) {
+        return;
+    }
+
+    graphene_rect_t sel_rect{};
+    if (!gtk_widget_compute_bounds(selected_row, widget, &sel_rect)) {
+        return;
+    }
+    sel_rect.origin.x += 4.0f;
+    sel_rect.size.width = std::max(8.0f, sel_rect.size.width - 8.0f);
+    sel_rect.origin.y += 2.0f;
+    sel_rect.size.height = std::max(8.0f, sel_rect.size.height - 4.0f);
+
+    GtkWidget* neighbor = (tab_bar->swipe_progress > 0.0)
+        ? gtk_widget_get_next_sibling(selected_row)
+        : gtk_widget_get_prev_sibling(selected_row);
+
+    graphene_rect_t pill_rect = sel_rect;
+    const float raw_t = static_cast<float>(std::abs(tab_bar->swipe_progress));
+    const float eased_t = raw_t * raw_t * (3.0f - 2.0f * raw_t);
+
+    graphene_rect_t nbr_rect{};
+    if (neighbor && gtk_widget_compute_bounds(neighbor, widget, &nbr_rect)) {
+        nbr_rect.origin.x += 4.0f;
+        nbr_rect.size.width = std::max(8.0f, nbr_rect.size.width - 8.0f);
+        nbr_rect.origin.y += 2.0f;
+        nbr_rect.size.height = std::max(8.0f, nbr_rect.size.height - 4.0f);
+
+        pill_rect.origin.x = sel_rect.origin.x + (nbr_rect.origin.x - sel_rect.origin.x) * eased_t;
+        pill_rect.origin.y = sel_rect.origin.y + (nbr_rect.origin.y - sel_rect.origin.y) * eased_t;
+        pill_rect.size.width = sel_rect.size.width + (nbr_rect.size.width - sel_rect.size.width) * eased_t;
+        pill_rect.size.height = sel_rect.size.height + (nbr_rect.size.height - sel_rect.size.height) * eased_t;
+    } else {
+        // Subtle rubber-band displacement at strip boundary
+        pill_rect.origin.x += static_cast<float>(tab_bar->swipe_progress) * 14.0f;
+    }
+
+    const float scroller_w = static_cast<float>(gtk_widget_get_width(GTK_WIDGET(tab_bar->unpinned_tabs_scrolled_window)));
+    const float scroller_h = static_cast<float>(gtk_widget_get_height(GTK_WIDGET(tab_bar->unpinned_tabs_scrolled_window)));
+    const graphene_rect_t clip_rect = GRAPHENE_RECT_INIT(scroller_origin.x, scroller_origin.y, scroller_w, scroller_h);
+
+    const gboolean dark = adw_style_manager_get_dark(adw_style_manager_get_default());
+    const float alpha = 0.24f + 0.14f * eased_t;
+    const GdkRGBA fill = dark
+        ? GdkRGBA{ 1.0f, 1.0f, 1.0f, alpha * 0.65f }
+        : GdkRGBA{ 1.0f, 1.0f, 1.0f, alpha * 1.45f };
+    const GdkRGBA rim = dark
+        ? GdkRGBA{ 1.0f, 1.0f, 1.0f, 0.16f }
+        : GdkRGBA{ 0.0f, 0.0f, 0.0f, 0.08f };
+
+    const float radius = std::min(pill_rect.size.height * 0.5f, 10.0f);
+    GskRoundedRect rounded{};
+    gsk_rounded_rect_init_from_rect(&rounded, &pill_rect, radius);
+
+    gtk_snapshot_push_clip(snapshot, &clip_rect);
+    gtk_snapshot_push_rounded_clip(snapshot, &rounded);
+    gtk_snapshot_append_color(snapshot, &fill, &pill_rect);
+    gtk_snapshot_pop(snapshot);
+    const float widths[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
+    const GdkRGBA colors[4] = { rim, rim, rim, rim };
+    gtk_snapshot_append_border(snapshot, &rounded, widths, colors);
+    gtk_snapshot_pop(snapshot);
+}
+
+static void
 tab_bar_snapshot(GtkWidget* widget, GtkSnapshot* snapshot)
 {
     TabBar* tab_bar = APP_TAB_BAR(widget);
@@ -976,6 +1079,8 @@ tab_bar_snapshot(GtkWidget* widget, GtkSnapshot* snapshot)
             break;
         }
     }
+
+    tab_bar_snapshot_swipe_highlight(tab_bar, widget, snapshot, next_origin);
     GtkAdjustment* adjustment = gtk_scrolled_window_get_hadjustment(tab_bar->unpinned_tabs_scrolled_window);
     const double val = adjustment ? gtk_adjustment_get_value(adjustment) : 0.0;
     const double lower = adjustment ? gtk_adjustment_get_lower(adjustment) : 0.0;
@@ -1155,7 +1260,7 @@ tab_bar_class_init(TabBarClass* klass)
 
     obj_properties[PROP_TAB_VIEW] = g_param_spec_object("tab-view", "tab-view", NULL, ORION_WEBVIEW_TAB_VIEW_TYPE,
         GParamFlags(G_PARAM_READWRITE | G_PARAM_EXPLICIT_NOTIFY | G_PARAM_STATIC_STRINGS));
-    obj_properties[PROP_TAB_WIDTH] = g_param_spec_int("tab-width", "tab-width", NULL, std::min(MIN_FAVICON_SIZE, MIN_TITLE_WIDTH), G_MAXINT, MIN_FAVICON_SIZE + MIN_TITLE_WIDTH,
+    obj_properties[PROP_TAB_WIDTH] = g_param_spec_int("tab-width", "tab-width", NULL, std::min(MIN_FAVICON_SIZE, MIN_TITLE_WIDTH), G_MAXINT, NORMAL_TAB_MAX_WIDTH,
         GParamFlags(G_PARAM_READABLE | G_PARAM_EXPLICIT_NOTIFY | G_PARAM_STATIC_STRINGS));
     obj_properties[PROP_SHOW_FAVICONS] = g_param_spec_boolean("show-favicons", "show-favicons", NULL, false,
         GParamFlags(G_PARAM_READWRITE | G_PARAM_EXPLICIT_NOTIFY | G_PARAM_STATIC_STRINGS));

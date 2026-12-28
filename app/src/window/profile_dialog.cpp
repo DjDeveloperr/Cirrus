@@ -265,7 +265,7 @@ profile_dialog_init(ProfileDialog* win)
     win->finish_button = CIRRUS_BUTTON(finish_btn);
     gtk_box_append(win->footer_box, finish_btn);
 
-    // Reparent template sheet_body into pure-GPU Tahoe sheet chrome
+    // Reparent template sheet_body into pure-GPU CirrusKit sheet chrome
     GtkWidget* body = GTK_WIDGET(win->sheet_body);
     g_object_ref(body);
     adw_dialog_set_child(ADW_DIALOG(win), nullptr);

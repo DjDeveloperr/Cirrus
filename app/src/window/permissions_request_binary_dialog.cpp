@@ -145,7 +145,7 @@ permissions_request_binary_dialog_init(PermissionsRequestBinaryDialog* win)
     g_signal_connect(allow_btn, "clicked", G_CALLBACK(on_allow_once_button_clicked), win);
     gtk_box_append(win->footer_box, allow_btn);
 
-    // Reparent template sheet_body into pure-GPU Tahoe sheet chrome
+    // Reparent template sheet_body into pure-GPU CirrusKit sheet chrome
     GtkWidget* body = GTK_WIDGET(win->sheet_body);
     g_object_ref(body);
     adw_dialog_set_child(ADW_DIALOG(win), nullptr);

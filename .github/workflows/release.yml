@@ -44,7 +44,7 @@ jobs:
             libfontconfig-dev libpango1.0-dev libdrm-dev libpam0g-dev \
             libwayland-dev wayland-protocols \
             libbz2-dev libwebp-dev libglib2.0-dev libcurl4-openssl-dev \
-            libssl-dev libwebkitgtk-6.0-dev
+            libssl-dev libsqlite3-dev libwebkitgtk-6.0-dev
 
       - name: Skip unused submodules
         run: |
@@ -85,7 +85,11 @@ jobs:
             -DGO_EXECUTABLE="$(which go)"
 
       - name: Build
-        run: cmake --build build/release -j "$(nproc)"
+        run: |
+          cmake --build build/release -j "$(nproc)"
+          cmake -S tools/spotlight-provider-cirrus -B build/spotlight-provider-cirrus -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release
+          cmake --build build/spotlight-provider-cirrus -j "$(nproc)"
 
       - name: Run unit tests
         run: ctest --test-dir build/release --output-on-failure
@@ -97,7 +101,9 @@ jobs:
           pkg_dir="cirrus-${version}-linux-${{ matrix.arch }}"
           rm -rf "$pkg_dir"
           cmake --install build/release --prefix "$PWD/$pkg_dir"
-          mkdir -p "$pkg_dir/lib"
+          mkdir -p "$pkg_dir/bin" "$pkg_dir/lib" "$pkg_dir/share/cirrus/spotlight"
+          cp build/spotlight-provider-cirrus/spotlight-provider-cirrus "$pkg_dir/bin/"
+          cp packaging/spotlight/cirrus.toml "$pkg_dir/share/cirrus/spotlight/"
           for d in "$PWD/install/release/lib" "$PWD/install/release/lib64"; do
             if [ -d "$d" ]; then
               find "$d" -maxdepth 1 \( -name '*.so' -o -name '*.so.*' \) -exec cp -a {} "$pkg_dir/lib/" \;

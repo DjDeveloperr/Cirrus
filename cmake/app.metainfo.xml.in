@@ -24,7 +24,7 @@
 	<releases>
 		<release version="${APPLICATION_VERSION}" date="${APPLICATION_BUILD_DATE}">
 			<description>
-				<p>Cirrus 0.1.0 pre-release — native macOS Tahoe Liquid Glass WebKit browser for Linux (x86_64 &amp; arm64).</p>
+				<p>Cirrus 0.1.0 pre-release — native Liquid Glass WebKit browser for Linux (x86_64 &amp; arm64).</p>
 				<ul>
 					<li>Pure-GPU CirrusKit Liquid Glass UI across chrome, popovers, sheets, Settings, and Task Manager.</li>
 					<li>Native Apple Silicon Linux (M1–M5) tuning, 16 KiB page alignment, and GTK &lt;4.24 EGL compatibility shim.</li>

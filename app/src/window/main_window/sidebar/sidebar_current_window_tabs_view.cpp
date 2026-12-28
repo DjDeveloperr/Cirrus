@@ -18,10 +18,12 @@
 #include "window/columnview/orion_tab_selection_model.h"
 #include "window/main_window/sidebar/sidebar_layout_sections.h"
 #include "window/columnview/orion_filter_selection_model.h"
+#include "cirruskit/cirrus_spring.h"
 
 #include <common/src/defer.h>
 #include <core/settings.h>
 #include <algorithm>
+#include <cmath>
 #include <string>
 
 namespace {
@@ -971,6 +973,11 @@ compute_nearest_tab_insert_index(GtkWidget* container, AdwTabView* this_view, gd
         ? GTK_LIST_VIEW(container)
         : GTK_LIST_VIEW(gtk_widget_get_ancestor(container, GTK_TYPE_LIST_VIEW));
     if (!listview) {
+        if (GtkWidget* sb = gtk_widget_get_ancestor(container, APP_SIDEBAR_TYPE)) {
+            listview = sidebar_get_tabs_list_view(APP_SIDEBAR(sb));
+        }
+    }
+    if (!listview) {
         // Walk children to find a GtkListView (e.g., tabs_list_view inside the outer Box)
         for (GtkWidget* ch = gtk_widget_get_first_child(container); ch != nullptr; ch = gtk_widget_get_next_sibling(ch)) {
             if (GTK_IS_LIST_VIEW(ch)) {
@@ -1469,9 +1476,700 @@ get_tab_icon_visible(GtkListItem* item)
 void
 on_tab_state_flags_changed(GtkPopover* tab_preview, GtkStateFlags old_flags, GtkWidget* tab_box)
 {
+    (void)old_flags;
     GtkStateFlags flags = gtk_widget_get_state_flags(tab_box);
     if(!(flags & GTK_STATE_FLAG_PRELIGHT))
     {
         gtk_popover_popdown(tab_preview);
     }
+}
+
+// ============================================================================
+// OrionTabsTransformBin: GPU-only translation wrapper (zero layout thrash)
+// ============================================================================
+
+struct _OrionTabsTransformBin {
+    GtkWidget parent_instance;
+    GtkWidget* child;
+    float offset_x;
+    float offset_y;
+};
+
+G_DEFINE_TYPE(OrionTabsTransformBin, orion_tabs_transform_bin, GTK_TYPE_WIDGET)
+
+enum {
+    TRANSFORM_BIN_PROP_0,
+    TRANSFORM_BIN_PROP_CHILD,
+    TRANSFORM_BIN_N_PROPS,
+};
+
+static GParamSpec* transform_bin_props[TRANSFORM_BIN_N_PROPS] = { nullptr };
+
+static GtkSizeRequestMode
+orion_tabs_transform_bin_get_request_mode(GtkWidget* widget)
+{
+    OrionTabsTransformBin* self = ORION_TABS_TRANSFORM_BIN(widget);
+    if (self->child) {
+        return gtk_widget_get_request_mode(self->child);
+    }
+    return GTK_SIZE_REQUEST_CONSTANT_SIZE;
+}
+
+static void
+orion_tabs_transform_bin_measure(
+    GtkWidget* widget,
+    GtkOrientation orientation,
+    int for_size,
+    int* minimum,
+    int* natural,
+    int* minimum_baseline,
+    int* natural_baseline)
+{
+    OrionTabsTransformBin* self = ORION_TABS_TRANSFORM_BIN(widget);
+    if (self->child && gtk_widget_should_layout(self->child)) {
+        gtk_widget_measure(
+            self->child, orientation, for_size, minimum, natural, minimum_baseline, natural_baseline);
+    } else {
+        *minimum = 0;
+        *natural = 0;
+        if (minimum_baseline) *minimum_baseline = -1;
+        if (natural_baseline) *natural_baseline = -1;
+    }
+}
+
+static void
+orion_tabs_transform_bin_size_allocate(GtkWidget* widget, int width, int height, int baseline)
+{
+    OrionTabsTransformBin* self = ORION_TABS_TRANSFORM_BIN(widget);
+    if (self->child && gtk_widget_should_layout(self->child)) {
+        gtk_widget_allocate(self->child, width, height, baseline, nullptr);
+    }
+}
+
+static void
+orion_tabs_transform_bin_snapshot(GtkWidget* widget, GtkSnapshot* snapshot)
+{
+    OrionTabsTransformBin* self = ORION_TABS_TRANSFORM_BIN(widget);
+    if (!self->child || !gtk_widget_get_visible(self->child)) return;
+
+    if (std::fabs(self->offset_x) > 0.01f || std::fabs(self->offset_y) > 0.01f) {
+        gtk_snapshot_save(snapshot);
+        const graphene_point_t pt = GRAPHENE_POINT_INIT(self->offset_x, self->offset_y);
+        gtk_snapshot_translate(snapshot, &pt);
+        gtk_widget_snapshot_child(widget, self->child, snapshot);
+        gtk_snapshot_restore(snapshot);
+    } else {
+        gtk_widget_snapshot_child(widget, self->child, snapshot);
+    }
+}
+
+static void
+orion_tabs_transform_bin_set_property(
+    GObject* object, guint prop_id, const GValue* value, GParamSpec* pspec)
+{
+    OrionTabsTransformBin* self = ORION_TABS_TRANSFORM_BIN(object);
+    switch (prop_id) {
+        case TRANSFORM_BIN_PROP_CHILD:
+            orion_tabs_transform_bin_set_child(self, GTK_WIDGET(g_value_get_object(value)));
+            break;
+        default:
+            G_OBJECT_WARN_INVALID_PROPERTY_ID(object, prop_id, pspec);
+            break;
+    }
+}
+
+static void
+orion_tabs_transform_bin_get_property(
+    GObject* object, guint prop_id, GValue* value, GParamSpec* pspec)
+{
+    OrionTabsTransformBin* self = ORION_TABS_TRANSFORM_BIN(object);
+    switch (prop_id) {
+        case TRANSFORM_BIN_PROP_CHILD:
+            g_value_set_object(value, self->child);
+            break;
+        default:
+            G_OBJECT_WARN_INVALID_PROPERTY_ID(object, prop_id, pspec);
+            break;
+    }
+}
+
+static void
+orion_tabs_transform_bin_dispose(GObject* object)
+{
+    OrionTabsTransformBin* self = ORION_TABS_TRANSFORM_BIN(object);
+    g_clear_pointer(&self->child, gtk_widget_unparent);
+    G_OBJECT_CLASS(orion_tabs_transform_bin_parent_class)->dispose(object);
+}
+
+static void
+orion_tabs_transform_bin_class_init(OrionTabsTransformBinClass* klass)
+{
+    GObjectClass* object_class = G_OBJECT_CLASS(klass);
+    object_class->set_property = orion_tabs_transform_bin_set_property;
+    object_class->get_property = orion_tabs_transform_bin_get_property;
+    object_class->dispose = orion_tabs_transform_bin_dispose;
+
+    GtkWidgetClass* widget_class = GTK_WIDGET_CLASS(klass);
+    widget_class->get_request_mode = orion_tabs_transform_bin_get_request_mode;
+    widget_class->measure = orion_tabs_transform_bin_measure;
+    widget_class->size_allocate = orion_tabs_transform_bin_size_allocate;
+    widget_class->snapshot = orion_tabs_transform_bin_snapshot;
+
+    transform_bin_props[TRANSFORM_BIN_PROP_CHILD] = g_param_spec_object(
+        "child",
+        nullptr,
+        nullptr,
+        GTK_TYPE_WIDGET,
+        static_cast<GParamFlags>(G_PARAM_READWRITE | G_PARAM_EXPLICIT_NOTIFY | G_PARAM_STATIC_STRINGS));
+
+    g_object_class_install_properties(object_class, TRANSFORM_BIN_N_PROPS, transform_bin_props);
+}
+
+static void
+orion_tabs_transform_bin_init(OrionTabsTransformBin* self)
+{
+    self->child = nullptr;
+    self->offset_x = 0.0f;
+    self->offset_y = 0.0f;
+}
+
+GtkWidget*
+orion_tabs_transform_bin_get_child(OrionTabsTransformBin* self)
+{
+    g_return_val_if_fail(ORION_IS_TABS_TRANSFORM_BIN(self), nullptr);
+    return self->child;
+}
+
+void
+orion_tabs_transform_bin_set_child(OrionTabsTransformBin* self, GtkWidget* child)
+{
+    g_return_if_fail(ORION_IS_TABS_TRANSFORM_BIN(self));
+    if (self->child == child) return;
+
+    g_clear_pointer(&self->child, gtk_widget_unparent);
+    if (child) {
+        self->child = child;
+        gtk_widget_set_parent(child, GTK_WIDGET(self));
+    }
+
+    gtk_widget_queue_resize(GTK_WIDGET(self));
+    g_object_notify_by_pspec(G_OBJECT(self), transform_bin_props[TRANSFORM_BIN_PROP_CHILD]);
+}
+
+void
+orion_tabs_transform_bin_set_offset(OrionTabsTransformBin* self, float offset_x, float offset_y)
+{
+    g_return_if_fail(ORION_IS_TABS_TRANSFORM_BIN(self));
+    if (std::fabs(self->offset_x - offset_x) < 0.01f && std::fabs(self->offset_y - offset_y) < 0.01f) {
+        return;
+    }
+    self->offset_x = offset_x;
+    self->offset_y = offset_y;
+    gtk_widget_queue_draw(GTK_WIDGET(self));
+}
+
+float
+orion_tabs_transform_bin_get_offset_x(OrionTabsTransformBin* self)
+{
+    g_return_val_if_fail(ORION_IS_TABS_TRANSFORM_BIN(self), 0.0f);
+    return self->offset_x;
+}
+
+float
+orion_tabs_transform_bin_get_offset_y(OrionTabsTransformBin* self)
+{
+    g_return_val_if_fail(ORION_IS_TABS_TRANSFORM_BIN(self), 0.0f);
+    return self->offset_y;
+}
+
+// ============================================================================
+// Vertical Tab Bar Overscroll (Apple-style hyperbolic rubberband + spring)
+// ============================================================================
+
+namespace {
+
+constexpr double kVerticalOverscrollMaxPullPx = 54.0;
+constexpr double kVerticalOverscrollWheelStepPx = 28.0;
+constexpr guint kVerticalOverscrollWheelDebounceMs = 90;
+constexpr guint kVerticalOverscrollTouchpadSafetyMs = 200;
+constexpr cirruskit::SpringConfig kVerticalOverscrollSpringConfig{420.0f, 34.0f, 1.0f};
+constexpr const char* kVerticalOverscrollStateKey = "orion-vertical-tabs-overscroll-state";
+
+double
+damped_rubberband(double raw, double max_pull)
+{
+    if (raw == 0.0) return 0.0;
+    return (max_pull * raw) / (max_pull + std::fabs(raw));
+}
+
+double
+inverse_rubberband(double damped, double max_pull)
+{
+    if (damped == 0.0) return 0.0;
+    const double a = std::min(std::fabs(damped), max_pull - 0.5);
+    const double raw = (a * max_pull) / std::max(0.5, max_pull - a);
+    return (damped >= 0.0) ? raw : -raw;
+}
+
+struct VerticalTabsOverscrollState {
+    GWeakRef scrolled_weak;
+    GWeakRef bin_weak;
+    double raw_y = 0.0;
+    double overscroll_y = 0.0;
+    bool locked_horizontal = false;
+    cirruskit::Spring spring;
+    guint tick_id = 0;
+    gint64 last_tick_us = 0;
+    guint debounce_timer_id = 0;
+
+    VerticalTabsOverscrollState(GtkScrolledWindow* sw, OrionTabsTransformBin* bin)
+    {
+        g_weak_ref_init(&scrolled_weak, sw);
+        g_weak_ref_init(&bin_weak, bin);
+        spring.snap(0.0f);
+    }
+
+    ~VerticalTabsOverscrollState()
+    {
+        stop_all(false);
+        g_weak_ref_clear(&scrolled_weak);
+        g_weak_ref_clear(&bin_weak);
+    }
+
+    void clear_debounce_timer()
+    {
+        if (debounce_timer_id != 0) {
+            g_source_remove(debounce_timer_id);
+            debounce_timer_id = 0;
+        }
+    }
+
+    void stop_spring_tick()
+    {
+        if (tick_id != 0) {
+            if (GtkWidget* bin = GTK_WIDGET(g_weak_ref_get(&bin_weak))) {
+                gtk_widget_remove_tick_callback(bin, tick_id);
+                g_object_unref(bin);
+            }
+            tick_id = 0;
+        }
+        last_tick_us = 0;
+    }
+
+    void apply_offset(double y)
+    {
+        overscroll_y = y;
+        if (OrionTabsTransformBin* bin = ORION_TABS_TRANSFORM_BIN(g_weak_ref_get(&bin_weak))) {
+            orion_tabs_transform_bin_set_offset(
+                bin, orion_tabs_transform_bin_get_offset_x(bin), static_cast<float>(y));
+            g_object_unref(bin);
+        }
+    }
+
+    void stop_all(bool reset_visual)
+    {
+        clear_debounce_timer();
+        stop_spring_tick();
+        raw_y = 0.0;
+        locked_horizontal = false;
+        spring.snap(0.0f);
+        if (reset_visual) {
+            apply_offset(0.0);
+        } else {
+            overscroll_y = 0.0;
+        }
+    }
+
+    void arm_debounce(guint delay_ms)
+    {
+        clear_debounce_timer();
+        debounce_timer_id = g_timeout_add(delay_ms, on_debounce_timeout, this);
+    }
+
+    void start_spring_back()
+    {
+        clear_debounce_timer();
+        raw_y = 0.0;
+        locked_horizontal = false;
+
+        if (std::fabs(overscroll_y) < 0.15) {
+            stop_spring_tick();
+            spring.snap(0.0f);
+            apply_offset(0.0);
+            return;
+        }
+
+        stop_spring_tick();
+        spring.snap(static_cast<float>(overscroll_y));
+        spring.set_target(0.0f, kVerticalOverscrollSpringConfig);
+        last_tick_us = 0;
+
+        if (GtkWidget* bin = GTK_WIDGET(g_weak_ref_get(&bin_weak))) {
+            tick_id = gtk_widget_add_tick_callback(bin, on_spring_tick, this, nullptr);
+            g_object_unref(bin);
+        }
+    }
+
+    static gboolean on_debounce_timeout(gpointer user_data)
+    {
+        auto* self = static_cast<VerticalTabsOverscrollState*>(user_data);
+        self->debounce_timer_id = 0;
+        self->start_spring_back();
+        return G_SOURCE_REMOVE;
+    }
+
+    static gboolean on_spring_tick(GtkWidget* /*widget*/, GdkFrameClock* frame_clock, gpointer user_data)
+    {
+        auto* self = static_cast<VerticalTabsOverscrollState*>(user_data);
+        const gint64 now_us = frame_clock ? gdk_frame_clock_get_frame_time(frame_clock) : g_get_monotonic_time();
+        if (self->last_tick_us == 0) {
+            self->last_tick_us = now_us;
+            return G_SOURCE_CONTINUE;
+        }
+
+        const float dt = std::clamp(
+            static_cast<float>(now_us - self->last_tick_us) / 1e6f, 0.0005f, 0.05f);
+        self->last_tick_us = now_us;
+
+        self->spring.step(dt);
+        if (self->spring.is_settled(0.15f, 0.5f)) {
+            self->spring.snap(0.0f);
+            self->apply_offset(0.0);
+            self->tick_id = 0;
+            self->last_tick_us = 0;
+            return G_SOURCE_REMOVE;
+        }
+
+        self->apply_offset(static_cast<double>(self->spring.value));
+        return G_SOURCE_CONTINUE;
+    }
+
+    static void on_scroll_begin(GtkEventControllerScroll* /*ctrl*/, gpointer user_data)
+    {
+        auto* self = static_cast<VerticalTabsOverscrollState*>(user_data);
+        self->clear_debounce_timer();
+        self->locked_horizontal = false;
+        if (self->tick_id != 0 && std::fabs(self->overscroll_y) > 0.15) {
+            self->stop_spring_tick();
+            self->raw_y = inverse_rubberband(self->overscroll_y, kVerticalOverscrollMaxPullPx);
+        }
+    }
+
+    static gboolean on_scroll(GtkEventControllerScroll* ctrl, gdouble dx, gdouble dy, gpointer user_data)
+    {
+        auto* self = static_cast<VerticalTabsOverscrollState*>(user_data);
+        GdkEvent* ev = gtk_event_controller_get_current_event(GTK_EVENT_CONTROLLER(ctrl));
+        bool is_wheel = false;
+        if (ev && gdk_event_get_event_type(ev) == GDK_SCROLL) {
+            const GdkModifierType mods = gdk_event_get_modifier_state(ev);
+            if (mods & (GDK_CONTROL_MASK | GDK_ALT_MASK | GDK_SUPER_MASK | GDK_META_MASK)) {
+                return FALSE;
+            }
+            if (gdk_scroll_event_is_stop(ev)) {
+                const bool was_active = (std::fabs(self->raw_y) > 0.01 || std::fabs(self->overscroll_y) > 0.15);
+                self->start_spring_back();
+                return was_active ? TRUE : FALSE;
+            }
+            is_wheel = (gdk_scroll_event_get_unit(ev) == GDK_SCROLL_UNIT_WHEEL) ||
+                       (gdk_scroll_event_get_direction(ev) != GDK_SCROLL_SMOOTH);
+        }
+
+        if (std::fabs(self->raw_y) < 0.01) {
+            if (std::fabs(dx) > std::fabs(dy) * 0.85 && std::fabs(dx) > 0.5) {
+                self->locked_horizontal = true;
+                return FALSE;
+            }
+            if (self->locked_horizontal) {
+                return FALSE;
+            }
+        }
+
+        if (std::fabs(dy) < 1e-4) {
+            return FALSE;
+        }
+
+        GtkScrolledWindow* sw = GTK_SCROLLED_WINDOW(g_weak_ref_get(&self->scrolled_weak));
+        if (!sw) return FALSE;
+        defer([sw]{ g_object_unref(sw); });
+
+        GtkAdjustment* vadj = gtk_scrolled_window_get_vadjustment(sw);
+        if (!vadj) return FALSE;
+
+        const double lower = gtk_adjustment_get_lower(vadj);
+        const double upper = gtk_adjustment_get_upper(vadj);
+        const double page_size = gtk_adjustment_get_page_size(vadj);
+        const double value = gtk_adjustment_get_value(vadj);
+        const double max_val = std::max(lower, upper - page_size);
+        const bool at_top = (value <= lower + 0.5);
+        const bool at_bottom = (value >= max_val - 0.5);
+
+        const double delta_y = is_wheel ? (dy * kVerticalOverscrollWheelStepPx) : dy;
+
+        if (std::fabs(self->raw_y) > 0.01) {
+            const double next_raw = self->raw_y - delta_y;
+            if ((self->raw_y > 0.0 && next_raw <= 0.0) || (self->raw_y < 0.0 && next_raw >= 0.0)) {
+                self->clear_debounce_timer();
+                self->raw_y = 0.0;
+                self->apply_offset(0.0);
+                return FALSE;
+            }
+            self->raw_y = next_raw;
+            self->apply_offset(damped_rubberband(self->raw_y, kVerticalOverscrollMaxPullPx));
+            self->arm_debounce(is_wheel ? kVerticalOverscrollWheelDebounceMs : kVerticalOverscrollTouchpadSafetyMs);
+            return TRUE;
+        }
+
+        if ((at_top && delta_y < 0.0) || (at_bottom && delta_y > 0.0)) {
+            self->stop_spring_tick();
+            self->raw_y = -delta_y;
+            self->apply_offset(damped_rubberband(self->raw_y, kVerticalOverscrollMaxPullPx));
+            self->arm_debounce(is_wheel ? kVerticalOverscrollWheelDebounceMs : kVerticalOverscrollTouchpadSafetyMs);
+            return TRUE;
+        }
+
+        return FALSE;
+    }
+
+    static void on_scroll_end(GtkEventControllerScroll* /*ctrl*/, gpointer user_data)
+    {
+        auto* self = static_cast<VerticalTabsOverscrollState*>(user_data);
+        self->start_spring_back();
+    }
+
+    static void on_unmap(GtkWidget* /*widget*/, gpointer user_data)
+    {
+        auto* self = static_cast<VerticalTabsOverscrollState*>(user_data);
+        self->stop_all(true);
+    }
+};
+
+// ============================================================================
+// Live 3-Finger Vertical Tab-Switch Morphing Pill Indicator
+// ============================================================================
+
+constexpr double kPi = 3.14159265358979323846;
+constexpr const char* kTabMorphStateKey = "orion-sidebar-tab-morph-state";
+
+struct SidebarTabMorphState {
+    GWeakRef overlay_weak;
+    GWeakRef indicator_weak;
+    GdkRectangle rect{0, 0, 0, 0};
+    bool active = false;
+
+    SidebarTabMorphState(GtkOverlay* overlay, GtkWidget* indicator)
+    {
+        g_weak_ref_init(&overlay_weak, overlay);
+        g_weak_ref_init(&indicator_weak, indicator);
+    }
+
+    ~SidebarTabMorphState()
+    {
+        g_weak_ref_clear(&overlay_weak);
+        g_weak_ref_clear(&indicator_weak);
+    }
+};
+
+gboolean
+on_tabs_morph_overlay_get_child_position(
+    GtkOverlay* /*overlay*/, GtkWidget* widget, GdkRectangle* allocation, gpointer user_data)
+{
+    Sidebar* sidebar = APP_SIDEBAR(user_data);
+    auto* state = static_cast<SidebarTabMorphState*>(
+        g_object_get_data(G_OBJECT(sidebar), kTabMorphStateKey));
+    if (!state || !state->active) return FALSE;
+
+    GtkWidget* indicator = GTK_WIDGET(g_weak_ref_get(&state->indicator_weak));
+    if (!indicator) return FALSE;
+    defer([indicator]{ g_object_unref(indicator); });
+
+    if (widget != indicator) return FALSE;
+
+    *allocation = state->rect;
+    return TRUE;
+}
+
+GtkWidget*
+find_tab_row_inner_in_container(GtkWidget* container, AdwTabPage* page)
+{
+    if (!container || !page) return nullptr;
+    for (GtkWidget* item_w = gtk_widget_get_first_child(container);
+         item_w != nullptr;
+         item_w = gtk_widget_get_next_sibling(item_w))
+    {
+        if (!gtk_widget_get_visible(item_w)) continue;
+        GtkWidget* child = gtk_widget_get_first_child(item_w);
+        if (child && ORION_IS_TAB_ANIM_BOX(child) &&
+            orion_tab_anim_box_get_page(ORION_TAB_ANIM_BOX(child)) == page)
+        {
+            GtkWidget* inner = orion_tab_anim_box_unwrap(child);
+            return inner ? inner : child;
+        }
+    }
+    return nullptr;
+}
+
+GtkWidget*
+find_sidebar_tab_row_for_page(Sidebar* sidebar, AdwTabPage* page)
+{
+    if (!sidebar || !page) return nullptr;
+    if (adw_tab_page_get_pinned(page)) {
+        if (GtkWidget* found = find_tab_row_inner_in_container(
+                GTK_WIDGET(sidebar_get_pinned_tabs_grid_view(sidebar)), page)) {
+            return found;
+        }
+    }
+    if (GtkWidget* found = find_tab_row_inner_in_container(
+            GTK_WIDGET(sidebar_get_tabs_list_view(sidebar)), page)) {
+        return found;
+    }
+    return find_tab_row_inner_in_container(
+        GTK_WIDGET(sidebar_get_pinned_tabs_grid_view(sidebar)), page);
+}
+
+} // namespace
+
+void
+sidebar_tabs_list_view_attach_overscroll(
+    Sidebar* /*self*/, GtkScrolledWindow* scrolled_window, OrionTabsTransformBin* transform_bin)
+{
+    g_return_if_fail(GTK_IS_SCROLLED_WINDOW(scrolled_window));
+    g_return_if_fail(ORION_IS_TABS_TRANSFORM_BIN(transform_bin));
+
+    auto* state = new VerticalTabsOverscrollState(scrolled_window, transform_bin);
+    g_object_set_data_full(
+        G_OBJECT(scrolled_window),
+        kVerticalOverscrollStateKey,
+        state,
+        [](gpointer data) { delete static_cast<VerticalTabsOverscrollState*>(data); });
+
+    GtkEventController* scroll = gtk_event_controller_scroll_new(GTK_EVENT_CONTROLLER_SCROLL_BOTH_AXES);
+    gtk_event_controller_set_propagation_phase(scroll, GTK_PHASE_CAPTURE);
+    g_signal_connect(scroll, "scroll-begin", G_CALLBACK(VerticalTabsOverscrollState::on_scroll_begin), state);
+    g_signal_connect(scroll, "scroll", G_CALLBACK(VerticalTabsOverscrollState::on_scroll), state);
+    g_signal_connect(scroll, "scroll-end", G_CALLBACK(VerticalTabsOverscrollState::on_scroll_end), state);
+    gtk_widget_add_controller(GTK_WIDGET(scrolled_window), scroll);
+
+    g_signal_connect(scrolled_window, "unmap", G_CALLBACK(VerticalTabsOverscrollState::on_unmap), state);
+}
+
+void
+sidebar_current_window_tabs_view_setup_morph_indicator(
+    Sidebar* self, GtkOverlay* overlay, GtkWidget* indicator)
+{
+    g_return_if_fail(APP_IS_SIDEBAR(self));
+    g_return_if_fail(GTK_IS_OVERLAY(overlay));
+    g_return_if_fail(GTK_IS_WIDGET(indicator));
+
+    auto* state = new SidebarTabMorphState(overlay, indicator);
+    g_object_set_data_full(
+        G_OBJECT(self),
+        kTabMorphStateKey,
+        state,
+        [](gpointer data) { delete static_cast<SidebarTabMorphState*>(data); });
+
+    gtk_widget_set_overflow(GTK_WIDGET(overlay), GTK_OVERFLOW_HIDDEN);
+    gtk_widget_set_can_target(indicator, FALSE);
+    gtk_widget_set_visible(indicator, FALSE);
+    g_signal_connect(overlay, "get-child-position", G_CALLBACK(on_tabs_morph_overlay_get_child_position), self);
+}
+
+void
+sidebar_current_window_tabs_view_set_swipe_progress(Sidebar* self, double progress)
+{
+    if (!self || !APP_IS_SIDEBAR(self)) return;
+
+    auto* state = static_cast<SidebarTabMorphState*>(
+        g_object_get_data(G_OBJECT(self), kTabMorphStateKey));
+    if (!state) return;
+
+    GtkOverlay* overlay = GTK_OVERLAY(g_weak_ref_get(&state->overlay_weak));
+    GtkWidget* indicator = GTK_WIDGET(g_weak_ref_get(&state->indicator_weak));
+    if (!overlay || !indicator) {
+        if (overlay) g_object_unref(overlay);
+        if (indicator) g_object_unref(indicator);
+        return;
+    }
+    defer([overlay, indicator]{
+        g_object_unref(overlay);
+        g_object_unref(indicator);
+    });
+
+    if (std::fabs(progress) < 0.002 || !gtk_widget_get_mapped(GTK_WIDGET(overlay))) {
+        state->active = false;
+        if (gtk_widget_get_visible(indicator)) {
+            gtk_widget_set_opacity(indicator, 0.0);
+            gtk_widget_set_visible(indicator, FALSE);
+        }
+        return;
+    }
+
+    MainWindow* win = orion::gtk::get_root_main_window(GTK_WIDGET(self));
+    OrionWebviewTabView* otv = win ? main_window_get_webview_tab_view(win) : nullptr;
+    AdwTabView* adw_tv = otv ? orion_webview_tab_view_get_actual_view(otv) : nullptr;
+    AdwTabPage* active_page = adw_tv ? adw_tab_view_get_selected_page(adw_tv) : nullptr;
+    if (!active_page) {
+        state->active = false;
+        gtk_widget_set_visible(indicator, FALSE);
+        return;
+    }
+
+    GtkWidget* active_row = find_sidebar_tab_row_for_page(self, active_page);
+    graphene_rect_t src_rect{};
+    if (!active_row || !gtk_widget_compute_bounds(active_row, GTK_WIDGET(overlay), &src_rect) ||
+        src_rect.size.width < 1.0f || src_rect.size.height < 1.0f)
+    {
+        state->active = false;
+        gtk_widget_set_visible(indicator, FALSE);
+        return;
+    }
+
+    const int n_pages = adw_tab_view_get_n_pages(adw_tv);
+    const int active_pos = adw_tab_view_get_page_position(adw_tv, active_page);
+    const int dir = (progress > 0.0) ? 1 : -1;
+    const int target_pos = active_pos + dir;
+    AdwTabPage* target_page = (target_pos >= 0 && target_pos < n_pages)
+        ? adw_tab_view_get_nth_page(adw_tv, target_pos)
+        : nullptr;
+
+    graphene_rect_t dst_rect = src_rect;
+    GtkWidget* target_row = target_page ? find_sidebar_tab_row_for_page(self, target_page) : nullptr;
+    if (!target_row || !gtk_widget_compute_bounds(target_row, GTK_WIDGET(overlay), &dst_rect) ||
+        dst_rect.size.width < 1.0f || dst_rect.size.height < 1.0f)
+    {
+        dst_rect = src_rect;
+        dst_rect.origin.y += static_cast<float>(dir) * (src_rect.size.height + 4.0f);
+    }
+
+    const double t = std::clamp(std::fabs(progress), 0.0, 1.0);
+    const double mid_arc = std::sin(kPi * t);
+
+    const double base_x = static_cast<double>(src_rect.origin.x) +
+                          static_cast<double>(dst_rect.origin.x - src_rect.origin.x) * t;
+    const double base_y = static_cast<double>(src_rect.origin.y) +
+                          static_cast<double>(dst_rect.origin.y - src_rect.origin.y) * t;
+    const double base_w = static_cast<double>(src_rect.size.width) +
+                          static_cast<double>(dst_rect.size.width - src_rect.size.width) * t;
+    const double base_h = static_cast<double>(src_rect.size.height) +
+                          static_cast<double>(dst_rect.size.height - src_rect.size.height) * t;
+
+    // Subtle Apple liquid mid-flight liquid stretch & horizontal taper
+    const double stretch_y = 5.0 * mid_arc;
+    const double taper_x = 6.0 * mid_arc;
+    const double morph_w = std::max(24.0, base_w - taper_x);
+    const double morph_h = std::max(16.0, base_h + stretch_y);
+    const double morph_x = base_x + (base_w - morph_w) * 0.5;
+    const double morph_y = base_y - stretch_y * 0.5;
+
+    state->rect.x = static_cast<int>(std::lround(morph_x));
+    state->rect.y = static_cast<int>(std::lround(morph_y));
+    state->rect.width = static_cast<int>(std::lround(morph_w));
+    state->rect.height = static_cast<int>(std::lround(morph_h));
+    state->active = true;
+
+    const double opacity = std::clamp(std::fabs(progress) / 0.06, 0.0, 1.0);
+    gtk_widget_set_opacity(indicator, opacity);
+    if (!gtk_widget_get_visible(indicator)) {
+        gtk_widget_set_visible(indicator, TRUE);
+    }
+    gtk_widget_queue_allocate(GTK_WIDGET(overlay));
 }

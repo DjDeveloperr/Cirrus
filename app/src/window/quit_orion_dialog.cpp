@@ -165,7 +165,7 @@ quit_orion_dialog_init(QuitOrionDialog* self)
     g_signal_connect(quit_btn, "clicked", G_CALLBACK(on_quit_clicked), self);
     gtk_box_append(self->footer_box, quit_btn);
 
-    // Reparent template sheet_body into pure-GPU Tahoe sheet chrome
+    // Reparent template sheet_body into pure-GPU CirrusKit sheet chrome
     GtkWidget* body = GTK_WIDGET(self->sheet_body);
     g_object_ref(body);
     adw_dialog_set_child(ADW_DIALOG(self), nullptr);

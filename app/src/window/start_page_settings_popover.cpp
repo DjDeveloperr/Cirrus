@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <string>
+#include <string_view>
 
 #include <common/src/defer.h>
 #include <common/src/log.h>
@@ -14,6 +15,7 @@
 #include "app.h"
 #include "cirruskit/cirrus_controls.h"
 #include "customize_theme_popover.h"
+#include "search_recommendations.h"
 #include "start_page_settings_popover.h"
 #include "util/ref_util.h"
 #include "window/main_window/orion_window_iface.h"
@@ -96,7 +98,7 @@ make_string_dropdown(const char* const* strings)
 }
 
 static constexpr const char* kWallpaperPresetIds[6] = {
-    "tahoe",
+    "dynamic",
     "alpine-morning",
     "pacific-coast",
     "sierra-dunes",
@@ -105,7 +107,7 @@ static constexpr const char* kWallpaperPresetIds[6] = {
 };
 
 static constexpr const char* kWallpaperPresetLabels[6] = {
-    "Tahoe (Dynamic)",
+    "Sierra (Dynamic)",
     "Alpine Morning",
     "Pacific Coast",
     "White Sands",
@@ -114,7 +116,7 @@ static constexpr const char* kWallpaperPresetLabels[6] = {
 };
 
 static constexpr const char* kWallpaperPresetResources[6] = {
-    GRESOURCE_PREFIX "/wallpapers/tahoe-twilight.jpg",
+    GRESOURCE_PREFIX "/wallpapers/sierra-twilight.jpg",
     GRESOURCE_PREFIX "/wallpapers/alpine-morning.jpg",
     GRESOURCE_PREFIX "/wallpapers/pacific-coast.jpg",
     GRESOURCE_PREFIX "/wallpapers/sierra-dunes.jpg",
@@ -127,7 +129,7 @@ sync_preset_selection(StartPageSettingsPopover* self, const std::string& slug)
 {
     for (size_t i = 0; i < G_N_ELEMENTS(kWallpaperPresetIds); ++i) {
         if (!self->preset_buttons[i]) continue;
-        const bool active = (slug == kWallpaperPresetIds[i]) || (slug.empty() && i == 0);
+        const bool active = (slug == kWallpaperPresetIds[i]) || ((slug.empty() || slug == "tahoe") && i == 0);
         if (active) {
             gtk_widget_add_css_class(self->preset_buttons[i], "sp-swatch-selected");
         } else {
@@ -616,24 +618,114 @@ start_page_settings_popover_map(GtkWidget* widget)
 
     orion::gtk::WeakRefWrapper weak(self);
 
-    auto load_bool = [profile_id, weak](auto setting, CirrusSwitch* StartPageSettingsPopover::* field) {
-        global_core_api->get_setting(profile_id, setting, [weak, field](orion::GetSettingReply<bool> reply) {
+    // Coalesce all Start Page settings into one prefix query and default Quick Search Bar OFF
+    // (consistent with SearchRecommendations when no explicit DB override exists).
+    const std::string sp_prefix = orion::settings::start_page::realm_name() + "::";
+    global_core_api->get_settings_by_key_prefix(
+        profile_id,
+        sp_prefix,
+        [weak](orion::GetSettingsByKeyPrefixReply reply) {
             VERIFY_LOG(reply.err);
             auto strong = weak.lock();
             if (!strong) return;
             StartPageSettingsPopover* s = START_PAGE_SETTINGS_POPOVER(strong.get());
-            s->syncing_ui = TRUE;
-            cirrus_switch_set_active_immediate(s->*field, reply.value ? TRUE : FALSE);
-            s->syncing_ui = FALSE;
-        });
-    };
 
-    load_bool(orion::settings::start_page::show_clock, &StartPageSettingsPopover::clock_switch);
-    load_bool(orion::settings::start_page::show_search_bar, &StartPageSettingsPopover::search_bar_switch);
-    load_bool(orion::settings::start_page::show_favorites, &StartPageSettingsPopover::favorites_switch);
-    load_bool(orion::settings::start_page::show_frequently_visited, &StartPageSettingsPopover::frequently_visited_switch);
-    load_bool(orion::settings::start_page::show_reading_list, &StartPageSettingsPopover::reading_list_switch);
-    load_bool(orion::settings::start_page::show_privacy_summary, &StartPageSettingsPopover::privacy_summary_switch);
+            bool show_clock = true;
+            bool show_search_bar = false;
+            bool show_favorites = true;
+            bool show_frequently_visited = true;
+            bool show_reading_list = false;
+            bool show_privacy_summary = false;
+            auto bg_style = orion::settings::StartPageBackgroundStyle::wallpaper_preset;
+            std::string wallpaper_preset = "dynamic";
+            std::string bg_image_path;
+            int64_t bg_blur = 0;
+            int64_t bg_dim = 20;
+            auto spacing = orion::settings::StartPageSpacing::comfortable;
+            auto tile_size = orion::settings::StartPageTileSize::medium;
+            int64_t fav_cols = 6;
+            auto alignment = orion::settings::StartPageAlignment::centered;
+
+            for (const auto& row : reply.settings) {
+                const std::string_view key = row.key;
+                if (key == orion::settings::start_page::show_clock.key()) {
+                    (void)orion::settings::unmarshal_value(row.value, &show_clock);
+                } else if (key == orion::settings::start_page::show_search_bar.key()) {
+                    (void)orion::settings::unmarshal_value(row.value, &show_search_bar);
+                } else if (key == orion::settings::start_page::show_favorites.key()) {
+                    (void)orion::settings::unmarshal_value(row.value, &show_favorites);
+                } else if (key == orion::settings::start_page::show_frequently_visited.key()) {
+                    (void)orion::settings::unmarshal_value(row.value, &show_frequently_visited);
+                } else if (key == orion::settings::start_page::show_reading_list.key()) {
+                    (void)orion::settings::unmarshal_value(row.value, &show_reading_list);
+                } else if (key == orion::settings::start_page::show_privacy_summary.key()) {
+                    (void)orion::settings::unmarshal_value(row.value, &show_privacy_summary);
+                } else if (key == orion::settings::start_page::background_style.key()) {
+                    (void)orion::settings::unmarshal_value(row.value, &bg_style);
+                } else if (key == orion::settings::start_page::wallpaper_preset.key()) {
+                    wallpaper_preset = row.value.empty() ? "dynamic" : row.value;
+                } else if (key == orion::settings::start_page::background_image_path.key()) {
+                    bg_image_path = row.value;
+                } else if (key == orion::settings::start_page::background_blur.key()) {
+                    (void)orion::settings::unmarshal_value(row.value, &bg_blur);
+                } else if (key == orion::settings::start_page::background_dim.key()) {
+                    (void)orion::settings::unmarshal_value(row.value, &bg_dim);
+                } else if (key == orion::settings::start_page::spacing.key()) {
+                    (void)orion::settings::unmarshal_value(row.value, &spacing);
+                } else if (key == orion::settings::start_page::tile_size.key()) {
+                    (void)orion::settings::unmarshal_value(row.value, &tile_size);
+                } else if (key == orion::settings::start_page::favorites_columns.key()) {
+                    (void)orion::settings::unmarshal_value(row.value, &fav_cols);
+                } else if (key == orion::settings::start_page::vertical_alignment.key()) {
+                    (void)orion::settings::unmarshal_value(row.value, &alignment);
+                }
+            }
+
+            s->syncing_ui = TRUE;
+
+            cirrus_switch_set_active_immediate(s->clock_switch, show_clock ? TRUE : FALSE);
+            cirrus_switch_set_active_immediate(s->search_bar_switch, show_search_bar ? TRUE : FALSE);
+            cirrus_switch_set_active_immediate(s->favorites_switch, show_favorites ? TRUE : FALSE);
+            cirrus_switch_set_active_immediate(s->frequently_visited_switch, show_frequently_visited ? TRUE : FALSE);
+            cirrus_switch_set_active_immediate(s->reading_list_switch, show_reading_list ? TRUE : FALSE);
+            cirrus_switch_set_active_immediate(s->privacy_summary_switch, show_privacy_summary ? TRUE : FALSE);
+
+            const guint bg_idx = (static_cast<int>(bg_style) >= 1 && static_cast<int>(bg_style) <= 6)
+                ? static_cast<guint>(static_cast<int>(bg_style) - 1)
+                : 5;
+            gtk_drop_down_set_selected(s->bg_style_dropdown, bg_idx);
+            update_bg_image_controls_visibility(s);
+            sync_preset_selection(s, wallpaper_preset);
+            update_bg_image_label(s, bg_image_path);
+
+            s->last_blur_value = bg_blur;
+            cirrus_slider_set_value(s->blur_slider, static_cast<double>(bg_blur));
+            char blur_buf[32];
+            std::snprintf(blur_buf, sizeof(blur_buf), "%lld px", static_cast<long long>(bg_blur));
+            gtk_label_set_text(s->blur_value_label, blur_buf);
+
+            s->last_dim_value = bg_dim;
+            cirrus_slider_set_value(s->dim_slider, static_cast<double>(bg_dim));
+            char dim_buf[32];
+            std::snprintf(dim_buf, sizeof(dim_buf), "%lld%%", static_cast<long long>(bg_dim));
+            gtk_label_set_text(s->dim_value_label, dim_buf);
+
+            const guint spacing_idx = (spacing == orion::settings::StartPageSpacing::compact) ? 0 : 1;
+            gtk_drop_down_set_selected(s->spacing_dropdown, spacing_idx);
+
+            const guint tile_idx = (static_cast<int>(tile_size) >= 1 && static_cast<int>(tile_size) <= 3)
+                ? static_cast<guint>(static_cast<int>(tile_size) - 1)
+                : 1;
+            gtk_drop_down_set_selected(s->tile_size_dropdown, tile_idx);
+
+            gtk_drop_down_set_selected(s->columns_dropdown, columns_to_dropdown_index(fav_cols));
+
+            const guint align_idx = (alignment == orion::settings::StartPageAlignment::top) ? 1 : 0;
+            gtk_drop_down_set_selected(s->alignment_dropdown, align_idx);
+
+            s->syncing_ui = FALSE;
+        }
+    );
 
     global_core_api->get_setting(profile_id, orion::settings::appearance::theme,
         [weak](orion::GetSettingReply<orion::settings::Theme> reply) {
@@ -641,125 +733,6 @@ start_page_settings_popover_map(GtkWidget* widget)
             auto strong = weak.lock();
             if (!strong) return;
             sync_theme_segmented(START_PAGE_SETTINGS_POPOVER(strong.get()), reply.value);
-        }
-    );
-
-    global_core_api->get_setting(profile_id, orion::settings::start_page::background_style,
-        [weak](orion::GetSettingReply<orion::settings::StartPageBackgroundStyle> reply) {
-            VERIFY_LOG(reply.err);
-            auto strong = weak.lock();
-            if (!strong) return;
-            StartPageSettingsPopover* s = START_PAGE_SETTINGS_POPOVER(strong.get());
-            const guint idx = (static_cast<int>(reply.value) >= 1 && static_cast<int>(reply.value) <= 6)
-                ? static_cast<guint>(static_cast<int>(reply.value) - 1)
-                : 5;
-            s->syncing_ui = TRUE;
-            gtk_drop_down_set_selected(s->bg_style_dropdown, idx);
-            update_bg_image_controls_visibility(s);
-            s->syncing_ui = FALSE;
-        }
-    );
-
-    global_core_api->get_setting(profile_id, orion::settings::start_page::wallpaper_preset,
-        [weak](orion::GetSettingReply<std::string> reply) {
-            VERIFY_LOG(reply.err);
-            auto strong = weak.lock();
-            if (!strong) return;
-            sync_preset_selection(START_PAGE_SETTINGS_POPOVER(strong.get()), reply.value);
-        }
-    );
-
-    global_core_api->get_setting(profile_id, orion::settings::start_page::background_image_path,
-        [weak](orion::GetSettingReply<std::string> reply) {
-            VERIFY_LOG(reply.err);
-            auto strong = weak.lock();
-            if (!strong) return;
-            update_bg_image_label(START_PAGE_SETTINGS_POPOVER(strong.get()), reply.value);
-        }
-    );
-
-    global_core_api->get_setting(profile_id, orion::settings::start_page::background_blur,
-        [weak](orion::GetSettingReply<int64_t> reply) {
-            VERIFY_LOG(reply.err);
-            auto strong = weak.lock();
-            if (!strong) return;
-            StartPageSettingsPopover* s = START_PAGE_SETTINGS_POPOVER(strong.get());
-            s->syncing_ui = TRUE;
-            s->last_blur_value = reply.value;
-            cirrus_slider_set_value(s->blur_slider, static_cast<double>(reply.value));
-            char buf[32];
-            std::snprintf(buf, sizeof(buf), "%lld px", static_cast<long long>(reply.value));
-            gtk_label_set_text(s->blur_value_label, buf);
-            s->syncing_ui = FALSE;
-        }
-    );
-
-    global_core_api->get_setting(profile_id, orion::settings::start_page::background_dim,
-        [weak](orion::GetSettingReply<int64_t> reply) {
-            VERIFY_LOG(reply.err);
-            auto strong = weak.lock();
-            if (!strong) return;
-            StartPageSettingsPopover* s = START_PAGE_SETTINGS_POPOVER(strong.get());
-            s->syncing_ui = TRUE;
-            s->last_dim_value = reply.value;
-            cirrus_slider_set_value(s->dim_slider, static_cast<double>(reply.value));
-            char buf[32];
-            std::snprintf(buf, sizeof(buf), "%lld%%", static_cast<long long>(reply.value));
-            gtk_label_set_text(s->dim_value_label, buf);
-            s->syncing_ui = FALSE;
-        }
-    );
-
-    global_core_api->get_setting(profile_id, orion::settings::start_page::spacing,
-        [weak](orion::GetSettingReply<orion::settings::StartPageSpacing> reply) {
-            VERIFY_LOG(reply.err);
-            auto strong = weak.lock();
-            if (!strong) return;
-            StartPageSettingsPopover* s = START_PAGE_SETTINGS_POPOVER(strong.get());
-            const guint idx = (reply.value == orion::settings::StartPageSpacing::compact) ? 0 : 1;
-            s->syncing_ui = TRUE;
-            gtk_drop_down_set_selected(s->spacing_dropdown, idx);
-            s->syncing_ui = FALSE;
-        }
-    );
-
-    global_core_api->get_setting(profile_id, orion::settings::start_page::tile_size,
-        [weak](orion::GetSettingReply<orion::settings::StartPageTileSize> reply) {
-            VERIFY_LOG(reply.err);
-            auto strong = weak.lock();
-            if (!strong) return;
-            StartPageSettingsPopover* s = START_PAGE_SETTINGS_POPOVER(strong.get());
-            const guint idx = (static_cast<int>(reply.value) >= 1 && static_cast<int>(reply.value) <= 3)
-                ? static_cast<guint>(static_cast<int>(reply.value) - 1)
-                : 1;
-            s->syncing_ui = TRUE;
-            gtk_drop_down_set_selected(s->tile_size_dropdown, idx);
-            s->syncing_ui = FALSE;
-        }
-    );
-
-    global_core_api->get_setting(profile_id, orion::settings::start_page::favorites_columns,
-        [weak](orion::GetSettingReply<int64_t> reply) {
-            VERIFY_LOG(reply.err);
-            auto strong = weak.lock();
-            if (!strong) return;
-            StartPageSettingsPopover* s = START_PAGE_SETTINGS_POPOVER(strong.get());
-            s->syncing_ui = TRUE;
-            gtk_drop_down_set_selected(s->columns_dropdown, columns_to_dropdown_index(reply.value));
-            s->syncing_ui = FALSE;
-        }
-    );
-
-    global_core_api->get_setting(profile_id, orion::settings::start_page::vertical_alignment,
-        [weak](orion::GetSettingReply<orion::settings::StartPageAlignment> reply) {
-            VERIFY_LOG(reply.err);
-            auto strong = weak.lock();
-            if (!strong) return;
-            StartPageSettingsPopover* s = START_PAGE_SETTINGS_POPOVER(strong.get());
-            const guint idx = (reply.value == orion::settings::StartPageAlignment::top) ? 1 : 0;
-            s->syncing_ui = TRUE;
-            gtk_drop_down_set_selected(s->alignment_dropdown, idx);
-            s->syncing_ui = FALSE;
         }
     );
 
@@ -931,9 +904,8 @@ start_page_settings_popover_init(StartPageSettingsPopover* self)
         GtkWidget* pic = gtk_picture_new();
         gtk_picture_set_content_fit(GTK_PICTURE(pic), GTK_CONTENT_FIT_COVER);
         gtk_picture_set_can_shrink(GTK_PICTURE(pic), TRUE);
-        if (GdkTexture* tex = gdk_texture_new_from_resource(kWallpaperPresetResources[i])) {
+        if (GdkTexture* tex = start_page_get_cached_wallpaper_texture(kWallpaperPresetResources[i])) {
             gtk_picture_set_paintable(GTK_PICTURE(pic), GDK_PAINTABLE(tex));
-            g_object_unref(tex);
         }
         gtk_button_set_child(GTK_BUTTON(btn), pic);
 

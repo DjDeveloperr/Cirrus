@@ -371,7 +371,7 @@ find_bar_init(FindBar* self)
 
     gtk_widget_init_template(GTK_WIDGET(self));
 
-    // Crisp Tahoe GPU pill & circular controls for Prev / Next / Done
+    // Crisp CirrusKit GPU pill & circular controls for Prev / Next / Done
     GtkWidget* prev_btn = cirrus_button_new_icon("go-up-symbolic", CK_BUTTON_ICON_CIRCLE);
     gtk_widget_set_valign(prev_btn, GTK_ALIGN_CENTER);
     gtk_widget_set_focusable(prev_btn, FALSE);

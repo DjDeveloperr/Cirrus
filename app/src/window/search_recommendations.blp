@@ -21,12 +21,14 @@ template $SearchRecommendations: Gtk.Box {
       can-target: false;
       can-focus: false;
       focusable: false;
+      overflow: hidden;
 
       Overlay {
         hexpand: true;
         vexpand: true;
         can-focus: false;
         focusable: false;
+        overflow: hidden;
 
         Picture sp_bg_picture {
           hexpand: true;
@@ -139,8 +141,9 @@ template $SearchRecommendations: Gtk.Box {
               }
             }
 
-            // Quick Search Bar section (matches centered URL bar width)
+            // Quick Search Bar section (off by default like Safari; optional in Customize)
             Adw.Clamp search_section {
+              visible: false;
               maximum-size: 580;
               tightening-threshold: 420;
               hexpand: true;
@@ -176,39 +179,26 @@ template $SearchRecommendations: Gtk.Box {
             // Favorites Grid section
             Box favorites_section {
               orientation: vertical;
-              spacing: 10;
-              hexpand: true;
+              spacing: 12;
+              halign: center;
+              hexpand: false;
               styles ["sp-section"]
 
-              Box {
-                orientation: horizontal;
-                spacing: 6;
-
-                Label {
-                  label: _("Favorites");
-                  halign: start;
-                  hexpand: true;
-                  styles ["sp-section-heading"]
-                }
-
-                Button add_favorite_button {
-                  focus-on-click: false;
-                  icon-name: "ph-plus-symbolic";
-                  styles ["flat", "sp-section-action"]
-                  tooltip-text: _("Add Favorite");
-                  clicked => $on_add_favorite_clicked();
-                }
+              Label {
+                label: _("Favorites");
+                halign: start;
+                styles ["sp-section-heading"]
               }
 
               FlowBox favorites_flowbox {
                 selection-mode: none;
                 homogeneous: true;
                 max-children-per-line: 6;
-                min-children-per-line: 3;
-                column-spacing: 10;
-                row-spacing: 12;
-                halign: fill;
-                hexpand: true;
+                min-children-per-line: 1;
+                column-spacing: 20;
+                row-spacing: 20;
+                halign: center;
+                hexpand: false;
                 focusable: false;
                 styles ["sp-tiles-flowbox"]
               }
@@ -218,8 +208,9 @@ template $SearchRecommendations: Gtk.Box {
             Box frequently_visited_section {
               visible: false;
               orientation: vertical;
-              spacing: 10;
-              hexpand: true;
+              spacing: 12;
+              halign: center;
+              hexpand: false;
               focusable: false;
               styles ["sp-section"]
 
@@ -233,11 +224,11 @@ template $SearchRecommendations: Gtk.Box {
                 selection-mode: none;
                 homogeneous: true;
                 max-children-per-line: 6;
-                min-children-per-line: 3;
-                column-spacing: 10;
-                row-spacing: 12;
-                halign: fill;
-                hexpand: true;
+                min-children-per-line: 1;
+                column-spacing: 20;
+                row-spacing: 20;
+                halign: center;
+                hexpand: false;
                 focusable: false;
                 styles ["sp-tiles-flowbox"]
               }
@@ -255,7 +246,8 @@ template $SearchRecommendations: Gtk.Box {
               visible: false;
               orientation: vertical;
               spacing: 12;
-              hexpand: true;
+              halign: center;
+              hexpand: false;
               focusable: false;
               styles ["sp-section"]
 
@@ -270,10 +262,10 @@ template $SearchRecommendations: Gtk.Box {
                 homogeneous: true;
                 max-children-per-line: 3;
                 min-children-per-line: 1;
-                column-spacing: 12;
-                row-spacing: 12;
-                halign: fill;
-                hexpand: true;
+                column-spacing: 16;
+                row-spacing: 16;
+                halign: center;
+                hexpand: false;
                 focusable: false;
                 styles ["sp-reading-flowbox"]
               }

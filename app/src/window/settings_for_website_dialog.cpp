@@ -925,7 +925,7 @@ settings_for_website_popover_init(SettingsForWebsitePopover* self)
 	gtk_widget_init_template(GTK_WIDGET(self));
 	adw_dialog_set_can_close(ADW_DIALOG(self), TRUE);
 
-	// Wrap each settings group in a pure-GPU Tahoe section glass card
+	// Wrap each settings group in a pure-GPU CirrusKit section glass card
 	wrap_in_section_card(self->header_card_host, GTK_WIDGET(self->header_card_content), 10, 14);
 	wrap_in_section_card(self->compat_card_host, GTK_WIDGET(self->compat_card_content), 12, 14);
 	wrap_in_section_card(self->privacy_card_host, GTK_WIDGET(self->privacy_card_content), 12, 14);
@@ -948,7 +948,7 @@ settings_for_website_popover_init(SettingsForWebsitePopover* self)
 	g_signal_connect_swapped(done_btn, "clicked", G_CALLBACK(adw_dialog_close), self);
 	gtk_box_append(self->footer_box, done_btn);
 
-	// Reparent template sheet_body into pure-GPU Tahoe sheet chrome
+	// Reparent template sheet_body into pure-GPU CirrusKit sheet chrome
 	GtkWidget* body = GTK_WIDGET(self->sheet_body);
 	g_object_ref(body);
 	adw_dialog_set_child(ADW_DIALOG(self), nullptr);
@@ -956,14 +956,14 @@ settings_for_website_popover_init(SettingsForWebsitePopover* self)
 	g_object_unref(body);
 	adw_dialog_set_child(ADW_DIALOG(self), self->chrome_card);
 
-	// Close dialog when clicking outside the Tahoe sheet chrome
+	// Close dialog when clicking outside the CirrusKit sheet chrome
 	GtkGesture* outside_click = gtk_gesture_click_new();
 	gtk_gesture_single_set_button(GTK_GESTURE_SINGLE(outside_click), 1);
 	gtk_event_controller_set_propagation_phase(GTK_EVENT_CONTROLLER(outside_click), GTK_PHASE_BUBBLE);
 	g_signal_connect_swapped(outside_click, "pressed", G_CALLBACK(on_dialog_clicked), self->chrome_card);
 	gtk_widget_add_controller(GTK_WIDGET(self), GTK_EVENT_CONTROLLER(outside_click));
 
-	// Wrap compatibility_help_popover in a pure-GPU Tahoe popover glass card
+	// Wrap compatibility_help_popover in a pure-GPU CirrusKit popover glass card
 	if (self->compatibility_help_popover) {
 		gtk_widget_add_css_class(GTK_WIDGET(self->compatibility_help_popover), "cirrus-popover");
 		gtk_popover_set_has_arrow(self->compatibility_help_popover, FALSE);

@@ -6,6 +6,8 @@
 #include <map>
 #include <string>
 #include <memory>
+#include <algorithm>
+#include <cmath>
 #include <libintl.h>
 
 #include <common/src/log.h>
@@ -21,6 +23,7 @@
 #include "window/window_list_popover.h"
 #include "config/default_config.h"
 #include "util/click_util.h"
+#include "util/design_util.h"
 #include "util/text_util.h"
 #include "util/ref_util.h"
 #include "util/menu_util.h"
@@ -35,17 +38,51 @@
 #include "window/columnview/orion_window_selection_model.h"
 #include "reading_list_toggle_group.h"
 #include "sidebar_layout_sections.h"
+#include "cirruskit/cirrus_spring.h"
 
 namespace { // always wrap CppWrapper struct into anonymous namespace to avoid nasty ODR violations
+
+enum class WorkspaceSwipeLock {
+    None,
+    Horizontal,
+    Vertical,
+};
 
 struct CppWrapper {
     orion::ObserverId show_nested_tabs_observer;
     orion::ObserverId show_favicons_inside_tabs_observer;
     orion::ObserverId sidebar_page_observer;
     orion::ObserverId tab_layout_observer;
+    orion::ObserverId workspace_windows_observer;
     guint bookmarks_search_debounce_id = 0;
     guint reading_list_search_debounce_id = 0;
+
+    // Workspace strip state
+    std::vector<orion::WindowId> workspace_ids;
+    uint64_t workspace_reload_generation = 0;
+    gulong workspace_window_id_handler_id = 0;
+    guint workspace_scroll_idle_id = 0;
+    cirruskit::Spring workspace_scroll_spring;
+    guint workspace_scroll_tick_id = 0;
+    gint64 workspace_scroll_last_us = 0;
+
+    // 2-finger horizontal swipe across workspaces
+    WorkspaceSwipeLock ws_swipe_lock = WorkspaceSwipeLock::None;
+    double ws_swipe_accum_x = 0.0;
+    double ws_swipe_accum_y = 0.0;
+    double ws_swipe_dx = 0.0;
+    bool ws_swipe_committed = false;
+    guint ws_swipe_inactivity_timer_id = 0;
+    cirruskit::Spring ws_nudge_spring;
+    guint ws_nudge_tick_id = 0;
+    gint64 ws_nudge_last_us = 0;
 };
+
+constexpr double kWorkspaceSwipeCommitPx = 52.0;
+constexpr double kWorkspaceSwipeMaxSlidePx = 48.0;
+constexpr double kWorkspaceSwipeEdgeMaxPx = 18.0;
+constexpr guint kWorkspaceSwipeInactivityMs = 220;
+constexpr cirruskit::SpringConfig kWorkspaceSpringConfig{420.0f, 34.0f, 1.0f};
 
 }
 
@@ -114,6 +151,16 @@ struct _Sidebar {
     GtkButton* sidebar_inline_new_tab_button;
     GtkBox* sidebar_layout_footer;
     GtkBox* space_dots_box;
+
+    // Workspace pill strip, vertical overscroll, and 3-finger morphing tab indicator
+    GtkScrolledWindow* workspace_strip_scrolled;
+    OrionTabsTransformBin* workspace_strip_nudge_bin;
+    GtkBox* workspace_strip_box;
+    OrionTabsTransformBin* tabs_nudge_bin;
+    GtkOverlay* tabs_morph_overlay;
+    GtkWidget* tab_morph_indicator;
+    GtkScrolledWindow* tabs_scrolled_window;
+    OrionTabsTransformBin* tabs_overscroll_bin;
 
     CppWrapper cpp_wrapper;
 };
@@ -289,12 +336,17 @@ sidebar_set_sidebar_layout(Sidebar* self, gboolean enabled)
         gtk_widget_set_visible(widget, !enabled);
     }
 
-    // Chrome-style full-height vertical tabs: top toggle header + tabs + ONE inline "+ New Tab" row
+    // Chrome-style full-height vertical tabs: top toggle header + workspace strip + tabs + ONE inline "+ New Tab" row
     gtk_widget_set_visible(GTK_WIDGET(self->sidebar_layout_header), enabled);
+    gtk_widget_set_visible(GTK_WIDGET(self->workspace_strip_scrolled), enabled);
     gtk_widget_set_visible(GTK_WIDGET(self->sidebar_header_new_tab_button), FALSE);
     gtk_widget_set_visible(GTK_WIDGET(self->sidebar_inline_new_tab_button), enabled);
     gtk_widget_set_visible(GTK_WIDGET(self->today_divider), FALSE);
     gtk_widget_set_visible(GTK_WIDGET(self->sidebar_layout_footer), FALSE);
+
+    if (enabled) {
+        sidebar_refresh_workspaces(self);
+    }
 
     // Pinned tabs: titled rows in the sidebar layout, a 6-column icon grid otherwise. Change the bound
     // that does not conflict first (min must not exceed max).
@@ -607,9 +659,571 @@ setup_context_menus(Sidebar* self)
 }
 
 static void
+workspace_stop_scroll_anim(Sidebar* self)
+{
+    if (self->cpp_wrapper.workspace_scroll_idle_id != 0) {
+        g_source_remove(self->cpp_wrapper.workspace_scroll_idle_id);
+        self->cpp_wrapper.workspace_scroll_idle_id = 0;
+    }
+    if (self->cpp_wrapper.workspace_scroll_tick_id != 0 && self->workspace_strip_scrolled) {
+        gtk_widget_remove_tick_callback(
+            GTK_WIDGET(self->workspace_strip_scrolled),
+            self->cpp_wrapper.workspace_scroll_tick_id);
+    }
+    self->cpp_wrapper.workspace_scroll_tick_id = 0;
+    self->cpp_wrapper.workspace_scroll_last_us = 0;
+}
+
+static gboolean
+on_workspace_scroll_tick(GtkWidget* /*widget*/, GdkFrameClock* frame_clock, gpointer user_data)
+{
+    Sidebar* self = APP_SIDEBAR(user_data);
+    if (!self->workspace_strip_scrolled) {
+        self->cpp_wrapper.workspace_scroll_tick_id = 0;
+        return G_SOURCE_REMOVE;
+    }
+
+    GtkAdjustment* hadj = gtk_scrolled_window_get_hadjustment(self->workspace_strip_scrolled);
+    if (!hadj) {
+        self->cpp_wrapper.workspace_scroll_tick_id = 0;
+        return G_SOURCE_REMOVE;
+    }
+
+    const gint64 now_us = frame_clock ? gdk_frame_clock_get_frame_time(frame_clock) : g_get_monotonic_time();
+    if (self->cpp_wrapper.workspace_scroll_last_us == 0) {
+        self->cpp_wrapper.workspace_scroll_last_us = now_us;
+        return G_SOURCE_CONTINUE;
+    }
+
+    const float dt = std::clamp(
+        static_cast<float>(now_us - self->cpp_wrapper.workspace_scroll_last_us) / 1e6f,
+        0.0005f, 0.05f);
+    self->cpp_wrapper.workspace_scroll_last_us = now_us;
+
+    self->cpp_wrapper.workspace_scroll_spring.step(dt);
+    if (self->cpp_wrapper.workspace_scroll_spring.is_settled(0.35f, 0.8f)) {
+        const float target = self->cpp_wrapper.workspace_scroll_spring.target;
+        self->cpp_wrapper.workspace_scroll_spring.snap(target);
+        gtk_adjustment_set_value(hadj, static_cast<double>(target));
+        self->cpp_wrapper.workspace_scroll_tick_id = 0;
+        self->cpp_wrapper.workspace_scroll_last_us = 0;
+        return G_SOURCE_REMOVE;
+    }
+
+    gtk_adjustment_set_value(hadj, static_cast<double>(self->cpp_wrapper.workspace_scroll_spring.value));
+    return G_SOURCE_CONTINUE;
+}
+
+static void
+workspace_scroll_active_pill_into_view(Sidebar* self)
+{
+    if (!self->workspace_strip_scrolled || !self->workspace_strip_box) return;
+    if (!gtk_widget_get_mapped(GTK_WIDGET(self->workspace_strip_scrolled))) return;
+
+    GtkWidget* active_pill = nullptr;
+    for (GtkWidget* ch = gtk_widget_get_first_child(GTK_WIDGET(self->workspace_strip_box));
+         ch != nullptr;
+         ch = gtk_widget_get_next_sibling(ch))
+    {
+        if (gtk_widget_has_css_class(ch, "orion-workspace-pill") &&
+            gtk_widget_has_css_class(ch, "active"))
+        {
+            active_pill = ch;
+            break;
+        }
+    }
+    if (!active_pill) return;
+
+    GtkAdjustment* hadj = gtk_scrolled_window_get_hadjustment(self->workspace_strip_scrolled);
+    if (!hadj) return;
+
+    graphene_rect_t rect{};
+    if (!gtk_widget_compute_bounds(active_pill, GTK_WIDGET(self->workspace_strip_box), &rect)) {
+        return;
+    }
+
+    const double lower = gtk_adjustment_get_lower(hadj);
+    const double upper = gtk_adjustment_get_upper(hadj);
+    const double page = gtk_adjustment_get_page_size(hadj);
+    const double max_val = std::max(lower, upper - page);
+    if (max_val <= lower + 0.5) return;
+
+    const double cur = gtk_adjustment_get_value(hadj);
+    constexpr double kPad = 10.0;
+    double desired = cur;
+    if (static_cast<double>(rect.origin.x) - kPad < cur) {
+        desired = static_cast<double>(rect.origin.x) - kPad;
+    } else if (static_cast<double>(rect.origin.x + rect.size.width) + kPad > cur + page) {
+        desired = static_cast<double>(rect.origin.x + rect.size.width) + kPad - page;
+    }
+    desired = std::clamp(desired, lower, max_val);
+
+    if (std::fabs(desired - cur) < 0.75) return;
+
+    if (self->cpp_wrapper.workspace_scroll_tick_id != 0) {
+        gtk_widget_remove_tick_callback(
+            GTK_WIDGET(self->workspace_strip_scrolled),
+            self->cpp_wrapper.workspace_scroll_tick_id);
+        self->cpp_wrapper.workspace_scroll_tick_id = 0;
+    }
+    self->cpp_wrapper.workspace_scroll_spring.snap(static_cast<float>(cur));
+    self->cpp_wrapper.workspace_scroll_spring.set_target(static_cast<float>(desired), kWorkspaceSpringConfig);
+    self->cpp_wrapper.workspace_scroll_last_us = 0;
+    self->cpp_wrapper.workspace_scroll_tick_id = gtk_widget_add_tick_callback(
+        GTK_WIDGET(self->workspace_strip_scrolled),
+        on_workspace_scroll_tick,
+        self,
+        nullptr);
+}
+
+static gboolean
+on_workspace_scroll_idle(gpointer user_data)
+{
+    Sidebar* self = APP_SIDEBAR(user_data);
+    self->cpp_wrapper.workspace_scroll_idle_id = 0;
+    workspace_scroll_active_pill_into_view(self);
+    return G_SOURCE_REMOVE;
+}
+
+static void
+workspace_schedule_scroll_active(Sidebar* self)
+{
+    if (self->cpp_wrapper.workspace_scroll_idle_id != 0) {
+        g_source_remove(self->cpp_wrapper.workspace_scroll_idle_id);
+    }
+    self->cpp_wrapper.workspace_scroll_idle_id = g_idle_add(on_workspace_scroll_idle, self);
+}
+
+static void
+on_workspace_pill_clicked(GtkButton* button, gpointer /*user_data*/)
+{
+    MainWindow* win = orion::gtk::get_root_main_window(GTK_WIDGET(button));
+    if (!win) return;
+    const orion::WindowId target_id(
+        static_cast<int64_t>(GPOINTER_TO_SIZE(g_object_get_data(G_OBJECT(button), "orion-workspace-window-id"))));
+    if (target_id != main_window_get_window_id(win)) {
+        main_window_switch_to_window_id_in_place(win, target_id);
+    }
+}
+
+static void
+workspace_strip_populate(Sidebar* self, const std::vector<orion::WindowDto>& windows)
+{
+    if (!self->workspace_strip_box) return;
+    MainWindow* win = orion::gtk::get_root_main_window(GTK_WIDGET(self));
+    if (!win) return;
+
+    const orion::WindowId current_id = main_window_get_window_id(win);
+
+    self->cpp_wrapper.workspace_ids.clear();
+    self->cpp_wrapper.workspace_ids.reserve(windows.size());
+
+    while (GtkWidget* ch = gtk_widget_get_first_child(GTK_WIDGET(self->workspace_strip_box))) {
+        gtk_box_remove(self->workspace_strip_box, ch);
+    }
+
+    for (size_t i = 0; i < windows.size(); ++i) {
+        const orion::WindowDto& w = windows[i];
+        self->cpp_wrapper.workspace_ids.push_back(w.id);
+
+        const bool is_active = (w.id == current_id);
+        std::string label_text = w.name;
+        if (label_text.empty()) {
+            label_text = (i == 0)
+                ? std::string(_("Main"))
+                : (std::string(_("Space ")) + std::to_string(i + 1));
+        }
+
+        GtkWidget* pill = gtk_button_new();
+        gtk_widget_add_css_class(pill, "orion-workspace-pill");
+        const std::string space_cls = orion::design::space_css_class(w.id.value);
+        gtk_widget_add_css_class(pill, space_cls.c_str());
+        if (is_active) {
+            gtk_widget_add_css_class(pill, "active");
+        }
+        gtk_widget_set_valign(pill, GTK_ALIGN_CENTER);
+        gtk_widget_set_focusable(pill, FALSE);
+        gtk_widget_set_tooltip_text(pill, label_text.c_str());
+        g_object_set_data(
+            G_OBJECT(pill),
+            "orion-workspace-window-id",
+            GSIZE_TO_POINTER(static_cast<gsize>(w.id.value)));
+
+        GtkWidget* inner = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 5);
+        gtk_widget_set_valign(inner, GTK_ALIGN_CENTER);
+
+        GtkWidget* dot = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+        gtk_widget_add_css_class(dot, "orion-workspace-dot");
+        gtk_widget_add_css_class(dot, space_cls.c_str());
+        gtk_widget_set_halign(dot, GTK_ALIGN_CENTER);
+        gtk_widget_set_valign(dot, GTK_ALIGN_CENTER);
+        gtk_box_append(GTK_BOX(inner), dot);
+
+        GtkWidget* lbl = gtk_label_new(label_text.c_str());
+        const int label_chars = static_cast<int>(g_utf8_strlen(label_text.c_str(), -1));
+        gtk_label_set_ellipsize(GTK_LABEL(lbl), PANGO_ELLIPSIZE_END);
+        gtk_label_set_width_chars(GTK_LABEL(lbl), std::clamp(label_chars, 2, 12));
+        gtk_label_set_max_width_chars(GTK_LABEL(lbl), 14);
+        gtk_label_set_single_line_mode(GTK_LABEL(lbl), TRUE);
+        gtk_box_append(GTK_BOX(inner), lbl);
+
+        gtk_button_set_child(GTK_BUTTON(pill), inner);
+        g_signal_connect(pill, "clicked", G_CALLBACK(on_workspace_pill_clicked), nullptr);
+        gtk_box_append(self->workspace_strip_box, pill);
+    }
+
+    GtkWidget* add_btn = gtk_button_new_from_icon_name("ph-plus-symbolic");
+    gtk_widget_add_css_class(add_btn, "orion-workspace-add-btn");
+    gtk_widget_set_valign(add_btn, GTK_ALIGN_CENTER);
+    gtk_widget_set_focusable(add_btn, FALSE);
+    gtk_widget_set_tooltip_text(add_btn, _("New Space"));
+    gtk_actionable_set_action_name(GTK_ACTIONABLE(add_btn), "win.new-saved-window");
+    gtk_box_append(self->workspace_strip_box, add_btn);
+
+    workspace_schedule_scroll_active(self);
+}
+
+static void
+workspace_strip_sync_active_class(Sidebar* self)
+{
+    if (!self->workspace_strip_box) return;
+    MainWindow* win = orion::gtk::get_root_main_window(GTK_WIDGET(self));
+    if (!win) return;
+    const orion::WindowId current_id = main_window_get_window_id(win);
+
+    bool found = false;
+    for (GtkWidget* ch = gtk_widget_get_first_child(GTK_WIDGET(self->workspace_strip_box));
+         ch != nullptr;
+         ch = gtk_widget_get_next_sibling(ch))
+    {
+        if (!gtk_widget_has_css_class(ch, "orion-workspace-pill")) continue;
+        const orion::WindowId wid(
+            static_cast<int64_t>(GPOINTER_TO_SIZE(g_object_get_data(G_OBJECT(ch), "orion-workspace-window-id"))));
+        const bool active = (wid == current_id);
+        if (active) {
+            gtk_widget_add_css_class(ch, "active");
+            found = true;
+        } else {
+            gtk_widget_remove_css_class(ch, "active");
+        }
+    }
+
+    if (found) {
+        workspace_schedule_scroll_active(self);
+    } else {
+        sidebar_refresh_workspaces(self);
+    }
+}
+
+void
+sidebar_refresh_workspaces(Sidebar* self)
+{
+    g_return_if_fail(APP_IS_SIDEBAR(self));
+    if (!self->workspace_strip_box) return;
+
+    MainWindow* win = orion::gtk::get_root_main_window(GTK_WIDGET(self));
+    if (!win) return;
+
+    const orion::ProfileId profile_id = main_window_get_current_profile_id(win);
+    const uint64_t gen = ++self->cpp_wrapper.workspace_reload_generation;
+    orion::gtk::WeakRefWrapper self_weak(self);
+
+    global_core_api->get_window_ids({.profile_id = profile_id},
+        [self_weak, gen](orion::GetWindowIdsReply reply) {
+            VERIFY_LOG(reply.err);
+            if (reply.err) return;
+            global_core_api->get_windows(reply.ids,
+                [self_weak, gen](orion::GetWindowsReply w_reply) {
+                    VERIFY_LOG(w_reply.err);
+                    if (w_reply.err) return;
+                    auto self_strong = self_weak.lock();
+                    if (!self_strong) return;
+                    Sidebar* sb = APP_SIDEBAR(self_strong.get());
+                    if (sb->cpp_wrapper.workspace_reload_generation != gen) return;
+                    workspace_strip_populate(sb, w_reply.windows);
+                });
+        });
+}
+
+static void
+on_workspace_main_window_notify_window_id(MainWindow* /*win*/, GParamSpec* /*pspec*/, gpointer user_data)
+{
+    Sidebar* self = APP_SIDEBAR(user_data);
+    workspace_strip_sync_active_class(self);
+}
+
+// ---- 2-Finger Horizontal Swipe Across Workspaces ----
+
+static void
+workspace_apply_nudge(Sidebar* self, float nudge_x)
+{
+    if (self->tabs_nudge_bin) {
+        orion_tabs_transform_bin_set_offset(
+            self->tabs_nudge_bin, nudge_x, orion_tabs_transform_bin_get_offset_y(self->tabs_nudge_bin));
+    }
+    if (self->workspace_strip_nudge_bin) {
+        orion_tabs_transform_bin_set_offset(
+            self->workspace_strip_nudge_bin, nudge_x * 0.45f, 0.0f);
+    }
+}
+
+static void
+workspace_clear_swipe_timer(Sidebar* self)
+{
+    if (self->cpp_wrapper.ws_swipe_inactivity_timer_id != 0) {
+        g_source_remove(self->cpp_wrapper.ws_swipe_inactivity_timer_id);
+        self->cpp_wrapper.ws_swipe_inactivity_timer_id = 0;
+    }
+}
+
+static void
+workspace_stop_nudge_spring(Sidebar* self)
+{
+    if (self->cpp_wrapper.ws_nudge_tick_id != 0 && self->tabs_nudge_bin) {
+        gtk_widget_remove_tick_callback(
+            GTK_WIDGET(self->tabs_nudge_bin), self->cpp_wrapper.ws_nudge_tick_id);
+    }
+    self->cpp_wrapper.ws_nudge_tick_id = 0;
+    self->cpp_wrapper.ws_nudge_last_us = 0;
+}
+
+static gboolean
+on_workspace_nudge_spring_tick(GtkWidget* /*widget*/, GdkFrameClock* frame_clock, gpointer user_data)
+{
+    Sidebar* self = APP_SIDEBAR(user_data);
+    const gint64 now_us = frame_clock ? gdk_frame_clock_get_frame_time(frame_clock) : g_get_monotonic_time();
+    if (self->cpp_wrapper.ws_nudge_last_us == 0) {
+        self->cpp_wrapper.ws_nudge_last_us = now_us;
+        return G_SOURCE_CONTINUE;
+    }
+
+    const float dt = std::clamp(
+        static_cast<float>(now_us - self->cpp_wrapper.ws_nudge_last_us) / 1e6f,
+        0.0005f, 0.05f);
+    self->cpp_wrapper.ws_nudge_last_us = now_us;
+
+    self->cpp_wrapper.ws_nudge_spring.step(dt);
+    if (self->cpp_wrapper.ws_nudge_spring.is_settled(0.15f, 0.5f)) {
+        self->cpp_wrapper.ws_nudge_spring.snap(0.0f);
+        workspace_apply_nudge(self, 0.0f);
+        self->cpp_wrapper.ws_nudge_tick_id = 0;
+        self->cpp_wrapper.ws_nudge_last_us = 0;
+        return G_SOURCE_REMOVE;
+    }
+
+    workspace_apply_nudge(self, self->cpp_wrapper.ws_nudge_spring.value);
+    return G_SOURCE_CONTINUE;
+}
+
+static void
+workspace_start_nudge_spring(Sidebar* self, float from_x)
+{
+    workspace_stop_nudge_spring(self);
+    if (!self->tabs_nudge_bin || std::fabs(from_x) < 0.15f) {
+        self->cpp_wrapper.ws_nudge_spring.snap(0.0f);
+        workspace_apply_nudge(self, 0.0f);
+        return;
+    }
+    self->cpp_wrapper.ws_nudge_spring.snap(from_x);
+    self->cpp_wrapper.ws_nudge_spring.set_target(0.0f, kWorkspaceSpringConfig);
+    self->cpp_wrapper.ws_nudge_last_us = 0;
+    workspace_apply_nudge(self, from_x);
+    self->cpp_wrapper.ws_nudge_tick_id = gtk_widget_add_tick_callback(
+        GTK_WIDGET(self->tabs_nudge_bin),
+        on_workspace_nudge_spring_tick,
+        self,
+        nullptr);
+}
+
+static bool
+workspace_find_neighbor(Sidebar* self, bool want_next, orion::WindowId* out_target)
+{
+    MainWindow* win = orion::gtk::get_root_main_window(GTK_WIDGET(self));
+    if (!win) return false;
+    const auto& ids = self->cpp_wrapper.workspace_ids;
+    if (ids.size() <= 1) return false;
+
+    const orion::WindowId cur = main_window_get_window_id(win);
+    auto it = std::find(ids.begin(), ids.end(), cur);
+    if (it == ids.end()) return false;
+
+    const size_t idx = static_cast<size_t>(it - ids.begin());
+    if (want_next) {
+        if (idx + 1 >= ids.size()) return false;
+        if (out_target) *out_target = ids[idx + 1];
+        return true;
+    }
+    if (idx == 0) return false;
+    if (out_target) *out_target = ids[idx - 1];
+    return true;
+}
+
+static void
+workspace_finish_swipe(Sidebar* self)
+{
+    workspace_clear_swipe_timer(self);
+    const bool was_horizontal = (self->cpp_wrapper.ws_swipe_lock == WorkspaceSwipeLock::Horizontal);
+    const bool committed = self->cpp_wrapper.ws_swipe_committed;
+    const double dx = self->cpp_wrapper.ws_swipe_dx;
+
+    self->cpp_wrapper.ws_swipe_lock = WorkspaceSwipeLock::None;
+    self->cpp_wrapper.ws_swipe_accum_x = 0.0;
+    self->cpp_wrapper.ws_swipe_accum_y = 0.0;
+    self->cpp_wrapper.ws_swipe_dx = 0.0;
+    self->cpp_wrapper.ws_swipe_committed = false;
+
+    if (!was_horizontal) return;
+
+    if (!committed && std::fabs(dx) >= kWorkspaceSwipeCommitPx) {
+        const bool want_next = (dx > 0.0);
+        orion::WindowId target_id{0};
+        MainWindow* win = orion::gtk::get_root_main_window(GTK_WIDGET(self));
+        if (win && workspace_find_neighbor(self, want_next, &target_id)) {
+            main_window_switch_to_window_id_in_place(win, target_id);
+            workspace_start_nudge_spring(self, want_next ? 22.0f : -22.0f);
+            return;
+        }
+    }
+
+    if (!committed) {
+        const float cur_nudge = self->tabs_nudge_bin
+            ? orion_tabs_transform_bin_get_offset_x(self->tabs_nudge_bin)
+            : 0.0f;
+        workspace_start_nudge_spring(self, cur_nudge);
+    }
+}
+
+static gboolean
+on_workspace_swipe_inactivity_timeout(gpointer user_data)
+{
+    Sidebar* self = APP_SIDEBAR(user_data);
+    self->cpp_wrapper.ws_swipe_inactivity_timer_id = 0;
+    workspace_finish_swipe(self);
+    return G_SOURCE_REMOVE;
+}
+
+static void
+on_workspace_swipe_scroll_begin(GtkEventControllerScroll* /*ctrl*/, gpointer user_data)
+{
+    Sidebar* self = APP_SIDEBAR(user_data);
+    workspace_clear_swipe_timer(self);
+    self->cpp_wrapper.ws_swipe_lock = WorkspaceSwipeLock::None;
+    self->cpp_wrapper.ws_swipe_accum_x = 0.0;
+    self->cpp_wrapper.ws_swipe_accum_y = 0.0;
+    self->cpp_wrapper.ws_swipe_dx = 0.0;
+    self->cpp_wrapper.ws_swipe_committed = false;
+}
+
+static gboolean
+on_workspace_swipe_scroll(GtkEventControllerScroll* ctrl, gdouble dx, gdouble /*dy*/, gpointer user_data)
+{
+    Sidebar* self = APP_SIDEBAR(user_data);
+    if (!self->sidebar_layout) return FALSE;
+    if (g_strcmp0(sidebar_get_visible_page(self), "tabs") != 0) return FALSE;
+
+    GdkEvent* ev = gtk_event_controller_get_current_event(GTK_EVENT_CONTROLLER(ctrl));
+    if (!ev || gdk_event_get_event_type(ev) != GDK_SCROLL) return FALSE;
+
+    const GdkModifierType mods = gdk_event_get_modifier_state(ev);
+    if (mods & (GDK_CONTROL_MASK | GDK_ALT_MASK | GDK_SUPER_MASK | GDK_META_MASK)) {
+        return FALSE;
+    }
+
+    if (gdk_scroll_event_is_stop(ev)) {
+        const bool was_horiz = (self->cpp_wrapper.ws_swipe_lock == WorkspaceSwipeLock::Horizontal);
+        workspace_finish_swipe(self);
+        return was_horiz ? TRUE : FALSE;
+    }
+
+    // Only react to continuous 2-finger touchpad scrolls
+    if (gdk_scroll_event_get_direction(ev) != GDK_SCROLL_SMOOTH ||
+        gdk_scroll_event_get_unit(ev) != GDK_SCROLL_UNIT_SURFACE)
+    {
+        return FALSE;
+    }
+
+    double raw_dx = dx;
+    double raw_dy = 0.0;
+    gdk_scroll_event_get_deltas(ev, &raw_dx, &raw_dy);
+
+    if (self->cpp_wrapper.ws_swipe_committed) {
+        workspace_clear_swipe_timer(self);
+        self->cpp_wrapper.ws_swipe_inactivity_timer_id = g_timeout_add(
+            kWorkspaceSwipeInactivityMs, on_workspace_swipe_inactivity_timeout, self);
+        return TRUE;
+    }
+
+    if (self->cpp_wrapper.ws_swipe_lock == WorkspaceSwipeLock::Vertical) {
+        return FALSE;
+    }
+
+    self->cpp_wrapper.ws_swipe_accum_x += raw_dx;
+    self->cpp_wrapper.ws_swipe_accum_y += raw_dy;
+
+    if (self->cpp_wrapper.ws_swipe_lock == WorkspaceSwipeLock::None) {
+        const double ax = std::fabs(self->cpp_wrapper.ws_swipe_accum_x);
+        const double ay = std::fabs(self->cpp_wrapper.ws_swipe_accum_y);
+        if (ay > 8.0 && ay > ax * 0.85) {
+            self->cpp_wrapper.ws_swipe_lock = WorkspaceSwipeLock::Vertical;
+            return FALSE;
+        }
+        if (ax >= 6.0 && ay <= ax * 0.85) {
+            self->cpp_wrapper.ws_swipe_lock = WorkspaceSwipeLock::Horizontal;
+            workspace_stop_nudge_spring(self);
+        } else {
+            return FALSE;
+        }
+    }
+
+    if (std::fabs(raw_dy) > std::fabs(raw_dx) * 0.85 && std::fabs(self->cpp_wrapper.ws_swipe_dx) < 4.0) {
+        return FALSE;
+    }
+
+    self->cpp_wrapper.ws_swipe_dx += raw_dx;
+
+    const bool want_next = (self->cpp_wrapper.ws_swipe_dx > 0.0);
+    orion::WindowId target_id{0};
+    const bool has_neighbor = workspace_find_neighbor(self, want_next, &target_id);
+
+    double visual_x = 0.0;
+    if (has_neighbor) {
+        visual_x = std::clamp(-self->cpp_wrapper.ws_swipe_dx * 0.65, -kWorkspaceSwipeMaxSlidePx, kWorkspaceSwipeMaxSlidePx);
+    } else {
+        const double raw = -self->cpp_wrapper.ws_swipe_dx * 0.45;
+        visual_x = (kWorkspaceSwipeEdgeMaxPx * raw) / (kWorkspaceSwipeEdgeMaxPx + std::fabs(raw));
+    }
+    workspace_apply_nudge(self, static_cast<float>(visual_x));
+
+    workspace_clear_swipe_timer(self);
+    self->cpp_wrapper.ws_swipe_inactivity_timer_id = g_timeout_add(
+        kWorkspaceSwipeInactivityMs, on_workspace_swipe_inactivity_timeout, self);
+
+    if (has_neighbor && std::fabs(self->cpp_wrapper.ws_swipe_dx) >= kWorkspaceSwipeCommitPx) {
+        self->cpp_wrapper.ws_swipe_committed = true;
+        if (MainWindow* win = orion::gtk::get_root_main_window(GTK_WIDGET(self))) {
+            main_window_switch_to_window_id_in_place(win, target_id);
+        }
+        workspace_start_nudge_spring(self, want_next ? 22.0f : -22.0f);
+    }
+
+    return TRUE;
+}
+
+static void
+on_workspace_swipe_scroll_end(GtkEventControllerScroll* /*ctrl*/, gpointer user_data)
+{
+    Sidebar* self = APP_SIDEBAR(user_data);
+    workspace_finish_swipe(self);
+}
+
+static void
 sidebar_dispose(GObject* gobject)
 {
     Sidebar* self = APP_SIDEBAR(gobject);
+    workspace_stop_scroll_anim(self);
+    workspace_clear_swipe_timer(self);
+    workspace_stop_nudge_spring(self);
+    global_core_api->windows_change().clear_observer(&self->cpp_wrapper.workspace_windows_observer);
     if (self->cpp_wrapper.bookmarks_search_debounce_id != 0) {
         g_source_remove(self->cpp_wrapper.bookmarks_search_debounce_id);
         self->cpp_wrapper.bookmarks_search_debounce_id = 0;
@@ -765,18 +1379,57 @@ sidebar_setup_settings(Sidebar* self)
 static void
 sidebar_realize(Sidebar* self, gpointer user_data)
 {
+    (void)user_data;
     MainWindow* win = MAIN_WINDOW(gtk_widget_get_root(GTK_WIDGET(self)));
     g_signal_connect_data(self->new_tab_button, "clicked", G_CALLBACK(on_new_tab_button_clicked), win, NULL, G_CONNECT_SWAPPED);
 
-    orion::ProfileId profile_id = main_window_get_current_profile_id(win);
-    auto sidebar_weak_ref = orion::gtk::WeakRefWrapper(self);
+    orion::gtk::WeakRefWrapper self_weak(self);
 
     sidebar_setup_settings(self);
+
+    global_core_api->windows_change().clear_observer(&self->cpp_wrapper.workspace_windows_observer);
+    self->cpp_wrapper.workspace_windows_observer = global_core_api->windows_change().add_observer(
+        [self_weak](const orion::WindowsChange& change) {
+            const bool list_relevant =
+                !change.created.empty()
+                || !change.deleted.empty()
+                || change.updated_name
+                || change.updated_icon_name
+                || change.updated_seq_num
+                || change.updated_is_tab_group
+                || change.updated_is_private;
+            if (!list_relevant) return;
+
+            auto self_strong = self_weak.lock();
+            if (!self_strong) return;
+            sidebar_refresh_workspaces(APP_SIDEBAR(self_strong.get()));
+        });
+
+    if (win) {
+        if (self->cpp_wrapper.workspace_window_id_handler_id != 0 &&
+            g_signal_handler_is_connected(win, self->cpp_wrapper.workspace_window_id_handler_id)) {
+            g_signal_handler_disconnect(win, self->cpp_wrapper.workspace_window_id_handler_id);
+        }
+        self->cpp_wrapper.workspace_window_id_handler_id = g_signal_connect_object(
+            win,
+            "notify::window-id",
+            G_CALLBACK(on_workspace_main_window_notify_window_id),
+            self,
+            G_CONNECT_AFTER);
+    }
+
+    sidebar_refresh_workspaces(self);
 }
 
 static void
 sidebar_unrealize(Sidebar* self, gpointer user_data)
 {
+    (void)user_data;
+    workspace_stop_scroll_anim(self);
+    workspace_clear_swipe_timer(self);
+    workspace_stop_nudge_spring(self);
+    workspace_apply_nudge(self, 0.0f);
+    global_core_api->windows_change().clear_observer(&self->cpp_wrapper.workspace_windows_observer);
     global_core_api->single_setting_change().clear_observer(&self->cpp_wrapper.show_nested_tabs_observer);
     global_core_api->single_setting_change().clear_observer(&self->cpp_wrapper.show_favicons_inside_tabs_observer);
     global_core_api->single_setting_change().clear_observer(&self->cpp_wrapper.sidebar_page_observer);
@@ -928,7 +1581,20 @@ sidebar_init(Sidebar* self)
     g_type_ensure(window_item_get_type());
     g_type_ensure(ORION_WEBVIEW_TAB_CONTENT_TYPE);
     g_type_ensure(ORION_TYPE_TAB_ANIM_BOX);
+    g_type_ensure(ORION_TYPE_TABS_TRANSFORM_BIN);
     gtk_widget_init_template(GTK_WIDGET(self));
+
+    // Vertical tab bar rubberband overscroll + 3-finger morphing indicator
+    sidebar_tabs_list_view_attach_overscroll(self, self->tabs_scrolled_window, self->tabs_overscroll_bin);
+    sidebar_current_window_tabs_view_setup_morph_indicator(self, self->tabs_morph_overlay, self->tab_morph_indicator);
+
+    // 2-finger horizontal swipe across Workspaces over the vertical sidebar
+    GtkEventController* ws_scroll = gtk_event_controller_scroll_new(GTK_EVENT_CONTROLLER_SCROLL_HORIZONTAL);
+    gtk_event_controller_set_propagation_phase(ws_scroll, GTK_PHASE_CAPTURE);
+    g_signal_connect(ws_scroll, "scroll-begin", G_CALLBACK(on_workspace_swipe_scroll_begin), self);
+    g_signal_connect(ws_scroll, "scroll", G_CALLBACK(on_workspace_swipe_scroll), self);
+    g_signal_connect(ws_scroll, "scroll-end", G_CALLBACK(on_workspace_swipe_scroll_end), self);
+    gtk_widget_add_controller(GTK_WIDGET(self->tabs_page), ws_scroll);
 
     // select the first row
     //gtk_list_box_select_row(self->windows_list_box, gtk_list_box_get_row_at_index(self->windows_list_box, 0));
@@ -1090,6 +1756,14 @@ sidebar_class_init(SidebarClass* klass)
     gtk_widget_class_bind_template_child(widget_class, Sidebar, sidebar_inline_new_tab_button);
     gtk_widget_class_bind_template_child(widget_class, Sidebar, sidebar_layout_footer);
     gtk_widget_class_bind_template_child(widget_class, Sidebar, space_dots_box);
+    gtk_widget_class_bind_template_child(widget_class, Sidebar, workspace_strip_scrolled);
+    gtk_widget_class_bind_template_child(widget_class, Sidebar, workspace_strip_nudge_bin);
+    gtk_widget_class_bind_template_child(widget_class, Sidebar, workspace_strip_box);
+    gtk_widget_class_bind_template_child(widget_class, Sidebar, tabs_nudge_bin);
+    gtk_widget_class_bind_template_child(widget_class, Sidebar, tabs_morph_overlay);
+    gtk_widget_class_bind_template_child(widget_class, Sidebar, tab_morph_indicator);
+    gtk_widget_class_bind_template_child(widget_class, Sidebar, tabs_scrolled_window);
+    gtk_widget_class_bind_template_child(widget_class, Sidebar, tabs_overscroll_bin);
     gtk_widget_class_bind_template_callback(widget_class, on_pinned_tab_title_notify_root);
 
     gtk_widget_class_bind_template_callback(widget_class, on_sidebar_bookmarks_column_view_activate);

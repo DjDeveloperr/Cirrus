@@ -170,7 +170,7 @@ toolbar_item_get_toolbar_item_details(ToolbarItem* item)
             return {
                 .translated_name = _("Overflow Menu"),
                 .can_be_in_overflow_menu = false,
-                .icon_name = "ph-dots-three-symbolic",
+                .icon_name = "ph-squares-four-symbolic",
             };
         case orion::ToolbarItemType::extensions:
             return{

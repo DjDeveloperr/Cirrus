@@ -492,18 +492,18 @@ customize_theme_popover_init(CustomizeThemePopover* self)
     self->standard_theme_segmented = CIRRUS_SEGMENTED(seg);
     gtk_box_append(self->standard_segmented_host, seg);
 
-    // Wrap each theme section inside a crisp pure-GPU Tahoe section glass card
+    // Wrap each theme section inside a crisp pure-GPU CirrusKit section glass card
     wrap_in_section_card(self->mono_card_host, GTK_WIDGET(self->mono_card_content));
     wrap_in_section_card(self->standard_card_host, GTK_WIDGET(self->standard_card_content));
     wrap_in_section_card(self->tint_card_host, GTK_WIDGET(self->tint_section));
 
-    // Primary Tahoe Done footer button
+    // Primary CirrusKit Done footer button
     GtkWidget* done_btn = cirrus_button_new(_("Done"), CK_BUTTON_PRIMARY);
     gtk_widget_set_size_request(done_btn, 88, -1);
     g_signal_connect_swapped(done_btn, "clicked", G_CALLBACK(adw_dialog_close), self);
     gtk_box_append(self->footer_box, done_btn);
 
-    // Reparent template sheet_body into pure-GPU Tahoe sheet chrome
+    // Reparent template sheet_body into pure-GPU CirrusKit sheet chrome
     GtkWidget* body = GTK_WIDGET(self->sheet_body);
     g_object_ref(body);
     adw_dialog_set_child(ADW_DIALOG(self), nullptr);

@@ -183,6 +183,17 @@ constexpr double kRubberSettleEpsPx = 0.25;
 constexpr double kRubberSettleVelEps = 4.0;
 constexpr gint64 kEdgeReprobeIntervalUs = 60000;  // 60ms mid-scroll edge refresh
 
+// Three-finger vertical swipe between tabs tuning
+constexpr double kThreeFingerDeadzonePx = 8.0;
+constexpr double kThreeFingerHorizontalRejectPx = 12.0;
+constexpr double kThreeFingerVerticalRatio = 1.15;
+constexpr double kThreeFingerTabThresholdPx = 72.0;
+constexpr double kThreeFingerCommitProgress = 0.42;
+constexpr double kThreeFingerFlickMinProgress = 0.16;
+constexpr double kThreeFingerFlickMinVelP = 3.2;
+constexpr double kThreeFingerEdgeMaxProgress = 0.28;
+constexpr cirruskit::SpringConfig kThreeFingerSpringConfig{460.0f, 36.0f, 1.0f};
+
 void set_pill_scale(GtkWidget* pill, double scale)
 {
     if (!pill) return;
@@ -337,6 +348,13 @@ TrackpadGestures::TrackpadGestures(const TrackpadGestureWidgets& widgets)
     if (m_widgets.window && GTK_IS_WINDOW(m_widgets.window)) {
         m_window_active_handler_id = g_signal_connect(
             m_widgets.window, "notify::is-active", G_CALLBACK(on_window_active_notify), this);
+
+        // Three-finger vertical swipe anywhere on the window switches tabs with live morphing pill
+        // (strictly vertical-dominant so 3-finger horizontal Hyprland/compositor swipes are untouched)
+        GtkEventController* three_finger_ctrl = gtk_event_controller_legacy_new();
+        gtk_event_controller_set_propagation_phase(three_finger_ctrl, GTK_PHASE_CAPTURE);
+        g_signal_connect(three_finger_ctrl, "event", G_CALLBACK(on_three_finger_swipe_event), this);
+        gtk_widget_add_controller(GTK_WIDGET(m_widgets.window), three_finger_ctrl);
     }
     if (AdwStyleManager* style_mgr = adw_style_manager_get_default()) {
         m_style_dark_handler_id = g_signal_connect(
@@ -361,6 +379,7 @@ void TrackpadGestures::dispose()
     stop_pill_animation();
     stop_pinch_reset_animation();
     reset_rubberband_immediately();
+    reset_three_finger_swipe_immediately();
     clear_inactivity_timer();
 
     if (m_zoom_hud_timer_id) {
@@ -2351,6 +2370,271 @@ gboolean TrackpadGestures::handle_pinch_end()
     m_pinch_overview_tracking = false;
     m_pinch_overview_triggered = false;
     return consume ? TRUE : FALSE;
+}
+
+// ============================================================================
+// Three-Finger Vertical Swipe Between Tabs With Live Morphing Pill Indicator
+// ============================================================================
+
+gboolean TrackpadGestures::on_three_finger_swipe_event(
+    GtkEventControllerLegacy* /*ctrl*/, GdkEvent* event, gpointer user_data)
+{
+    auto* self = static_cast<TrackpadGestures*>(user_data);
+    if (self->m_disposed || !event) return FALSE;
+    if (gdk_event_get_event_type(event) != GDK_TOUCHPAD_SWIPE) return FALSE;
+    if (gdk_touchpad_event_get_n_fingers(event) != 3) return FALSE;
+
+    const GdkTouchpadGesturePhase phase = gdk_touchpad_event_get_gesture_phase(event);
+    if (phase == GDK_TOUCHPAD_GESTURE_PHASE_BEGIN) {
+        const GdkModifierType mods = gdk_event_get_modifier_state(event);
+        if (mods & (GDK_CONTROL_MASK | GDK_ALT_MASK | GDK_SUPER_MASK | GDK_META_MASK)) {
+            return FALSE;
+        }
+        return self->handle_three_finger_begin();
+    }
+
+    if (phase == GDK_TOUCHPAD_GESTURE_PHASE_UPDATE) {
+        double dx = 0.0;
+        double dy = 0.0;
+        gdk_touchpad_event_get_deltas(event, &dx, &dy);
+        return self->handle_three_finger_update(dx, dy);
+    }
+
+    if (phase == GDK_TOUCHPAD_GESTURE_PHASE_END || phase == GDK_TOUCHPAD_GESTURE_PHASE_CANCEL) {
+        return self->handle_three_finger_end(phase == GDK_TOUCHPAD_GESTURE_PHASE_CANCEL);
+    }
+
+    return FALSE;
+}
+
+gboolean TrackpadGestures::handle_three_finger_begin()
+{
+    if (!can_handle_page_gesture()) {
+        m_three_finger_state = ThreeFingerSwipeState::Idle;
+        return FALSE;
+    }
+
+    stop_three_finger_spring();
+    m_three_finger_state = ThreeFingerSwipeState::Probing;
+    m_three_finger_acc_x = 0.0;
+    m_three_finger_acc_y = 0.0;
+    m_three_finger_progress = 0.0;
+    m_three_finger_vel_y = 0.0;
+    m_three_finger_last_us = g_get_monotonic_time();
+    // Never consume BEGIN so compositor 3-finger horizontal gestures are undisturbed
+    return FALSE;
+}
+
+gboolean TrackpadGestures::handle_three_finger_update(double dx, double dy)
+{
+    if (m_three_finger_state == ThreeFingerSwipeState::Idle ||
+        m_three_finger_state == ThreeFingerSwipeState::RejectedHorizontal)
+    {
+        return FALSE;
+    }
+
+    m_three_finger_acc_x += dx;
+    m_three_finger_acc_y += dy;
+
+    const gint64 now_us = g_get_monotonic_time();
+    if (m_three_finger_last_us > 0) {
+        const double dt = static_cast<double>(now_us - m_three_finger_last_us) / 1e6;
+        if (dt > 0.001 && dt < 0.1) {
+            const double inst_v = dy / dt;
+            m_three_finger_vel_y = m_three_finger_vel_y * 0.5 + inst_v * 0.5;
+        }
+    }
+    m_three_finger_last_us = now_us;
+
+    if (m_three_finger_state == ThreeFingerSwipeState::Probing) {
+        const double ax = std::abs(m_three_finger_acc_x);
+        const double ay = std::abs(m_three_finger_acc_y);
+        if (std::hypot(ax, ay) < kThreeFingerDeadzonePx) {
+            return FALSE;
+        }
+        if (ay > ax * kThreeFingerVerticalRatio) {
+            m_three_finger_state = ThreeFingerSwipeState::Active;
+            cancel_active_swipe();
+        } else if (ax >= kThreeFingerHorizontalRejectPx) {
+            m_three_finger_state = ThreeFingerSwipeState::RejectedHorizontal;
+            return FALSE;
+        } else {
+            return FALSE;
+        }
+    }
+
+    if (!can_handle_page_gesture()) {
+        reset_three_finger_swipe_immediately();
+        return FALSE;
+    }
+
+    OrionWebviewTabView* otv = main_window_get_webview_tab_view(m_widgets.window);
+    AdwTabView* adw_tv = otv ? orion_webview_tab_view_get_actual_view(otv) : nullptr;
+    AdwTabPage* active_page = adw_tv ? adw_tab_view_get_selected_page(adw_tv) : nullptr;
+    if (!adw_tv || !active_page) {
+        return FALSE;
+    }
+
+    const int n_pages = adw_tab_view_get_n_pages(adw_tv);
+    const int cur_pos = adw_tab_view_get_page_position(adw_tv, active_page);
+
+    const double raw_p = m_three_finger_acc_y / kThreeFingerTabThresholdPx;
+    const bool want_next = (raw_p > 0.0);
+    const bool can_move = want_next ? (cur_pos + 1 < n_pages) : (cur_pos > 0);
+
+    double progress = 0.0;
+    if (can_move) {
+        progress = std::clamp(raw_p, -1.0, 1.0);
+    } else if (raw_p != 0.0) {
+        progress = (kThreeFingerEdgeMaxProgress * raw_p) /
+                   (kThreeFingerEdgeMaxProgress + std::abs(raw_p));
+    }
+
+    m_three_finger_progress = progress;
+    main_window_set_tab_swipe_progress(m_widgets.window, progress);
+    return TRUE;
+}
+
+gboolean TrackpadGestures::handle_three_finger_end(bool cancelled)
+{
+    if (m_three_finger_state != ThreeFingerSwipeState::Active) {
+        m_three_finger_state = ThreeFingerSwipeState::Idle;
+        return FALSE;
+    }
+
+    const double progress = m_three_finger_progress;
+    const double vel_p = m_three_finger_vel_y / kThreeFingerTabThresholdPx;
+    m_three_finger_state = ThreeFingerSwipeState::Idle;
+    m_three_finger_acc_x = 0.0;
+    m_three_finger_acc_y = 0.0;
+    m_three_finger_vel_y = 0.0;
+    m_three_finger_last_us = 0;
+
+    bool committed = false;
+    bool committed_next = false;
+
+    if (!cancelled && can_handle_page_gesture()) {
+        OrionWebviewTabView* otv = main_window_get_webview_tab_view(m_widgets.window);
+        AdwTabView* adw_tv = otv ? orion_webview_tab_view_get_actual_view(otv) : nullptr;
+        AdwTabPage* active_page = adw_tv ? adw_tab_view_get_selected_page(adw_tv) : nullptr;
+        if (adw_tv && active_page) {
+            const int n_pages = adw_tab_view_get_n_pages(adw_tv);
+            const int cur_pos = adw_tab_view_get_page_position(adw_tv, active_page);
+            const bool want_next = (progress > 0.0);
+            const bool can_move = want_next ? (cur_pos + 1 < n_pages) : (cur_pos > 0);
+            const bool fast_flick = std::abs(progress) >= kThreeFingerFlickMinProgress &&
+                ((want_next && vel_p >= kThreeFingerFlickMinVelP) ||
+                 (!want_next && vel_p <= -kThreeFingerFlickMinVelP));
+            if (can_move && (std::abs(progress) >= kThreeFingerCommitProgress || fast_flick)) {
+                const int next_pos = cur_pos + (want_next ? 1 : -1);
+                if (AdwTabPage* target_page = adw_tab_view_get_nth_page(adw_tv, next_pos)) {
+                    committed = true;
+                    committed_next = want_next;
+                    adw_tab_view_set_selected_page(adw_tv, target_page);
+                }
+            }
+        }
+    }
+
+    if (committed) {
+        // Seamless continuous flight: re-anchor progress relative to the newly selected tab
+        // so the morph pill glides directly onto the target tab and settles cleanly to 0.
+        const double handoff_p = committed_next ? (progress - 1.0) : (progress + 1.0);
+        start_three_finger_spring(handoff_p, std::clamp(vel_p, -10.0, 10.0));
+    } else {
+        start_three_finger_spring(progress, std::clamp(vel_p * 0.35, -6.0, 6.0));
+    }
+    return TRUE;
+}
+
+void TrackpadGestures::stop_three_finger_spring()
+{
+    if (m_three_finger_tick_id != 0 && m_widgets.window) {
+        gtk_widget_remove_tick_callback(GTK_WIDGET(m_widgets.window), m_three_finger_tick_id);
+    }
+    m_three_finger_tick_id = 0;
+    m_three_finger_spring_last_us = 0;
+}
+
+void TrackpadGestures::reset_three_finger_swipe_immediately()
+{
+    stop_three_finger_spring();
+    m_three_finger_state = ThreeFingerSwipeState::Idle;
+    m_three_finger_acc_x = 0.0;
+    m_three_finger_acc_y = 0.0;
+    m_three_finger_vel_y = 0.0;
+    m_three_finger_last_us = 0;
+    if (std::abs(m_three_finger_progress) > 0.001) {
+        m_three_finger_progress = 0.0;
+        if (m_widgets.window) {
+            main_window_set_tab_swipe_progress(m_widgets.window, 0.0);
+        }
+    }
+    m_three_finger_spring.snap(0.0f);
+}
+
+void TrackpadGestures::start_three_finger_spring(double start_progress, double initial_vel_p)
+{
+    stop_three_finger_spring();
+    if (m_disposed || !m_widgets.window) return;
+
+    if (std::abs(start_progress) < 0.002 && std::abs(initial_vel_p) < 0.02) {
+        m_three_finger_progress = 0.0;
+        m_three_finger_spring.snap(0.0f);
+        main_window_set_tab_swipe_progress(m_widgets.window, 0.0);
+        return;
+    }
+
+    m_three_finger_progress = start_progress;
+    m_three_finger_spring.snap(static_cast<float>(start_progress));
+    m_three_finger_spring.velocity = static_cast<float>(initial_vel_p);
+    m_three_finger_spring.set_target(0.0f, kThreeFingerSpringConfig);
+    m_three_finger_spring_last_us = 0;
+    main_window_set_tab_swipe_progress(m_widgets.window, start_progress);
+
+    m_three_finger_tick_id = gtk_widget_add_tick_callback(
+        GTK_WIDGET(m_widgets.window),
+        on_three_finger_spring_tick,
+        this,
+        nullptr);
+}
+
+gboolean TrackpadGestures::on_three_finger_spring_tick(
+    GtkWidget* /*widget*/, GdkFrameClock* frame_clock, gpointer user_data)
+{
+    auto* self = static_cast<TrackpadGestures*>(user_data);
+    if (self->m_disposed || !self->m_widgets.window ||
+        self->m_three_finger_state == ThreeFingerSwipeState::Active)
+    {
+        self->m_three_finger_tick_id = 0;
+        self->m_three_finger_spring_last_us = 0;
+        return G_SOURCE_REMOVE;
+    }
+
+    const gint64 now_us = frame_clock ? gdk_frame_clock_get_frame_time(frame_clock) : g_get_monotonic_time();
+    if (self->m_three_finger_spring_last_us == 0) {
+        self->m_three_finger_spring_last_us = now_us;
+        return G_SOURCE_CONTINUE;
+    }
+
+    const float dt = std::clamp(
+        static_cast<float>(now_us - self->m_three_finger_spring_last_us) / 1e6f,
+        0.0005f, 0.05f);
+    self->m_three_finger_spring_last_us = now_us;
+
+    self->m_three_finger_spring.step(dt);
+    if (self->m_three_finger_spring.is_settled(0.002f, 0.02f)) {
+        self->m_three_finger_spring.snap(0.0f);
+        self->m_three_finger_progress = 0.0;
+        main_window_set_tab_swipe_progress(self->m_widgets.window, 0.0);
+        self->m_three_finger_tick_id = 0;
+        self->m_three_finger_spring_last_us = 0;
+        return G_SOURCE_REMOVE;
+    }
+
+    self->m_three_finger_progress = static_cast<double>(self->m_three_finger_spring.value);
+    main_window_set_tab_swipe_progress(self->m_widgets.window, self->m_three_finger_progress);
+    return G_SOURCE_CONTINUE;
 }
 
 } // namespace orion::gtk

@@ -314,7 +314,7 @@ fill_password_dialog_init(FillPasswordDialog* self)
     g_signal_connect(self->fill_button, "clicked", G_CALLBACK(on_fill_button_clicked), self);
     gtk_box_append(self->footer_box, GTK_WIDGET(self->fill_button));
 
-    // Reparent template sheet_body into pure-GPU Tahoe sheet chrome
+    // Reparent template sheet_body into pure-GPU CirrusKit sheet chrome
     GtkWidget* body = GTK_WIDGET(self->sheet_body);
     g_object_ref(body);
     adw_dialog_set_child(ADW_DIALOG(self), nullptr);

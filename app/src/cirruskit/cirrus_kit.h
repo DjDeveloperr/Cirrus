@@ -8,7 +8,7 @@
 namespace cirruskit {
 
 enum class GlassStyle {
-    Spotlight, // Elevated Command Bar / Spotlight Tahoe smoked glass card
+    Spotlight, // Elevated Command Bar / Spotlight smoked glass card
     Sheet,     // Floating modal dialog sheet (Settings, Clear Data, Task Manager)
     Section,   // Grouped macOS System Settings card well
     Popover,   // Anchored Liquid Glass popover inner container
@@ -32,8 +32,8 @@ struct Palette {
     GdkRGBA text_secondary;
     GdkRGBA text_tertiary;
 
-    GdkRGBA accent_green;       // Apple Tahoe active switch emerald
-    GdkRGBA accent_destructive; // Apple Tahoe destructive red
+    GdkRGBA accent_green;       // Cirrus active switch emerald
+    GdkRGBA accent_destructive; // Cirrus destructive red
     GdkRGBA hover_sheen;
     GdkRGBA press_overlay;
     GdkRGBA focus_ring;
@@ -42,7 +42,7 @@ struct Palette {
 // Detects dark mode cleanly from #main-window.orion-dark or AdwStyleManager.
 bool is_dark_for_widget(GtkWidget* widget);
 
-// Returns cohesive Apple macOS Tahoe Dark / Crisp Light design tokens.
+// Returns cohesive Cirrus Dark / Crisp Light design tokens.
 Palette palette_for(bool dark);
 
 // Builds (or fetches from a tiny bounded LRU cache) a true Apple continuous-curvature
@@ -65,7 +65,7 @@ void draw_squircle_gradient(
     const GdkRGBA* top_color,
     const GdkRGBA* bottom_color);
 
-// GPU-only directional specular rim stroke (catches top light like Tahoe Liquid Glass).
+// GPU-only directional specular rim stroke (catches top light like Liquid Glass).
 void draw_squircle_rim(
     GtkSnapshot* snapshot,
     const graphene_rect_t* rect,
@@ -74,7 +74,7 @@ void draw_squircle_rim(
     const GdkRGBA* top_color,
     const GdkRGBA* bottom_color);
 
-// Renders a complete multi-layer Apple macOS Tahoe GPU glass surface:
+// Renders a complete multi-layer Cirrus GPU glass surface:
 // ambient + contact shadow, squircle smoked luminance gradient, directional specular rim,
 // and spring-interpolated hover sheen / press / focus halo.
 void draw_glass_surface(

@@ -39,7 +39,7 @@ double orion_liquid_glass_view_get_pinch_scale(OrionLiquidGlassView* self);
 // expensive offscreen backdrop blur work while AdwTabOverview is zooming on top.
 void orion_liquid_glass_view_set_overview_transition(OrionLiquidGlassView* self, gboolean active);
 
-// Renders a real-time GPU macOS Tahoe Liquid Glass card sampling bg_node at rect.
+// Renders a real-time GPU Cirrus Liquid Glass card sampling bg_node at rect.
 void orion_liquid_glass_append_card(
     GtkSnapshot* snapshot,
     GskRenderNode* bg_node,
@@ -60,7 +60,7 @@ GdkTexture* orion_liquid_glass_render_card_backdrop(
     float viewport_h,
     gboolean dark);
 
-// Renders a macOS Tahoe Liquid Glass card sampling cached_blur_tex when non-NULL,
+// Renders a Cirrus Liquid Glass card sampling cached_blur_tex when non-NULL,
 // falling back to live 0.25x downscaled blur of bg_node otherwise.
 void orion_liquid_glass_append_card_with_backdrop(
     GtkSnapshot* snapshot,

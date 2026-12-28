@@ -571,7 +571,7 @@ add_bookmark_dialog_init(AddBookmarkDialog* win)
     adw_dialog_set_follows_content_size(ADW_DIALOG(win), TRUE);
     adw_dialog_set_can_close(ADW_DIALOG(win), TRUE);
 
-    // Wrap Destination and More Options sections inside crisp Tahoe glass cards
+    // Wrap Destination and More Options sections inside crisp Liquid Glass cards
     wrap_in_section_card(win->main_card_host, GTK_WIDGET(win->main_card_content), 12, 14);
     wrap_in_section_card(win->options_card_host, GTK_WIDGET(win->options_card_content), 10, 14);
 
@@ -590,7 +590,7 @@ add_bookmark_dialog_init(AddBookmarkDialog* win)
     g_signal_connect(add_btn, "clicked", G_CALLBACK(on_add_button_clicked), win);
     gtk_box_append(win->footer_box, add_btn);
 
-    // Reparent template sheet_body into pure-GPU Tahoe sheet chrome
+    // Reparent template sheet_body into pure-GPU CirrusKit sheet chrome
     GtkWidget* body = GTK_WIDGET(win->sheet_body);
     g_object_ref(body);
     adw_dialog_set_child(ADW_DIALOG(win), nullptr);

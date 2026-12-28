@@ -11,3 +11,4 @@
 G_DECLARE_FINAL_TYPE(TabBar, tab_bar, APP, TAB_BAR, GtkBox)
 
 void tab_bar_set_tab_view(TabBar* self, OrionWebviewTabView* tab_view);
+void tab_bar_set_swipe_progress(TabBar* self, double progress);
