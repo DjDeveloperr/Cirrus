@@ -21,6 +21,7 @@
 
 #include "app.h"
 #include "cirruskit/cirrus_controls.h"
+#include "cirruskit/cirrus_spring.h"
 #include "util/action_util.h"
 #include "util/command_bar_search.h"
 #include "util/design_util.h"
@@ -40,9 +41,13 @@ using namespace orion::command_bar;
 
 constexpr int k_history_limit = 2000;
 constexpr int k_debounce_ms = 60;
-constexpr auto k_library_max_age = std::chrono::seconds(30);
+constexpr auto k_library_max_age = std::chrono::seconds(120);
 constexpr int k_max_card_top = 128;
 constexpr int k_min_card_top = 16;
+
+// Crisp Apple Spotlight spring presets: zero wobbly overshoot, ~180ms open / ~115ms close
+constexpr cirruskit::SpringConfig k_cmd_open_spring{580.0f, 44.0f, 1.0f};
+constexpr cirruskit::SpringConfig k_cmd_close_spring{720.0f, 54.0f, 1.0f};
 
 // Tabs are looked up again by id when chosen: the tab may have closed while the bar was open
 struct TabTarget {
@@ -72,10 +77,16 @@ struct LibraryCache {
 
 struct CommandBarState {
     bool is_open = false;
+    bool closing_anim = false;
+    bool pending_async_rebuild = false;
     bool new_tab_mode = true;
     bool setting_text = false;
     std::optional<Kind> scope;
     std::string query;
+
+    cirruskit::Spring anim_spring{};
+    guint anim_tick_id = 0;
+    gint64 anim_last_frame_us = 0;
 
     std::vector<Candidate> tabs;
     std::vector<Candidate> actions;
@@ -781,7 +792,11 @@ append_space_actions_async(CommandBar* self, MainWindow* win, guint64 generation
                         added = true;
                     }
                     if (added) {
-                        command_bar_rebuild(self, true);
+                        if (self->state->anim_tick_id != 0 && self->state->query.empty()) {
+                            self->state->pending_async_rebuild = true;
+                        } else {
+                            command_bar_rebuild(self, true);
+                        }
                     }
                 });
         });
@@ -816,7 +831,11 @@ load_library_async(CommandBar* self, MainWindow* win, guint64 generation)
         if (!self->state->is_open || self->state->session_generation != generation) return;
         self->state->history = shared->history;
         self->state->bookmarks = shared->bookmarks;
-        command_bar_rebuild(self, true);
+        if (self->state->anim_tick_id != 0 && self->state->query.empty()) {
+            self->state->pending_async_rebuild = true;
+        } else {
+            command_bar_rebuild(self, true);
+        }
     };
 
     orion::ProfileHistoryQuery hist_query{};
@@ -1083,6 +1102,7 @@ static void
 on_search_entry_changed(CommandBar* self, GtkEditable* editable)
 {
     if (self->state->setting_text || !self->state->is_open) return;
+    self->state->pending_async_rebuild = false;
     stop_debounce(self);
     self->state->debounce_source = g_timeout_add(k_debounce_ms, on_debounce_timeout, self);
 }
@@ -1212,6 +1232,73 @@ on_command_bar_key_pressed(GtkEventControllerKey* controller, guint keyval, guin
     }
 }
 
+// ── Unified Spring Animation ────────────────────────────────────────────
+
+static void
+command_bar_stop_anim(CommandBar* self)
+{
+    if (self->state && self->state->anim_tick_id != 0) {
+        gtk_widget_remove_tick_callback(GTK_WIDGET(self), self->state->anim_tick_id);
+        self->state->anim_tick_id = 0;
+    }
+    if (self->state) {
+        self->state->anim_last_frame_us = 0;
+    }
+}
+
+static void
+command_bar_queue_compositor_redraw(CommandBar* self)
+{
+    if (GtkRoot* root = gtk_widget_get_root(GTK_WIDGET(self)); root && GTK_IS_WIDGET(root)) {
+        gtk_widget_queue_draw(GTK_WIDGET(root));
+    } else {
+        gtk_widget_queue_draw(GTK_WIDGET(self));
+    }
+}
+
+static gboolean
+command_bar_anim_tick(GtkWidget* widget, GdkFrameClock* clock, gpointer)
+{
+    CommandBar* self = APP_COMMAND_BAR(widget);
+    if (!self->state) return G_SOURCE_REMOVE;
+
+    const gint64 now_us = clock ? gdk_frame_clock_get_frame_time(clock) : g_get_monotonic_time();
+    float dt = 1.0f / 120.0f;
+    if (self->state->anim_last_frame_us > 0 && now_us > self->state->anim_last_frame_us) {
+        dt = std::min(static_cast<float>(now_us - self->state->anim_last_frame_us) * 1e-6f, 1.0f / 30.0f);
+    }
+    self->state->anim_last_frame_us = now_us;
+
+    const bool running = self->state->anim_spring.step(dt);
+    command_bar_queue_compositor_redraw(self);
+
+    if (!running) {
+        self->state->anim_tick_id = 0;
+        self->state->anim_last_frame_us = 0;
+        if (self->state->closing_anim) {
+            self->state->closing_anim = false;
+            self->state->tab_targets.clear();
+            self->state->tab_icons.clear();
+            gtk_widget_set_visible(GTK_WIDGET(self), FALSE);
+        } else if (self->state->pending_async_rebuild && self->state->is_open) {
+            self->state->pending_async_rebuild = false;
+            command_bar_rebuild(self, true);
+        }
+        return G_SOURCE_REMOVE;
+    }
+    return G_SOURCE_CONTINUE;
+}
+
+static void
+command_bar_ensure_anim_tick(CommandBar* self)
+{
+    if (self->state->anim_tick_id == 0) {
+        self->state->anim_last_frame_us = 0;
+        self->state->anim_tick_id = gtk_widget_add_tick_callback(
+            GTK_WIDGET(self), command_bar_anim_tick, nullptr, nullptr);
+    }
+}
+
 // ── Public API ──────────────────────────────────────────────────────────
 
 void
@@ -1219,10 +1306,14 @@ command_bar_update_layout(CommandBar* self, int window_height)
 {
     g_return_if_fail(APP_IS_COMMAND_BAR(self));
     int top = std::clamp(static_cast<int>(window_height * 0.14), k_min_card_top, k_max_card_top);
-    gtk_widget_set_margin_top(GTK_WIDGET(self->card_clamp), top);
+    if (gtk_widget_get_margin_top(GTK_WIDGET(self->card_clamp)) != top) {
+        gtk_widget_set_margin_top(GTK_WIDGET(self->card_clamp), top);
+    }
 
     int max_list_h = std::max(120, window_height - top - 54 - 1 - 34 - 32);
-    gtk_scrolled_window_set_max_content_height(self->results_scroll, max_list_h);
+    if (gtk_scrolled_window_get_max_content_height(self->results_scroll) != max_list_h) {
+        gtk_scrolled_window_set_max_content_height(self->results_scroll, max_list_h);
+    }
 }
 
 void
@@ -1277,13 +1368,19 @@ command_bar_open(CommandBar* self, const std::string& initial_text, bool replace
     GtkWidget* current_focus = gtk_window_get_focus(GTK_WINDOW(win));
     self->state->restore_focus_widget.reset(current_focus);
 
+    const bool interrupting_close = self->state->closing_anim;
     self->state->is_open = true;
+    self->state->closing_anim = false;
+    self->state->pending_async_rebuild = false;
     self->state->new_tab_mode = !replace_current_tab;
     self->state->scope = requested_scope;
     self->state->session_generation++;
     guint64 generation = self->state->session_generation;
 
-    command_bar_update_layout(self, gtk_widget_get_height(GTK_WIDGET(win)));
+    GtkWidget* parent_overlay = gtk_widget_get_parent(GTK_WIDGET(self));
+    const int overlay_h = parent_overlay ? gtk_widget_get_height(parent_overlay) : 0;
+    const int layout_h = overlay_h > 0 ? overlay_h : gtk_widget_get_height(GTK_WIDGET(win));
+    command_bar_update_layout(self, layout_h);
 
     build_tabs_for_window(self, win);
     self->state->actions = build_base_actions(win);
@@ -1307,10 +1404,20 @@ command_bar_open(CommandBar* self, const std::string& initial_text, bool replace
     command_bar_update_chrome(self);
     command_bar_rebuild(self, false);
 
-    gtk_widget_set_visible(GTK_WIDGET(self), TRUE);
-    if (self->glass_card) {
-        cirrus_glass_card_animate_entrance(self->glass_card);
+    if (interrupting_close) {
+        // Seamlessly reverse velocity mid-close
+        self->state->anim_spring.set_target(1.0f, k_cmd_open_spring);
+    } else {
+        // Start right at liftoff so Frame 0 never flashes full-opacity glass or blank scrim
+        self->state->anim_spring.snap(0.0f);
+        self->state->anim_spring.set_target(1.0f, k_cmd_open_spring);
+        self->state->anim_spring.step(1.0f / 120.0f);
     }
+
+    gtk_widget_set_can_target(GTK_WIDGET(self), TRUE);
+    gtk_widget_set_visible(GTK_WIDGET(self), TRUE);
+    command_bar_ensure_anim_tick(self);
+    command_bar_queue_compositor_redraw(self);
     gtk_widget_grab_focus(GTK_WIDGET(self->search_entry));
     if (!initial_text.empty()) {
         gtk_editable_select_region(GTK_EDITABLE(self->search_entry), 0, -1);
@@ -1330,12 +1437,26 @@ command_bar_close(CommandBar* self)
 
     stop_debounce(self);
     self->state->is_open = false;
+    self->state->pending_async_rebuild = false;
     self->state->session_generation++;
     self->state->restore_focus_widget.reset(nullptr);
-    self->state->tab_targets.clear();
-    self->state->tab_icons.clear();
 
-    gtk_widget_set_visible(GTK_WIDGET(self), FALSE);
+    // Immediately pass pointer events through to the page while fading out smoothly
+    gtk_widget_set_can_target(GTK_WIDGET(self), FALSE);
+
+    if (gtk_widget_get_mapped(GTK_WIDGET(self)) && self->state->anim_spring.value > 0.02f) {
+        self->state->closing_anim = true;
+        self->state->anim_spring.set_target(0.0f, k_cmd_close_spring);
+        command_bar_ensure_anim_tick(self);
+        command_bar_queue_compositor_redraw(self);
+    } else {
+        command_bar_stop_anim(self);
+        self->state->closing_anim = false;
+        self->state->anim_spring.snap(0.0f);
+        self->state->tab_targets.clear();
+        self->state->tab_icons.clear();
+        gtk_widget_set_visible(GTK_WIDGET(self), FALSE);
+    }
 }
 
 gboolean
@@ -1343,6 +1464,20 @@ command_bar_is_open(CommandBar* self)
 {
     g_return_val_if_fail(APP_IS_COMMAND_BAR(self), FALSE);
     return self->state->is_open ? TRUE : FALSE;
+}
+
+gboolean
+command_bar_is_rendered(CommandBar* self)
+{
+    g_return_val_if_fail(APP_IS_COMMAND_BAR(self), FALSE);
+    return (self->state->is_open || self->state->closing_anim) ? TRUE : FALSE;
+}
+
+float
+command_bar_get_anim_progress(CommandBar* self)
+{
+    g_return_val_if_fail(APP_IS_COMMAND_BAR(self), 0.0f);
+    return self->state->anim_spring.value;
 }
 
 void
@@ -1360,6 +1495,7 @@ command_bar_dispose(GObject* object)
     CommandBar* self = APP_COMMAND_BAR(object);
     if (self->state) {
         stop_debounce(self);
+        command_bar_stop_anim(self);
     }
     gtk_widget_dispose_template(GTK_WIDGET(self), APP_COMMAND_BAR_TYPE);
     G_OBJECT_CLASS(command_bar_parent_class)->dispose(object);
@@ -1386,6 +1522,7 @@ command_bar_init(CommandBar* self)
     adw_clamp_set_child(self->card_clamp, nullptr);
     GtkWidget* glass_card = cirrus_glass_card_new(CK_CARD_SPOTLIGHT, 16.0f);
     gtk_widget_set_hexpand(glass_card, TRUE);
+    cirrus_glass_card_set_backdrop_owned(CIRRUS_GLASS_CARD(glass_card), TRUE);
     cirrus_glass_card_set_child(CIRRUS_GLASS_CARD(glass_card), GTK_WIDGET(self->card));
     adw_clamp_set_child(self->card_clamp, glass_card);
     g_object_unref(self->card);

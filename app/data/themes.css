@@ -2495,8 +2495,12 @@ list.orion-omnibox-list > row.orion-omnibox-row:selected .orion-omnibox-badge {
   opacity: 0.7;
 }
 
-/* Command bar (Ctrl+T / Ctrl+K) */
-#main-window .orion-command-bar-scrim {
+/* Command bar (Ctrl+T / Ctrl+K) — scrim is drawn smoothly in MainWindow::snapshot */
+#main-window:not(.orion-hc) .orion-command-bar-scrim {
+  background-color: transparent;
+}
+
+#main-window.orion-hc .orion-command-bar-scrim {
   background-color: rgba(0, 0, 0, 0.22);
 }
 

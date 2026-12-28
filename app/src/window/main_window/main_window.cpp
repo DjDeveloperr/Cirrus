@@ -5920,7 +5920,7 @@ main_window_snapshot(GtkWidget* widget, GtkSnapshot* snapshot)
 
     const bool has_cmd_bar =
         self->command_bar != nullptr &&
-        command_bar_is_open(self->command_bar) &&
+        command_bar_is_rendered(self->command_bar) &&
         gtk_widget_get_visible(GTK_WIDGET(self->command_bar)) &&
         gtk_widget_get_mapped(GTK_WIDGET(self->command_bar)) &&
         self->tab_overview != nullptr &&
@@ -5972,9 +5972,7 @@ main_window_snapshot(GtkWidget* widget, GtkSnapshot* snapshot)
         GtkWidget* card = card_clamp ? gtk_widget_get_first_child(card_clamp) : nullptr;
 
         graphene_rect_t card_rect{};
-        if (cmd_overlay && scrim && card_clamp && card &&
-            gtk_widget_compute_bounds(card, widget, &card_rect) &&
-            card_rect.size.width > 2.0f && card_rect.size.height > 2.0f) {
+        if (cmd_overlay && scrim && card_clamp && card) {
             GtkSnapshot* under_snap = gtk_snapshot_new();
             for (GtkWidget* child = gtk_widget_get_first_child(cmd_overlay);
                  child != nullptr;
@@ -5989,23 +5987,64 @@ main_window_snapshot(GtkWidget* widget, GtkSnapshot* snapshot)
                 gtk_snapshot_append_node(base_target, under_node);
             }
 
-            const graphene_rect_t full_rect = GRAPHENE_RECT_INIT(0.0f, 0.0f, w, h);
-            const GdkRGBA scrim_col = dark
-                ? GdkRGBA{0.0f, 0.0f, 0.0f, 0.24f}
-                : GdkRGBA{0.0f, 0.0f, 0.0f, 0.14f};
-            gtk_snapshot_append_color(base_target, &scrim_col, &full_rect);
+            const float anim_t = std::clamp(command_bar_get_anim_progress(self->command_bar), 0.0f, 1.05f);
+            const bool bounds_ready =
+                gtk_widget_compute_bounds(card, widget, &card_rect) &&
+                card_rect.size.width > 2.0f && card_rect.size.height > 2.0f;
 
-            const float cmd_opacity = static_cast<float>(
-                gtk_widget_get_opacity(cmd_widget) * gtk_widget_get_opacity(scrim));
-            orion_liquid_glass_append_card(
-                base_target, under_node, w, h, &card_rect, 16.0f, cmd_opacity, dark);
+            if (bounds_ready && anim_t > 0.002f) {
+                const float base_opacity = static_cast<float>(
+                    gtk_widget_get_opacity(cmd_widget) * gtk_widget_get_opacity(scrim));
+                const float scrim_alpha = std::clamp(anim_t, 0.0f, 1.0f) * base_opacity;
+                const float card_alpha = std::clamp(anim_t * 1.40f, 0.0f, 1.0f) * base_opacity;
+                const float scale = 0.955f + 0.045f * anim_t;
+                const float dy = -10.0f * (1.0f - anim_t);
 
-            if (cmd_opacity < 0.999f) {
-                gtk_snapshot_push_opacity(base_target, cmd_opacity);
-            }
-            snapshot_child_in_window_space(widget, scrim, card_clamp, base_target);
-            if (cmd_opacity < 0.999f) {
-                gtk_snapshot_pop(base_target);
+                const graphene_rect_t full_rect = GRAPHENE_RECT_INIT(0.0f, 0.0f, w, h);
+                const GdkRGBA scrim_col = dark
+                    ? GdkRGBA{0.0f, 0.0f, 0.0f, 0.24f * scrim_alpha}
+                    : GdkRGBA{0.0f, 0.0f, 0.0f, 0.14f * scrim_alpha};
+                gtk_snapshot_append_color(base_target, &scrim_col, &full_rect);
+
+                // Top-center pivot so the search input glides cleanly downward without
+                // shifting vertically when results are present.
+                const float px = card_rect.origin.x + card_rect.size.width * 0.5f;
+                const float py = card_rect.origin.y + std::min(card_rect.size.height * 0.22f, 44.0f);
+                const bool xform_active = (std::fabs(scale - 1.0f) > 0.0005f || std::fabs(dy) > 0.05f);
+
+                const graphene_rect_t anim_rect = xform_active
+                    ? GRAPHENE_RECT_INIT(
+                          px + (card_rect.origin.x - px) * scale,
+                          py + dy + (card_rect.origin.y - py) * scale,
+                          card_rect.size.width * scale,
+                          card_rect.size.height * scale)
+                    : card_rect;
+
+                const bool push_op = (card_alpha < 0.995f);
+                if (push_op) {
+                    gtk_snapshot_push_opacity(base_target, card_alpha);
+                }
+
+                // Single unified opacity group for both the GPU frosted backdrop and the card UI:
+                // zero double-blending on Frame 0 and one fewer offscreen FBO per frame.
+                orion_liquid_glass_append_card(
+                    base_target, under_node, w, h, &anim_rect, 16.0f * scale, 1.0f, dark);
+
+                if (xform_active) {
+                    const graphene_point_t pivot = GRAPHENE_POINT_INIT(px, py + dy);
+                    const graphene_point_t inv_pivot = GRAPHENE_POINT_INIT(-px, -py);
+                    gtk_snapshot_save(base_target);
+                    gtk_snapshot_translate(base_target, &pivot);
+                    gtk_snapshot_scale(base_target, scale, scale);
+                    gtk_snapshot_translate(base_target, &inv_pivot);
+                }
+                snapshot_child_in_window_space(widget, scrim, card_clamp, base_target);
+                if (xform_active) {
+                    gtk_snapshot_restore(base_target);
+                }
+                if (push_op) {
+                    gtk_snapshot_pop(base_target);
+                }
             }
 
             if (under_node) {

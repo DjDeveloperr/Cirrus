@@ -67,6 +67,7 @@ struct _CirrusGlassCard {
     int pad_right;
     int pad_bottom;
     int pad_left;
+    gboolean backdrop_owned;
 
     Spring entrance_spring;
     guint tick_id;
@@ -90,9 +91,9 @@ glass_card_tick_cb(GtkWidget* widget, GdkFrameClock* clock, gpointer)
 {
     auto* self = CIRRUS_GLASS_CARD(widget);
     const gint64 now_us = gdk_frame_clock_get_frame_time(clock);
-    float dt = 1.0f / 60.0f;
+    float dt = 1.0f / 120.0f;
     if (self->last_frame_us > 0 && now_us > self->last_frame_us) {
-        dt = static_cast<float>(now_us - self->last_frame_us) * 1e-6f;
+        dt = std::min(static_cast<float>(now_us - self->last_frame_us) * 1e-6f, 1.0f / 30.0f);
     }
     self->last_frame_us = now_us;
 
@@ -173,7 +174,12 @@ cirrus_glass_card_snapshot(GtkWidget* widget, GtkSnapshot* snapshot)
 
     const graphene_rect_t rect = GRAPHENE_RECT_INIT(0.0f, 0.0f, w, h);
     const float effective_radius = compositor_popover_glass ? 14.0f : self->corner_radius;
-    if (compositor_popover_glass) {
+    if (self->backdrop_owned) {
+        // Parent compositor (e.g. MainWindow's live GPU Liquid Glass card) already draws the
+        // frosted backdrop blur, matte smoked tint, ambient shadow, and directional specular rim
+        // in lockstep with the card transform. Skip painting a duplicate surface and let the
+        // squircle clip below cleanly mask child widgets to the card corners.
+    } else if (compositor_popover_glass) {
         // Compositor libglass draws the live optical blur, refraction, hairline rim, and
         // ambient drop shadow behind this xdg_popup. Paint only a gentle translucent veil
         // matching CLibGlassPopupDeco's 14px corner radius with zero opaque double frame.
@@ -271,6 +277,15 @@ cirrus_glass_card_set_padding(CirrusGlassCard* self, int top, int right, int bot
 }
 
 void
+cirrus_glass_card_set_backdrop_owned(CirrusGlassCard* self, gboolean owned)
+{
+    g_return_if_fail(CIRRUS_IS_GLASS_CARD(self));
+    if (self->backdrop_owned == owned) return;
+    self->backdrop_owned = owned;
+    gtk_widget_queue_draw(GTK_WIDGET(self));
+}
+
+void
 cirrus_glass_card_animate_entrance(CirrusGlassCard* self)
 {
     g_return_if_fail(CIRRUS_IS_GLASS_CARD(self));
@@ -313,9 +328,9 @@ btn_tick_cb(GtkWidget* widget, GdkFrameClock* clock, gpointer)
 {
     auto* self = CIRRUS_BUTTON(widget);
     const gint64 now_us = gdk_frame_clock_get_frame_time(clock);
-    float dt = 1.0f / 60.0f;
+    float dt = 1.0f / 120.0f;
     if (self->last_frame_us > 0 && now_us > self->last_frame_us) {
-        dt = static_cast<float>(now_us - self->last_frame_us) * 1e-6f;
+        dt = std::min(static_cast<float>(now_us - self->last_frame_us) * 1e-6f, 1.0f / 30.0f);
     }
     self->last_frame_us = now_us;
 
@@ -733,9 +748,9 @@ sw_tick_cb(GtkWidget* widget, GdkFrameClock* clock, gpointer)
 {
     auto* self = CIRRUS_SWITCH(widget);
     const gint64 now_us = gdk_frame_clock_get_frame_time(clock);
-    float dt = 1.0f / 60.0f;
+    float dt = 1.0f / 120.0f;
     if (self->last_frame_us > 0 && now_us > self->last_frame_us) {
-        dt = static_cast<float>(now_us - self->last_frame_us) * 1e-6f;
+        dt = std::min(static_cast<float>(now_us - self->last_frame_us) * 1e-6f, 1.0f / 30.0f);
     }
     self->last_frame_us = now_us;
 
@@ -1227,9 +1242,9 @@ seg_tick_cb(GtkWidget* widget, GdkFrameClock* clock, gpointer)
 {
     auto* self = CIRRUS_SEGMENTED(widget);
     const gint64 now_us = gdk_frame_clock_get_frame_time(clock);
-    float dt = 1.0f / 60.0f;
+    float dt = 1.0f / 120.0f;
     if (self->last_frame_us > 0 && now_us > self->last_frame_us) {
-        dt = static_cast<float>(now_us - self->last_frame_us) * 1e-6f;
+        dt = std::min(static_cast<float>(now_us - self->last_frame_us) * 1e-6f, 1.0f / 30.0f);
     }
     self->last_frame_us = now_us;
 
@@ -1518,9 +1533,9 @@ sld_tick_cb(GtkWidget* widget, GdkFrameClock* clock, gpointer)
 {
     auto* self = CIRRUS_SLIDER(widget);
     const gint64 now_us = gdk_frame_clock_get_frame_time(clock);
-    float dt = 1.0f / 60.0f;
+    float dt = 1.0f / 120.0f;
     if (self->last_frame_us > 0 && now_us > self->last_frame_us) {
-        dt = static_cast<float>(now_us - self->last_frame_us) * 1e-6f;
+        dt = std::min(static_cast<float>(now_us - self->last_frame_us) * 1e-6f, 1.0f / 30.0f);
     }
     self->last_frame_us = now_us;
     const bool r = self->hover_spring.step(dt);
@@ -1755,9 +1770,9 @@ lp_tick_cb(GtkWidget* widget, GdkFrameClock* clock, gpointer)
 {
     auto* self = CIRRUS_LAYOUT_PREVIEW(widget);
     const gint64 now_us = gdk_frame_clock_get_frame_time(clock);
-    float dt = 1.0f / 60.0f;
+    float dt = 1.0f / 120.0f;
     if (self->last_frame_us > 0 && now_us > self->last_frame_us) {
-        dt = static_cast<float>(now_us - self->last_frame_us) * 1e-6f;
+        dt = std::min(static_cast<float>(now_us - self->last_frame_us) * 1e-6f, 1.0f / 30.0f);
     }
     self->last_frame_us = now_us;
     const bool r1 = self->hover_spring.step(dt);

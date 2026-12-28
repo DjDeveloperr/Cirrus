@@ -24,6 +24,7 @@ GtkWidget* cirrus_glass_card_new(CirrusCardStyle style, float corner_radius);
 void       cirrus_glass_card_set_child(CirrusGlassCard* self, GtkWidget* child);
 GtkWidget* cirrus_glass_card_get_child(CirrusGlassCard* self);
 void       cirrus_glass_card_set_padding(CirrusGlassCard* self, int top, int right, int bottom, int left);
+void       cirrus_glass_card_set_backdrop_owned(CirrusGlassCard* self, gboolean owned);
 void       cirrus_glass_card_animate_entrance(CirrusGlassCard* self);
 
 /* =========================================================================
