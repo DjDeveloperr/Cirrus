@@ -332,10 +332,16 @@ schedule_proxy_request_processing(const std::shared_ptr<ProxyRequestState>& stat
 
         const auto elapsed = std::chrono::steady_clock::now() - state->started_at;
         if(elapsed >= std::chrono::milliseconds(orion::net::HTTP_CLIENT_DEFAULT_TIMEOUT_MS)) {
+            if(state->http_client) {
+                state->http_client->cancel(nullptr);
+            }
             dispatch_proxy_request_completion(state);
             return;
         }
 
+        // HttpClient::process() drives libcurl and blocks interruptibly in
+        // curl_multi_poll() (up to 25 ms, waking immediately on socket readiness),
+        // so re-dispatching yields cleanly to other queued network tasks without busy-spinning.
         const bool has_pending_work = state->http_client->process();
         if(state->completion_dispatched) {
             return;

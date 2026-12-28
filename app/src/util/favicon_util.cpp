@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <cstring>
 #include <list>
 #include <memory>
@@ -25,6 +26,8 @@ namespace orion::gtk {
 
 namespace {
 
+void prune_stale_generation(const std::string& cache_key);
+
 class FaviconLruCache {
 public:
     static constexpr size_t k_max_entries = 256;
@@ -38,6 +41,12 @@ public:
         return it->second->second.get();
     }
 
+    bool
+    contains(const std::string& key) const
+    {
+        return m_index.find(key) != m_index.end();
+    }
+
     void
     put(const std::string& key, GdkTexture* texture)
     {
@@ -49,8 +58,10 @@ public:
             return;
         }
         while (m_lru.size() >= k_max_entries) {
-            m_index.erase(m_lru.back().first);
+            std::string evicted = m_lru.back().first;
+            m_index.erase(evicted);
             m_lru.pop_back();
+            prune_stale_generation(evicted);
         }
         m_lru.emplace_front(key, std::move(owned));
         m_index.emplace(m_lru.front().first, m_lru.begin());
@@ -71,10 +82,70 @@ private:
     std::unordered_map<std::string, std::list<Entry>::iterator> m_index;
 };
 
+class FaviconNegativeCache {
+public:
+    static constexpr size_t k_max_entries = 512;
+    static constexpr gint64 k_ttl_us = 15LL * 60LL * G_USEC_PER_SEC;
+
+    bool
+    contains_valid(const std::string& key, gint64 now_us)
+    {
+        auto it = m_index.find(key);
+        if (it == m_index.end()) return false;
+        if (now_us >= it->second->second) {
+            m_lru.erase(it->second);
+            m_index.erase(it);
+            return false;
+        }
+        m_lru.splice(m_lru.begin(), m_lru, it->second);
+        return true;
+    }
+
+    void
+    put(const std::string& key, gint64 now_us)
+    {
+        const gint64 expires_at = now_us + k_ttl_us;
+        if (auto it = m_index.find(key); it != m_index.end()) {
+            it->second->second = expires_at;
+            m_lru.splice(m_lru.begin(), m_lru, it->second);
+            return;
+        }
+        while (m_lru.size() >= k_max_entries) {
+            std::string evicted = m_lru.back().first;
+            m_index.erase(evicted);
+            m_lru.pop_back();
+            prune_stale_generation(evicted);
+        }
+        m_lru.emplace_front(key, expires_at);
+        m_index.emplace(m_lru.front().first, m_lru.begin());
+    }
+
+    void
+    erase(const std::string& key)
+    {
+        auto it = m_index.find(key);
+        if (it == m_index.end()) return;
+        m_lru.erase(it->second);
+        m_index.erase(it);
+    }
+
+private:
+    using Entry = std::pair<std::string, gint64>;
+    std::list<Entry> m_lru;
+    std::unordered_map<std::string, std::list<Entry>::iterator> m_index;
+};
+
 FaviconLruCache&
 favicon_memory_cache()
 {
     static FaviconLruCache cache;
+    return cache;
+}
+
+FaviconNegativeCache&
+favicon_negative_cache()
+{
+    static FaviconNegativeCache cache;
     return cache;
 }
 
@@ -97,69 +168,143 @@ shared_favicon_soup_session()
     return session;
 }
 
-// Larger images are refused before decoding: a small compressed file can declare a huge canvas
+// Larger images are refused before decoding: a small compressed file can declare a huge canvas.
+// Decoded favicons are clamped to at most 64x64 to avoid multi-megabyte GPU textures.
 constexpr int k_max_icon_side = 1024;
-
-// Reads the image size from its header only. False when the image is too large; true when it is
-// small enough or no loader knows the format (GTK's own decoders then get their chance).
-bool
-favicon_dimensions_ok(const uint8_t* data, size_t size)
-{
-    struct Dimensions { int width = -1; int height = -1; } dims;
-    GdkPixbufLoader* loader = gdk_pixbuf_loader_new();
-    defer([loader]{
-        gdk_pixbuf_loader_close(loader, nullptr);
-        g_object_unref(loader);
-    });
-    g_signal_connect(loader, "size-prepared", G_CALLBACK(+[](GdkPixbufLoader* l, int w, int h, gpointer user_data) {
-        auto* d = static_cast<Dimensions*>(user_data);
-        d->width = w;
-        d->height = h;
-        gdk_pixbuf_loader_set_size(l, 0, 0); // stop: no pixel buffer gets allocated
-    }), &dims);
-
-    constexpr size_t chunk = 4096;
-    for (size_t offset = 0; offset < size && dims.width < 0; offset += chunk) {
-        if (!gdk_pixbuf_loader_write(loader, data + offset, std::min(chunk, size - offset), nullptr)) break;
-    }
-    return dims.width < 0 || (dims.width <= k_max_icon_side && dims.height <= k_max_icon_side);
-}
+constexpr int k_max_rendered_icon_side = 64;
 
 GdkTexture*
-decode_favicon_bytes(const uint8_t* data, size_t size)
+texture_from_pixbuf(GdkPixbuf* pixbuf)
 {
-    if (!data || size == 0) return nullptr;
-    if (!favicon_dimensions_ok(data, size)) return nullptr;
-
-    GBytes* bytes = g_bytes_new(data, size);
-    defer([bytes]{ g_bytes_unref(bytes); });
-
-    // Fast path: PNG, JPEG, WebP, TIFF
-    if (GdkTexture* tex = gdk_texture_new_from_bytes(bytes, nullptr)) {
-        return tex;
-    }
-
-    // Fallback for .ico, .svg, .gif via GdkPixbuf -> GdkMemoryTexture (no deprecated GDK APIs)
-    GInputStream* stream = g_memory_input_stream_new_from_bytes(bytes);
-    defer([stream]{ g_object_unref(stream); });
-
-    GdkPixbuf* pixbuf = gdk_pixbuf_new_from_stream_at_scale(stream, 64, 64, TRUE, nullptr, nullptr);
     if (!pixbuf) return nullptr;
-    defer([pixbuf]{ g_object_unref(pixbuf); });
-
-    int width = gdk_pixbuf_get_width(pixbuf);
-    int height = gdk_pixbuf_get_height(pixbuf);
-    int rowstride = gdk_pixbuf_get_rowstride(pixbuf);
-    bool has_alpha = gdk_pixbuf_get_has_alpha(pixbuf);
-    gsize byte_len = gdk_pixbuf_get_byte_length(pixbuf);
+    const int width = gdk_pixbuf_get_width(pixbuf);
+    const int height = gdk_pixbuf_get_height(pixbuf);
+    const int rowstride = gdk_pixbuf_get_rowstride(pixbuf);
+    const bool has_alpha = gdk_pixbuf_get_has_alpha(pixbuf) != FALSE;
+    const gsize byte_len = gdk_pixbuf_get_byte_length(pixbuf);
     const guint8* pixels = gdk_pixbuf_read_pixels(pixbuf);
     if (width <= 0 || height <= 0 || !pixels || byte_len == 0) return nullptr;
 
     GBytes* pixel_bytes = g_bytes_new(pixels, byte_len);
     defer([pixel_bytes]{ g_bytes_unref(pixel_bytes); });
 
-    GdkMemoryFormat fmt = has_alpha ? GDK_MEMORY_R8G8B8A8 : GDK_MEMORY_R8G8B8;
+    const GdkMemoryFormat fmt = has_alpha ? GDK_MEMORY_R8G8B8A8 : GDK_MEMORY_R8G8B8;
     return gdk_memory_texture_new(width, height, fmt, pixel_bytes, static_cast<gsize>(rowstride));
+}
+
+GdkTexture*
+decode_favicon_bytes(const uint8_t* data, size_t size)
+{
+    if (!data || size == 0) return nullptr;
+
+    struct LoaderState {
+        bool oversized = false;
+        bool prepared = false;
+    } state;
+
+    GdkPixbufLoader* loader = gdk_pixbuf_loader_new();
+    defer([loader]{ g_object_unref(loader); });
+
+    g_signal_connect(loader, "size-prepared", G_CALLBACK(+[](GdkPixbufLoader* l, int w, int h, gpointer user_data) {
+        auto* st = static_cast<LoaderState*>(user_data);
+        st->prepared = true;
+        if (w <= 0 || h <= 0 || w > k_max_icon_side || h > k_max_icon_side) {
+            st->oversized = true;
+            gdk_pixbuf_loader_set_size(l, 0, 0);
+            return;
+        }
+        if (w > k_max_rendered_icon_side || h > k_max_rendered_icon_side) {
+            const double scale = std::min(
+                static_cast<double>(k_max_rendered_icon_side) / static_cast<double>(w),
+                static_cast<double>(k_max_rendered_icon_side) / static_cast<double>(h));
+            const int dst_w = std::max(1, static_cast<int>(std::lround(static_cast<double>(w) * scale)));
+            const int dst_h = std::max(1, static_cast<int>(std::lround(static_cast<double>(h) * scale)));
+            gdk_pixbuf_loader_set_size(l, dst_w, dst_h);
+        }
+    }), &state);
+
+    bool write_ok = true;
+    constexpr size_t chunk = 16384;
+    for (size_t offset = 0; offset < size && !state.oversized; offset += chunk) {
+        if (!gdk_pixbuf_loader_write(loader, data + offset, std::min(chunk, size - offset), nullptr)) {
+            write_ok = false;
+            break;
+        }
+    }
+    const bool close_ok = gdk_pixbuf_loader_close(loader, nullptr) != FALSE;
+
+    if (state.oversized) {
+        return nullptr;
+    }
+
+    // Single-pass decode & scale via GdkPixbuf -> GdkMemoryTexture (no deprecated GDK APIs, no second decode)
+    if (write_ok && close_ok) {
+        if (GdkPixbuf* pixbuf = gdk_pixbuf_loader_get_pixbuf(loader)) {
+            GdkPixbuf* final_pixbuf = pixbuf;
+            GdkPixbuf* owned_scaled = nullptr;
+            const int pw = gdk_pixbuf_get_width(pixbuf);
+            const int ph = gdk_pixbuf_get_height(pixbuf);
+            if (pw > k_max_rendered_icon_side || ph > k_max_rendered_icon_side) {
+                const double scale = std::min(
+                    static_cast<double>(k_max_rendered_icon_side) / static_cast<double>(pw),
+                    static_cast<double>(k_max_rendered_icon_side) / static_cast<double>(ph));
+                const int dst_w = std::max(1, static_cast<int>(std::lround(static_cast<double>(pw) * scale)));
+                const int dst_h = std::max(1, static_cast<int>(std::lround(static_cast<double>(ph) * scale)));
+                owned_scaled = gdk_pixbuf_scale_simple(pixbuf, dst_w, dst_h, GDK_INTERP_BILINEAR);
+                if (owned_scaled) {
+                    final_pixbuf = owned_scaled;
+                }
+            }
+            defer([owned_scaled]{ if (owned_scaled) g_object_unref(owned_scaled); });
+            if (GdkTexture* tex = texture_from_pixbuf(final_pixbuf)) {
+                return tex;
+            }
+        }
+    }
+
+    // Fallback for formats without a GdkPixbuf loader (e.g. WebP): use GTK's decoder and clamp to 64x64.
+    if (!state.prepared) {
+        GBytes* bytes = g_bytes_new(data, size);
+        defer([bytes]{ g_bytes_unref(bytes); });
+
+        if (GdkTexture* tex = gdk_texture_new_from_bytes(bytes, nullptr)) {
+            const int tw = gdk_texture_get_width(tex);
+            const int th = gdk_texture_get_height(tex);
+            if (tw > k_max_icon_side || th > k_max_icon_side) {
+                g_object_unref(tex);
+                return nullptr;
+            }
+            if (tw <= k_max_rendered_icon_side && th <= k_max_rendered_icon_side) {
+                return tex;
+            }
+            defer([tex]{ g_object_unref(tex); });
+            GdkTextureDownloader* dl = gdk_texture_downloader_new(tex);
+            gdk_texture_downloader_set_format(dl, GDK_MEMORY_R8G8B8A8);
+            gsize stride = 0;
+            GBytes* px_bytes = gdk_texture_downloader_download_bytes(dl, &stride);
+            gdk_texture_downloader_free(dl);
+            if (!px_bytes || stride == 0) {
+                if (px_bytes) g_bytes_unref(px_bytes);
+                return nullptr;
+            }
+            defer([px_bytes]{ g_bytes_unref(px_bytes); });
+            GdkPixbuf* full = gdk_pixbuf_new_from_bytes(
+                px_bytes, GDK_COLORSPACE_RGB, TRUE, 8, tw, th, static_cast<int>(stride));
+            if (!full) return nullptr;
+            defer([full]{ g_object_unref(full); });
+            const double scale = std::min(
+                static_cast<double>(k_max_rendered_icon_side) / static_cast<double>(tw),
+                static_cast<double>(k_max_rendered_icon_side) / static_cast<double>(th));
+            const int dst_w = std::max(1, static_cast<int>(std::lround(static_cast<double>(tw) * scale)));
+            const int dst_h = std::max(1, static_cast<int>(std::lround(static_cast<double>(th) * scale)));
+            GdkPixbuf* scaled = gdk_pixbuf_scale_simple(full, dst_w, dst_h, GDK_INTERP_BILINEAR);
+            if (!scaled) return nullptr;
+            defer([scaled]{ g_object_unref(scaled); });
+            return texture_from_pixbuf(scaled);
+        }
+    }
+
+    return nullptr;
 }
 
 std::string
@@ -332,18 +477,39 @@ favicon_generations()
     return generations;
 }
 
+void
+prune_stale_generation(const std::string& cache_key)
+{
+    auto& gens = favicon_generations();
+    auto it = gens.find(cache_key);
+    if (it == gens.end()) return;
+    const std::string prefix = cache_key + '\n';
+    for (const auto& [lk, _] : inflight_favicon_callbacks()) {
+        if (lk.starts_with(prefix)) return;
+    }
+    gens.erase(it);
+}
+
 std::string
 favicon_lookup_key(const std::string& cache_key)
 {
-    return cache_key + '\n' + std::to_string(favicon_generations()[cache_key]);
+    const auto& gens = favicon_generations();
+    auto it = gens.find(cache_key);
+    const uint64_t gen = (it != gens.end()) ? it->second : 0;
+    return cache_key + '\n' + std::to_string(gen);
 }
 
 void
 finish_inflight(const std::string& lookup_key, GdkTexture* texture)
 {
     std::string cache_key = lookup_key.substr(0, lookup_key.rfind('\n'));
-    if (texture && favicon_lookup_key(cache_key) == lookup_key) {
-        favicon_memory_cache().put(cache_key, texture);
+    if (favicon_lookup_key(cache_key) == lookup_key) {
+        if (texture) {
+            favicon_negative_cache().erase(cache_key);
+            favicon_memory_cache().put(cache_key, texture);
+        } else {
+            favicon_negative_cache().put(cache_key, g_get_monotonic_time());
+        }
     }
     auto it = inflight_favicon_callbacks().find(lookup_key);
     if (it == inflight_favicon_callbacks().end()) return;
@@ -700,7 +866,28 @@ forget_favicon_for_url(const std::string& url)
 {
     std::string cache_key = favicon_cache_key(url);
     favicon_memory_cache().erase(cache_key);
-    favicon_generations()[cache_key]++;
+    favicon_negative_cache().erase(cache_key);
+    auto& gens = favicon_generations();
+    gens[cache_key]++;
+    if (gens.size() > 1024) {
+        for (auto it = gens.begin(); it != gens.end(); ) {
+            if (it->first != cache_key && !favicon_memory_cache().contains(it->first)) {
+                const std::string prefix = it->first + '\n';
+                bool is_inflight = false;
+                for (const auto& [lk, _] : inflight_favicon_callbacks()) {
+                    if (lk.starts_with(prefix)) {
+                        is_inflight = true;
+                        break;
+                    }
+                }
+                if (!is_inflight) {
+                    it = gens.erase(it);
+                    continue;
+                }
+            }
+            ++it;
+        }
+    }
 }
 
 void
@@ -725,6 +912,11 @@ load_favicon_for_url(OrionWindow* win, const std::string& url, std::function<voi
     if (GObject* cached = favicon_memory_cache().get(cache_key)) {
         GObjectPtr held(G_OBJECT(g_object_ref(cached)));
         if (cb) cb(G_ICON(held.get()));
+        return;
+    }
+
+    if (favicon_negative_cache().contains_valid(cache_key, g_get_monotonic_time())) {
+        if (cb) cb(nullptr);
         return;
     }
 

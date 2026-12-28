@@ -33,6 +33,12 @@ struct _OrionWebviewPreviewWindow
 
     MainWindow* source_win;
     ProfileDataHolder* profile_data_holder;
+
+    guint size_save_timer_id;
+    int pending_save_width;
+    int pending_save_height;
+    gboolean has_pending_save_width;
+    gboolean has_pending_save_height;
     
 #if defined(ENABLE_WEBKIT) && ENABLE_WEBKIT
     WebKitWebView* webview;
@@ -72,6 +78,7 @@ G_DEFINE_TYPE_WITH_CODE(OrionWebviewPreviewWindow, orion_webview_preview_window,
 
 static void notify_tls_status(GObject* self){ g_object_notify_by_pspec(self, obj_properties[PROP_TLS_STATUS]); }
 static void move_webview_to_tab(OrionWebviewPreviewWindow* self);
+static void flush_preview_window_size_save(OrionWebviewPreviewWindow* self);
 
 static void
 win_weak_notify(gpointer data, GObject* destroyed_object)
@@ -277,6 +284,12 @@ static void
 orion_webview_preview_window_dispose(GObject* object)
 {
     OrionWebviewPreviewWindow* self = ORION_WEBVIEW_PREVIEW_WINDOW(object);
+    if (self->size_save_timer_id != 0)
+    {
+        g_source_remove(self->size_save_timer_id);
+        self->size_save_timer_id = 0;
+        flush_preview_window_size_save(self);
+    }
     gtk_widget_dispose_template(GTK_WIDGET(self), ORION_WEBVIEW_PREVIEW_WINDOW_TYPE);
     if(self->source_win)
     {
@@ -354,8 +367,6 @@ orion_webview_preview_window_set_property(GObject* object, guint property_id, co
 {
     OrionWebviewPreviewWindow* self = ORION_WEBVIEW_PREVIEW_WINDOW(object);
 
-    auto wrapped_ref = std::make_shared<orion::gtk::WeakRefWrapper>(self);
-
     switch (property_id)
     {
         case PROP_WINDOW_ID:
@@ -403,8 +414,6 @@ static void
 orion_webview_preview_window_get_property(GObject* object, guint property_id, GValue* value, GParamSpec* pspec)
 {
     OrionWebviewPreviewWindow* self = ORION_WEBVIEW_PREVIEW_WINDOW(object);
-
-    auto wrapped_ref = std::make_shared<orion::gtk::WeakRefWrapper>(self);
 
     switch (property_id)
     {
@@ -624,25 +633,65 @@ on_window_key_pressed(GtkEventControllerKey* controller, guint keyval, guint key
 }
 
 static void
-on_notify_default_width(GtkWindow* self_window, GParamSpec* pspec, OrionWebviewPreviewWindow* self)
+flush_preview_window_size_save(OrionWebviewPreviewWindow* self)
 {
-    int width = 0;
-    gtk_window_get_default_size(self_window, &width, NULL);
-    global_core_api->set_setting(self->cpp_data.profile_id, orion::settings::appearance::web_preview_width, width,
-        [](orion::SetSettingReply<int64_t> reply){
-            VERIFY_LOG(reply.err);
-        });
+    if (!self || self->cpp_data.profile_id == orion::ProfileId(0)) return;
+
+    if (self->has_pending_save_width)
+    {
+        self->has_pending_save_width = FALSE;
+        global_core_api->set_setting(self->cpp_data.profile_id, orion::settings::appearance::web_preview_width, self->pending_save_width,
+            [](orion::SetSettingReply<int64_t> reply){
+                VERIFY_LOG(reply.err);
+            });
+    }
+    if (self->has_pending_save_height)
+    {
+        self->has_pending_save_height = FALSE;
+        global_core_api->set_setting(self->cpp_data.profile_id, orion::settings::appearance::web_preview_height, self->pending_save_height,
+            [](orion::SetSettingReply<int64_t> reply){
+                VERIFY_LOG(reply.err);
+            });
+    }
+}
+
+static gboolean
+on_preview_window_size_save_timeout(gpointer user_data)
+{
+    OrionWebviewPreviewWindow* self = ORION_WEBVIEW_PREVIEW_WINDOW(user_data);
+    self->size_save_timer_id = 0;
+    flush_preview_window_size_save(self);
+    return G_SOURCE_REMOVE;
 }
 
 static void
-on_notify_default_height(GtkWindow* self_window, GParamSpec* pspec, OrionWebviewPreviewWindow* self)
+schedule_preview_window_size_save(OrionWebviewPreviewWindow* self)
+{
+    if (self->size_save_timer_id != 0)
+    {
+        g_source_remove(self->size_save_timer_id);
+    }
+    self->size_save_timer_id = g_timeout_add(400, on_preview_window_size_save_timeout, self);
+}
+
+static void
+on_notify_default_width(GtkWindow* self_window, GParamSpec* /*pspec*/, OrionWebviewPreviewWindow* self)
+{
+    int width = 0;
+    gtk_window_get_default_size(self_window, &width, NULL);
+    self->pending_save_width = width;
+    self->has_pending_save_width = TRUE;
+    schedule_preview_window_size_save(self);
+}
+
+static void
+on_notify_default_height(GtkWindow* self_window, GParamSpec* /*pspec*/, OrionWebviewPreviewWindow* self)
 {
     int height = 0;
     gtk_window_get_default_size(self_window, NULL, &height);
-    global_core_api->set_setting(self->cpp_data.profile_id, orion::settings::appearance::web_preview_height, height,
-        [](orion::SetSettingReply<int64_t> reply){
-            VERIFY_LOG(reply.err);
-        });
+    self->pending_save_height = height;
+    self->has_pending_save_height = TRUE;
+    schedule_preview_window_size_save(self);
 }
 
 

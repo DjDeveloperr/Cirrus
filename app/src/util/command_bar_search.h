@@ -61,7 +61,19 @@ struct Candidate {
     std::string subtitle;  // overrides the URL under the title ("host · yesterday")
     int dot_color = -1;    // space colour index for new_tab_in_space rows, -1 for none
     int visits = 1;        // history visits folded into this row by prepare_history
+
+    // Cached lowercase / parsed search keys populated by prepare_candidate()
+    std::string lower_title;
+    std::string lower_search_text;
+    std::string host;
+    std::string rest;
+    std::string cached_url_key;
+    bool prepared = false;
 };
+
+// Precomputes lowercase title/search text, parsed host/path, and url_key on candidate
+// so repeated keystroke ranking avoids per-candidate UTF-8 lowercasing and URI parsing.
+void prepare_candidate(Candidate& candidate);
 
 struct Match {
     Candidate candidate;

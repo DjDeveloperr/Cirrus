@@ -1,6 +1,7 @@
 #include <cstdio>
 #include <cstdlib>
 
+#include "util/adaptive_refresh.h"
 #include "util/power_efficiency.h"
 
 #define CHECK(cond)                                                                      \
@@ -101,8 +102,25 @@ test_force_power_saver_env_override()
     CHECK(cirrus::power::current_state().power_saver_enabled);
     CHECK(cirrus::power::should_save_power());
     CHECK(cirrus::power::is_aggressive());
+    CHECK(dew::adaptive_refresh::global_controller().snapshot(120.0, 0).low_power_mode);
     cirrus::power::shutdown();
     unsetenv("CIRRUS_FORCE_POWER_SAVER");
+}
+
+void
+test_boottime_and_resume_subscription()
+{
+    const int64_t t1 = cirrus::power::boottime_us();
+    const int64_t t2 = cirrus::power::boottime_us();
+    CHECK(t1 > 0);
+    CHECK(t2 >= t1);
+
+    unsetenv("CIRRUS_FORCE_POWER_SAVER");
+    cirrus::power::init();
+    const auto id = cirrus::power::subscribe_resume([]() {});
+    CHECK(id != 0);
+    cirrus::power::unsubscribe_resume(id);
+    cirrus::power::shutdown();
 }
 
 } // namespace
@@ -114,6 +132,7 @@ main()
     test_idle_tab_discard_policy();
     test_listener_notifications_and_low_power_mode();
     test_force_power_saver_env_override();
+    test_boottime_and_resume_subscription();
     std::printf("All Cirrus power efficiency tests passed!\n");
     return 0;
 }

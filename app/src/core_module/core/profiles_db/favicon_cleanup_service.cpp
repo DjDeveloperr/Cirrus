@@ -1,4 +1,5 @@
 #include <core/profiles_db/favicon_cleanup_service.h>
+#include <core/db/db_tx.h>
 #include <common/src/dispatch.h>
 #include <common/src/defer.h>
 
@@ -12,13 +13,17 @@ prune_favicons(Db* db)
 {
     int64_t threshold = static_cast<int64_t>(std::time(nullptr)) - NOT_USED_EXPIRATION_SECS;
 
+    DbTx tx;
+    VERIFY(db->try_begin(&tx));
+
+    // favicon_page_urls has ON DELETE CASCADE with PRAGMA foreign_keys = ON.
     VERIFY(db->exec(R"(
         DELETE FROM favicon_icons WHERE stamp <= ?1;
     )", {threshold}));
 
-    VERIFY(db->exec(R"(
-        DELETE FROM favicon_page_urls WHERE icon_id NOT IN (SELECT id FROM favicon_icons);
-    )", {}));
+    if (tx.is_active()) {
+        VERIFY(tx.commit());
+    }
 
     SUCCEED();
 }

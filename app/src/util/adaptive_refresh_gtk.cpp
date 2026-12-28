@@ -1,6 +1,7 @@
 #include "util/adaptive_refresh_gtk.h"
 
 #include "util/adaptive_refresh.h"
+#include "util/power_efficiency.h"
 
 #include <cstdint>
 #include <cstring>
@@ -153,8 +154,12 @@ struct WindowState {
     gulong width_sig = 0;
     gulong height_sig = 0;
     gulong realize_sig = 0;
+    gulong map_sig = 0;
     gulong unrealize_sig = 0;
     gulong tab_view_sig = 0;
+
+    GWeakRef toplevel_ref{};
+    gulong toplevel_state_sig = 0;
 
     GWeakRef tab_view_ref{};
     gulong tab_view_audio_sig = 0;
@@ -164,12 +169,14 @@ struct WindowState {
 
     WindowState() noexcept
     {
+        g_weak_ref_init(&toplevel_ref, nullptr);
         g_weak_ref_init(&tab_view_ref, nullptr);
         g_weak_ref_init(&low_power_action_ref, nullptr);
     }
 
     ~WindowState() noexcept
     {
+        g_weak_ref_clear(&toplevel_ref);
         g_weak_ref_clear(&tab_view_ref);
         g_weak_ref_clear(&low_power_action_ref);
     }
@@ -178,9 +185,12 @@ struct WindowState {
     WindowState& operator=(const WindowState&) = delete;
 
     bool is_active = false;
+    bool is_occluded = false;
     bool audio_playing = false;
     bool manual_media_hint = false;
     bool low_power_mode = false;
+    uint32_t last_motion_event_time_ms = 0;
+    bool has_motion_event_time = false;
 
 #if defined(DEW_HAS_WAYLAND_CONTENT_TYPE) && DEW_HAS_WAYLAND_CONTENT_TYPE
     struct wl_surface* bound_wl_surface = nullptr;
@@ -276,7 +286,7 @@ recompute_global_state() noexcept
 
     for (const auto& [win, ws] : tr.windows) {
         (void)win;
-        if (ws->is_active) {
+        if (ws->is_active && !ws->is_occluded) {
             any_active = true;
         }
         if (ws->audio_playing || ws->manual_media_hint) {
@@ -290,7 +300,89 @@ recompute_global_state() noexcept
     // If no windows exist yet (cold startup), keep active=true until windows attach.
     set_window_active(tr.windows.empty() ? true : any_active);
     set_media_playing(any_media);
-    set_low_power_mode(any_low_power);
+    // Preserve OS Power Saver / cirrus::power aggressive mode so window focus changes
+    // never clobber OS-level power conservation back to false.
+    set_low_power_mode(any_low_power || cirrus::power::is_aggressive());
+}
+
+void
+disconnect_toplevel_state(WindowState* ws) noexcept
+{
+    if (!ws) {
+        return;
+    }
+    if (auto* toplevel = static_cast<GObject*>(g_weak_ref_get(&ws->toplevel_ref))) {
+        if (ws->toplevel_state_sig != 0) {
+            g_signal_handler_disconnect(toplevel, ws->toplevel_state_sig);
+        }
+        g_object_unref(toplevel);
+    }
+    ws->toplevel_state_sig = 0;
+    g_weak_ref_set(&ws->toplevel_ref, nullptr);
+    ws->is_occluded = false;
+}
+
+bool
+is_toplevel_state_occluded(GdkToplevelState state) noexcept
+{
+    return (state & (GDK_TOPLEVEL_STATE_MINIMIZED | GDK_TOPLEVEL_STATE_SUSPENDED)) != 0;
+}
+
+void
+on_toplevel_state_notify(GObject* toplevel, GParamSpec* /*pspec*/, gpointer user_data) noexcept
+{
+    auto* ws = static_cast<WindowState*>(user_data);
+    if (!ws || !GDK_IS_TOPLEVEL(toplevel)) {
+        return;
+    }
+    auto* current = static_cast<GObject*>(g_weak_ref_get(&ws->toplevel_ref));
+    const bool matches = (current == toplevel);
+    if (current) {
+        g_object_unref(current);
+    }
+    if (!matches) {
+        return;
+    }
+
+    const bool was_occluded = ws->is_occluded;
+    ws->is_occluded = is_toplevel_state_occluded(gdk_toplevel_get_state(GDK_TOPLEVEL(toplevel)));
+    if (was_occluded && !ws->is_occluded && ws->is_active) {
+        notify_input();
+    }
+    recompute_global_state();
+}
+
+void
+sync_window_toplevel_state(WindowState* ws) noexcept
+{
+    if (!ws || !ws->window || !gtk_widget_get_realized(GTK_WIDGET(ws->window))) {
+        disconnect_toplevel_state(ws);
+        return;
+    }
+
+    GdkSurface* surface = gtk_native_get_surface(GTK_NATIVE(ws->window));
+    if (!surface || !GDK_IS_TOPLEVEL(surface)) {
+        disconnect_toplevel_state(ws);
+        return;
+    }
+
+    auto* current = static_cast<GObject*>(g_weak_ref_get(&ws->toplevel_ref));
+    const bool same = (current == G_OBJECT(surface));
+    if (current) {
+        g_object_unref(current);
+    }
+
+    if (!same) {
+        disconnect_toplevel_state(ws);
+        g_weak_ref_set(&ws->toplevel_ref, surface);
+        ws->toplevel_state_sig = g_signal_connect(
+            surface,
+            "notify::state",
+            G_CALLBACK(on_toplevel_state_notify),
+            ws);
+    }
+
+    ws->is_occluded = is_toplevel_state_occluded(gdk_toplevel_get_state(GDK_TOPLEVEL(surface)));
 }
 
 void
@@ -413,7 +505,7 @@ on_low_power_action_state_notify(GObject* /*action*/, GParamSpec* /*pspec*/, gpo
 }
 
 gboolean
-on_window_legacy_event(GtkEventControllerLegacy* /*controller*/, GdkEvent* event, gpointer /*user_data*/) noexcept
+on_window_legacy_event(GtkEventControllerLegacy* /*controller*/, GdkEvent* event, gpointer user_data) noexcept
 {
     if (!event) {
         return FALSE;
@@ -421,7 +513,21 @@ on_window_legacy_event(GtkEventControllerLegacy* /*controller*/, GdkEvent* event
 
     const GdkEventType type = gdk_event_get_event_type(event);
     switch (type) {
-        case GDK_MOTION_NOTIFY:
+        case GDK_MOTION_NOTIFY: {
+            auto* ws = static_cast<WindowState*>(user_data);
+            const uint32_t ev_time = gdk_event_get_time(event);
+            if (ws && ev_time != GDK_CURRENT_TIME) {
+                if (ws->has_motion_event_time &&
+                    static_cast<uint32_t>(ev_time - ws->last_motion_event_time_ms) < 100U) {
+                    break;
+                }
+                ws->last_motion_event_time_ms = ev_time;
+                ws->has_motion_event_time = true;
+            }
+            notify_input();
+            break;
+        }
+
         case GDK_BUTTON_PRESS:
         case GDK_BUTTON_RELEASE:
         case GDK_KEY_PRESS:
@@ -482,14 +588,28 @@ void
 on_window_realize(GtkWidget* /*widget*/, gpointer user_data) noexcept
 {
     auto* ws = static_cast<WindowState*>(user_data);
+    sync_window_toplevel_state(ws);
     sync_window_content_type(ws);
     notify_input();
+    recompute_global_state();
+}
+
+void
+on_window_map(GtkWidget* /*widget*/, gpointer user_data) noexcept
+{
+    auto* ws = static_cast<WindowState*>(user_data);
+    sync_window_toplevel_state(ws);
+    sync_window_content_type(ws);
+    recompute_global_state();
 }
 
 void
 on_window_unrealize(GtkWidget* /*widget*/, gpointer user_data) noexcept
 {
-    clear_window_content_type(static_cast<WindowState*>(user_data));
+    auto* ws = static_cast<WindowState*>(user_data);
+    disconnect_toplevel_state(ws);
+    clear_window_content_type(ws);
+    recompute_global_state();
 }
 
 void
@@ -499,6 +619,7 @@ teardown_window_state(WindowState* ws, bool remove_controller) noexcept
         return;
     }
 
+    disconnect_toplevel_state(ws);
     clear_window_content_type(ws);
     disconnect_tab_view(ws);
 
@@ -524,6 +645,7 @@ teardown_window_state(WindowState* ws, bool remove_controller) noexcept
         disconnect(ws->width_sig);
         disconnect(ws->height_sig);
         disconnect(ws->realize_sig);
+        disconnect(ws->map_sig);
         disconnect(ws->unrealize_sig);
         disconnect(ws->tab_view_sig);
 
@@ -578,6 +700,8 @@ track_window(GtkWindow* window) noexcept
         window, "notify::default-height", G_CALLBACK(on_window_layout_change_notify), ws.get());
     ws->realize_sig = g_signal_connect(
         window, "realize", G_CALLBACK(on_window_realize), ws.get());
+    ws->map_sig = g_signal_connect(
+        window, "map", G_CALLBACK(on_window_map), ws.get());
     ws->unrealize_sig = g_signal_connect(
         window, "unrealize", G_CALLBACK(on_window_unrealize), ws.get());
 
@@ -602,6 +726,7 @@ track_window(GtkWindow* window) noexcept
     sync_window_tab_view(raw);
     sync_low_power_action_state(raw);
     if (gtk_widget_get_realized(GTK_WIDGET(window))) {
+        sync_window_toplevel_state(raw);
         sync_window_content_type(raw);
     }
     notify_input();
@@ -691,7 +816,7 @@ detach_from_application(GtkApplication* app) noexcept
 
     set_gesture_active(false);
     set_media_playing(false);
-    set_low_power_mode(false);
+    set_low_power_mode(cirrus::power::is_aggressive());
     set_window_active(true);
 }
 

@@ -2,6 +2,7 @@
 
 #include <gtk/gtk.h>
 #include <gdk/gdk.h>
+#include <ctime>
 #include <vector>
 #include <string>
 #include <iostream>
@@ -374,16 +375,72 @@ passwords_column_view_change(GtkMultiSelection* selection, const orion::Password
     refresh_selection(GTK_SELECTION_MODEL(selection));
 }
 
+static bool
+store_has_totp_items(GListStore* store)
+{
+    if (!store) {
+        return false;
+    }
+    const guint len = g_list_model_get_n_items(G_LIST_MODEL(store));
+    for (guint i = 0; i < len; ++i) {
+        PasswordsColumnviewItem* item = PASSWORDS_COLUMNVIEW_ITEM(
+            g_list_model_get_item(G_LIST_MODEL(store), i));
+        defer([item]{ g_object_unref(item); });
+        GString* key = passwords_columnview_item_get_verification_key(item);
+        GString* code = passwords_columnview_item_get_verification_code(item);
+        if ((key && key->len > 0) || (code && code->len > 0)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void
+cancel_totp_timer(GtkWidget* columnview)
+{
+    if (!columnview) {
+        return;
+    }
+    guint timer_id = GPOINTER_TO_UINT(
+        g_object_get_data(G_OBJECT(columnview), "password-items-change-totp-timer-id")
+    );
+    if (timer_id != 0) {
+        g_source_remove(timer_id);
+        g_object_set_data(G_OBJECT(columnview), "password-items-change-totp-timer-id", GUINT_TO_POINTER(0));
+    }
+}
+
+static void schedule_next_totp_refresh(GtkWidget* columnview);
+
 static gboolean
 on_totp_timer(gpointer user_data)
 {
     orion::log_verbose("passwords_columnview: on_totp_timer");
 
-    GtkColumnView* columnview = GTK_COLUMN_VIEW(user_data);
-    MainWindow* main_win = MAIN_WINDOW(gtk_widget_get_root(GTK_WIDGET(user_data)));
-    BookmarksDialog* dialog = BOOKMARKS_DIALOG(
-        gtk_widget_get_ancestor(GTK_WIDGET(user_data), BOOKMARKS_DIALOG_TYPE)
-    );
+    GtkWidget* widget = GTK_WIDGET(user_data);
+    g_object_set_data(G_OBJECT(widget), "password-items-change-totp-timer-id", GUINT_TO_POINTER(0));
+
+    if (!gtk_widget_get_mapped(widget)) {
+        return G_SOURCE_REMOVE;
+    }
+
+    GtkColumnView* columnview = GTK_COLUMN_VIEW(widget);
+    GtkSelectionModel* sel_model = gtk_column_view_get_model(columnview);
+    if (!sel_model || !GTK_IS_MULTI_SELECTION(sel_model)) {
+        return G_SOURCE_REMOVE;
+    }
+    GListModel* inner = gtk_multi_selection_get_model(GTK_MULTI_SELECTION(sel_model));
+    if (!inner || !G_IS_LIST_STORE(inner) || !store_has_totp_items(G_LIST_STORE(inner))) {
+        return G_SOURCE_REMOVE;
+    }
+
+    GtkRoot* root_widget = gtk_widget_get_root(widget);
+    GtkWidget* dialog_widget = gtk_widget_get_ancestor(widget, BOOKMARKS_DIALOG_TYPE);
+    if (!root_widget || !MAIN_IS_WINDOW(root_widget) || !dialog_widget) {
+        return G_SOURCE_REMOVE;
+    }
+    MainWindow* main_win = MAIN_WINDOW(root_widget);
+    BookmarksDialog* dialog = BOOKMARKS_DIALOG(dialog_widget);
 
     orion::GetPasswordItemIdsQuery query{
         .profile_id = main_window_get_current_profile_id(main_win),
@@ -394,46 +451,84 @@ on_totp_timer(gpointer user_data)
 
     global_core_api->get_password_item_ids(query, [columnview_weak](orion::GetPasswordItemIdsReply reply){
         VERIFY_LOG(reply.err);
+        if (reply.err) {
+            auto columnview_strong = columnview_weak.lock();
+            if (columnview_strong) {
+                schedule_next_totp_refresh(GTK_WIDGET(columnview_strong.get()));
+            }
+            return;
+        }
 
         global_core_api->get_password_items(reply.ids, [columnview_weak](orion::GetPasswordItemsReply reply){
             VERIFY_LOG(reply.err);
 
-            for (orion::PasswordItemDto pass_item : reply.items) {
+            auto columnview_strong = columnview_weak.lock();
+            if (!columnview_strong) return;
+            GtkColumnView* columnview = GTK_COLUMN_VIEW(columnview_strong.get());
+
+            GtkSelectionModel* sel_model = gtk_column_view_get_model(columnview);
+            if (!sel_model || !GTK_IS_MULTI_SELECTION(sel_model)) {
+                return;
+            }
+            GListModel* inner = gtk_multi_selection_get_model(GTK_MULTI_SELECTION(sel_model));
+            if (!inner || !G_IS_LIST_STORE(inner)) {
+                return;
+            }
+            GListStore* store = G_LIST_STORE(inner);
+
+            for (const orion::PasswordItemDto& pass_item : reply.items) {
                 if (pass_item.verification_code.empty()) {
                     continue;
                 }
 
-                auto columnview_strong = columnview_weak.lock();
-                if (!columnview_strong) return;
-                GtkColumnView* columnview = GTK_COLUMN_VIEW(columnview_strong.get());
-
-                GtkMultiSelection* selection = GTK_MULTI_SELECTION(gtk_column_view_get_model(columnview));
-                GListStore* store = G_LIST_STORE(gtk_multi_selection_get_model(selection));
-
-                guint position{};
-                if (!g_list_store_find_with_equal_func(
-                    store,
-                    passwords_columnview_item_new_from_dto(pass_item),
-                    [](gconstpointer a, gconstpointer b) -> gboolean {
-                        PasswordsColumnviewItem* item_a = PASSWORDS_COLUMNVIEW_ITEM(const_cast<gpointer>(a));
-                        PasswordsColumnviewItem* item_b = PASSWORDS_COLUMNVIEW_ITEM(const_cast<gpointer>(b));
-                        return passwords_columnview_item_get_id(item_a) == passwords_columnview_item_get_id(item_b);
-                    },
-                    &position
-                )) {
-                    orion::log_warning("on_totp_timer: failed to find passwword item in store");
-                    return;
+                const guint n_items = g_list_model_get_n_items(G_LIST_MODEL(store));
+                bool found = false;
+                for (guint i = 0; i < n_items; ++i) {
+                    PasswordsColumnviewItem* item = PASSWORDS_COLUMNVIEW_ITEM(
+                        g_list_model_get_item(G_LIST_MODEL(store), i)
+                    );
+                    defer([item]{ g_object_unref(item); });
+                    if (passwords_columnview_item_get_id(item) == pass_item.id) {
+                        passwords_columnview_item_set_verification_code(item, pass_item.verification_code.c_str());
+                        found = true;
+                        break;
+                    }
                 }
-                PasswordsColumnviewItem* item = PASSWORDS_COLUMNVIEW_ITEM(
-                    g_list_model_get_item(G_LIST_MODEL(store), position)
-                );
-                defer([item]{ g_object_unref(item); });
-
-                passwords_columnview_item_set_verification_code(item, pass_item.verification_code.c_str());
+                if (!found) {
+                    orion::log_warning("on_totp_timer: failed to find password item in store");
+                }
             }
+
+            schedule_next_totp_refresh(GTK_WIDGET(columnview));
         });
     });
-    return G_SOURCE_CONTINUE; // continue the timer
+
+    return G_SOURCE_REMOVE;
+}
+
+static void
+schedule_next_totp_refresh(GtkWidget* columnview)
+{
+    cancel_totp_timer(columnview);
+    if (!columnview || !gtk_widget_get_mapped(columnview)) {
+        return;
+    }
+
+    GtkSelectionModel* sel_model = gtk_column_view_get_model(GTK_COLUMN_VIEW(columnview));
+    if (!sel_model || !GTK_IS_MULTI_SELECTION(sel_model)) {
+        return;
+    }
+    GListModel* inner = gtk_multi_selection_get_model(GTK_MULTI_SELECTION(sel_model));
+    if (!inner || !G_IS_LIST_STORE(inner) || !store_has_totp_items(G_LIST_STORE(inner))) {
+        return;
+    }
+
+    // TOTP codes only rotate on 30-second UTC boundaries; schedule a one-shot timer
+    // aligned to the next boundary (+1 s safety margin against coalescing jitter).
+    const std::time_t now = std::time(nullptr);
+    const guint delay_sec = static_cast<guint>(30 - (now % 30)) + 1U;
+    guint timer_id = g_timeout_add_seconds(delay_sec, on_totp_timer, columnview);
+    g_object_set_data(G_OBJECT(columnview), "password-items-change-totp-timer-id", GUINT_TO_POINTER(timer_id));
 }
 
 static void
@@ -465,13 +560,7 @@ passwords_column_view_unmap(GtkWidget* self, gpointer user_data)
         g_object_set_data(G_OBJECT(self), "selection-changed-handler-id", orion::int64_to_void_ptr(0));
     }
 
-    guint timer_id = GPOINTER_TO_UINT(
-        g_object_get_data(G_OBJECT(self), "password-items-change-totp-timer-id")
-    );
-    if (timer_id != 0) {
-        g_source_remove(timer_id);
-        g_object_set_data(G_OBJECT(self), "password-items-change-totp-timer-id", GUINT_TO_POINTER(0));
-    }
+    cancel_totp_timer(self);
     
     gtk_column_view_set_model(GTK_COLUMN_VIEW(self), NULL);
 }
@@ -491,16 +580,17 @@ passwords_column_view_map(GtkWidget* self, gpointer user_data)
 
     orion::gtk::WeakRefWrapper root_weak(root);
     orion::gtk::WeakRefWrapper selection_weak(selection);
+    orion::gtk::WeakRefWrapper columnview_weak(self);
 
     orion::GetPasswordItemIdsQuery query{
         .profile_id = profile_id,
         .search_text = bookmarks_dialog_get_passwords_search_filter(dialog),
     };
 
-    global_core_api->get_password_item_ids(query, [root_weak,selection_weak](orion::GetPasswordItemIdsReply reply){
+    global_core_api->get_password_item_ids(query, [root_weak,selection_weak,columnview_weak](orion::GetPasswordItemIdsReply reply){
         VERIFY_LOG(reply.err);
 
-        global_core_api->get_password_items(reply.ids, [root_weak,selection_weak](orion::GetPasswordItemsReply reply){
+        global_core_api->get_password_items(reply.ids, [root_weak,selection_weak,columnview_weak](orion::GetPasswordItemsReply reply){
             VERIFY_LOG(reply.err);
 
             auto root_strong = root_weak.lock();
@@ -520,6 +610,10 @@ passwords_column_view_map(GtkWidget* self, gpointer user_data)
             }
 
             refresh_selection(GTK_SELECTION_MODEL(selection));
+
+            if (auto columnview_strong = columnview_weak.lock()) {
+                schedule_next_totp_refresh(GTK_WIDGET(columnview_strong.get()));
+            }
         });
     });
 
@@ -542,12 +636,12 @@ passwords_column_view_map(GtkWidget* self, gpointer user_data)
     ));
 
     if (observer_id.value == 0) {
-        orion::gtk::WeakRefWrapper selection_weak(selection);
+        orion::gtk::WeakRefWrapper selection_weak_obs(selection);
         orion::gtk::WeakRefWrapper dialog_weak(dialog);
 
         observer_id = global_core_api->password_items_change().add_observer(
-            [selection_weak,dialog_weak](const orion::PasswordItemsChange& change){
-                auto selection_strong = selection_weak.lock();
+            [selection_weak_obs,dialog_weak,columnview_weak](const orion::PasswordItemsChange& change){
+                auto selection_strong = selection_weak_obs.lock();
                 if (!selection_strong) return;
                 GtkMultiSelection* selection = GTK_MULTI_SELECTION(selection_strong.get());
 
@@ -556,6 +650,10 @@ passwords_column_view_map(GtkWidget* self, gpointer user_data)
                 BookmarksDialog* dialog = BOOKMARKS_DIALOG(dialog_strong.get());
 
                 passwords_column_view_change(selection, change, dialog);
+
+                if (auto columnview_strong = columnview_weak.lock()) {
+                    schedule_next_totp_refresh(GTK_WIDGET(columnview_strong.get()));
+                }
             });
 
         g_object_set_data(G_OBJECT(self), "password-items-change-observer-id",
@@ -563,18 +661,9 @@ passwords_column_view_map(GtkWidget* self, gpointer user_data)
         );
     }
 
-    // register TOTP timer only once
-    guint timer_id = GPOINTER_TO_UINT(
-        g_object_get_data(G_OBJECT(self), "password-items-change-totp-timer-id")
-    );
-
-    if (timer_id == 0) {
-        timer_id = g_timeout_add_seconds(1, on_totp_timer, self);
-        g_object_set_data(G_OBJECT(self), "password-items-change-totp-timer-id", GUINT_TO_POINTER(timer_id));
-
-        // trigger the timer manually because the first timed call will trigger after 1 second
-        on_totp_timer(self);
-    }
+    // Ensure no stale timer is left armed; schedule_next_totp_refresh() will arm
+    // a 30-second boundary timer once items with TOTP keys are loaded.
+    cancel_totp_timer(self);
 }
 
 void

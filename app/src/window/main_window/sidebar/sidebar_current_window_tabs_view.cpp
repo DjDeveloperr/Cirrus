@@ -1130,16 +1130,11 @@ on_tab_event_controller_motion_enter(GtkListItem* item)
         gtk_widget_set_tooltip_text(box, NULL);
     }
 
-    if (!page || !page_child) return;
+    if (!page || !page_child || !ORION_IS_WEBVIEW_TAB_CONTAINER(page_child)) return;
 
     GtkPopover* popover = GTK_POPOVER(gtk_widget_get_prev_sibling(gtk_widget_get_last_child(box)));
-    orion::gtk::WeakRefWrapper popover_ref(popover);
-    orion::gtk::WeakRefWrapper box_ref(box);
-
     OrionWebviewTabContainer* container = ORION_WEBVIEW_TAB_CONTAINER(page_child);
-    orion::TabId id = orion_webview_tab_container_get_id(container);
-    orion::ProfileId profile_id = main_window_get_current_profile_id(win);
-    
+
     if(adw_tab_page_get_pinned(page))
     {
         gtk_popover_set_offset(popover, 0, 8);
@@ -1150,66 +1145,73 @@ on_tab_event_controller_motion_enter(GtkListItem* item)
     }
     if(!gtk_list_item_get_selected(item))
     {
-        global_core_api->get_setting(profile_id, orion::settings::tabs::show_tab_preview_on_hover,
-            [box_ref, popover_ref,id](orion::GetSettingReply<bool> reply){
+        if (GdkTexture* cached_thumb = orion_webview_tab_container_get_overview_thumbnail(container))
+        {
+            if (gtk_widget_is_drawable(box) && gtk_widget_get_root(GTK_WIDGET(popover)))
+            {
+                GtkWidget* inner_box = gtk_popover_get_child(popover);
+                g_return_if_fail(GTK_IS_BOX(inner_box));
+                GtkWidget* clamp = gtk_widget_get_first_child(inner_box);
+                g_return_if_fail(ADW_IS_CLAMP(clamp));
+                GtkPicture* picture = GTK_PICTURE(gtk_widget_get_first_child(clamp));
+                g_return_if_fail(GTK_IS_PICTURE(picture));
+                gtk_picture_set_paintable(picture, GDK_PAINTABLE(cached_thumb));
+                gtk_popover_popup(popover);
+            }
+            return;
+        }
+
+        orion::gtk::WeakRefWrapper popover_ref(popover);
+        orion::gtk::WeakRefWrapper box_ref(box);
+        orion::TabId id = orion_webview_tab_container_get_id(container);
+
+        global_core_api->get_tabs({id},
+            [box_ref, popover_ref](orion::GetTabsReply reply){
                 VERIFY_LOG(reply.err);
-                if(!reply.value) return;
 
-                global_core_api->get_tabs({id},
-                    [box_ref, popover_ref](orion::GetTabsReply reply){
-                        VERIFY_LOG(reply.err);
+                if(reply.tabs.empty()) return;
 
-                        if(reply.tabs.empty()) return;
+                std::vector<uint8_t>& image_data = reply.tabs.at(0).snapshot_image;
 
-                        std::vector<uint8_t>& image_data = reply.tabs.at(0).snapshot_image; 
+                auto popover_strong = popover_ref.lock();
+                if(!popover_strong) return;
+                GtkPopover* popover = GTK_POPOVER(popover_strong.get());
 
-                        auto popover_strong = popover_ref.lock();
-                        if(!popover_strong) return;
-                        GtkPopover* popover = GTK_POPOVER(popover_strong.get());
+                auto box_strong = box_ref.lock();
+                if(!box_strong) return;
+                GtkWidget* box = GTK_WIDGET(box_strong.get());
+                if(!gtk_widget_is_drawable(box)) return;
 
-                        auto box_strong = box_ref.lock();
-                        if(!box_strong) return;
-                        GtkWidget* box = GTK_WIDGET(box_strong.get());
-                        if(!gtk_widget_is_drawable(box)) return;
+                if(!gtk_widget_get_root(GTK_WIDGET(popover)))
+                {
+                    //NOTE: this is known to be reached when cancelling a tab dnd operation over itself,
+                    //the tab will get transferred, which will cause the popover to lose its root widget while our async callbacks go through
+                    orion::log_debug("on_tab_event_controller_motion_enter: attempting to popup popover, but it is not inside the widget structure");
+                    return;
+                }
 
-                        if(!gtk_widget_get_root(GTK_WIDGET(popover)))
-                        {
-                            //NOTE: this is known to be reached when cancelling a tab dnd operation over itself,
-                            //the tab will get transferred, which will cause the popover to lose its root widget while our async callbacks go through
-                            orion::log_debug("on_tab_event_controller_motion_enter: attempting to popup popover, but it is not inside the widget structure");
-                            return;
-                        }
-
-                        
-                        GtkWidget* inner_box = gtk_popover_get_child(popover);
-                        g_return_if_fail(GTK_IS_BOX(inner_box));
-                        GtkWidget* clamp = gtk_widget_get_first_child(inner_box);
-                        g_return_if_fail(ADW_IS_CLAMP(clamp));
-                        GtkPicture* picture = GTK_PICTURE(gtk_widget_get_first_child(clamp));
-                        g_return_if_fail(GTK_IS_PICTURE(picture));
-                        if(!(image_data.size()))
-                        {
-                            //gtk_widget_set_visible(GTK_WIDGET(picture), false);
-                        }
-                        else
-                        {
-
-                            GBytes* image_bytes = g_bytes_new_static(image_data.data(), image_data.size());
-                            defer([image_bytes]{ g_bytes_unref(image_bytes); });
-                            GError* err = NULL;
-                            GdkTexture* texture = gdk_texture_new_from_bytes(image_bytes, &err);
-                            if(err)
-                            {
-                                orion::log_debug("on_tab_event_controller_motion_enter while attempting to create texture from backend data: %s ", err->message);
-                                g_error_free(err);
-                                return;
-                            }
-                            defer([texture]{ g_object_unref(texture); });
-                            gtk_picture_set_paintable(picture, GDK_PAINTABLE(texture));
-                            //gtk_widget_set_visible(GTK_WIDGET(picture), true);
-                        }
-                        gtk_popover_popup(popover);
-                    });
+                GtkWidget* inner_box = gtk_popover_get_child(popover);
+                g_return_if_fail(GTK_IS_BOX(inner_box));
+                GtkWidget* clamp = gtk_widget_get_first_child(inner_box);
+                g_return_if_fail(ADW_IS_CLAMP(clamp));
+                GtkPicture* picture = GTK_PICTURE(gtk_widget_get_first_child(clamp));
+                g_return_if_fail(GTK_IS_PICTURE(picture));
+                if(image_data.size())
+                {
+                    GBytes* image_bytes = g_bytes_new_static(image_data.data(), image_data.size());
+                    defer([image_bytes]{ g_bytes_unref(image_bytes); });
+                    GError* err = NULL;
+                    GdkTexture* texture = gdk_texture_new_from_bytes(image_bytes, &err);
+                    if(err)
+                    {
+                        orion::log_debug("on_tab_event_controller_motion_enter while attempting to create texture from backend data: %s ", err->message);
+                        g_error_free(err);
+                        return;
+                    }
+                    defer([texture]{ g_object_unref(texture); });
+                    gtk_picture_set_paintable(picture, GDK_PAINTABLE(texture));
+                }
+                gtk_popover_popup(popover);
             });
     }
     else

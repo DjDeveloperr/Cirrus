@@ -3,10 +3,8 @@
 #include <gtk/gtk.h>
 #include <cstdio>
 #include <cstring>
+#include <ctime>
 #include <list>
-#if defined(__GLIBC__)
-#include <malloc.h>
-#endif
 
 #include <common/src/log.h>
 #include <common/src/uri.h>
@@ -43,6 +41,8 @@ namespace {
         orion::gtk::WeakRefWrapper prev_selected_page_child_weak = orion::gtk::WeakRefWrapper(NULL);
         orion::TabId id_to_select = orion::TabId(0);
         orion::TabId id_to_focus_address = orion::TabId(0);
+        orion::TabId last_flushed_selected_tab_id = orion::TabId(0);
+        orion::TabId pending_unsuspend_tab_id = orion::TabId(0);
     };
 }
 
@@ -77,9 +77,9 @@ struct _OrionWebviewTabView
 
     guint idle_discard_timer_id = 0;
     guint idle_discard_interval_sec = 0;
-    guint heap_trim_timer_id = 0;
     guint sync_selected_page_timer_id = 0;
     cirrus::power::ListenerId power_listener_id = 0;
+    bool disposing = false;
 
     CppWrapper cpp_data;
 };
@@ -114,29 +114,27 @@ flush_selected_page_to_backend(OrionWebviewTabView* orion_view);
 static void
 sync_idle_discard_timer(OrionWebviewTabView* view);
 
-#if defined(__GLIBC__)
-static gboolean
-on_heap_trim_timer(gpointer user_data)
+void orion_webview_schedule_coalesced_heap_trim();
+
+static gint64
+boottime_us()
 {
-    OrionWebviewTabView* view = ORION_WEBVIEW_TAB_VIEW(user_data);
-    view->heap_trim_timer_id = 0;
-    malloc_trim(0);
-    return G_SOURCE_REMOVE;
-}
+#if defined(CLOCK_BOOTTIME)
+    struct timespec ts{};
+    if (clock_gettime(CLOCK_BOOTTIME, &ts) == 0)
+    {
+        return static_cast<gint64>(ts.tv_sec) * G_USEC_PER_SEC +
+            static_cast<gint64>(ts.tv_nsec / 1000);
+    }
 #endif
+    return g_get_monotonic_time();
+}
 
 void
 orion_webview_tab_view_schedule_heap_trim(OrionWebviewTabView* view)
 {
     g_return_if_fail(ORION_IS_WEBVIEW_TAB_VIEW(view));
-#if defined(__GLIBC__)
-    if (view->heap_trim_timer_id != 0)
-    {
-        g_source_remove(view->heap_trim_timer_id);
-    }
-    view->heap_trim_timer_id = g_timeout_add_seconds_full(
-        G_PRIORITY_LOW, 2, on_heap_trim_timer, view, nullptr);
-#endif
+    orion_webview_schedule_coalesced_heap_trim();
 }
 
 static void
@@ -184,7 +182,11 @@ static bool
 is_page_eligible_for_background_sleep(AdwTabView* tab_view, AdwTabPage* page, OrionWebviewTabContent** out_content)
 {
     if (!tab_view || !page) return false;
-    if (adw_tab_view_get_selected_page(tab_view) == page) return false;
+    // Only exempt the selected tab when its tab view is actively visible and mapped;
+    // hidden Spaces should sleep their selected tab too instead of pinning WebKitWebProcesses awake.
+    const bool tab_view_shown = gtk_widget_get_visible(GTK_WIDGET(tab_view)) &&
+        gtk_widget_get_mapped(GTK_WIDGET(tab_view));
+    if (tab_view_shown && adw_tab_view_get_selected_page(tab_view) == page) return false;
     if (adw_tab_page_get_pinned(page)) return false;
 
     GtkWidget* child = adw_tab_page_get_child(page);
@@ -242,10 +244,6 @@ orion_webview_tab_view_sleep_inactive_tabs(OrionWebviewTabView* view)
         orion_webview_tab_content_suspend_webview(content);
         ++suspended_count;
     }
-    if (suspended_count > 0)
-    {
-        orion_webview_tab_view_schedule_heap_trim(view);
-    }
     sync_idle_discard_timer(view);
     return suspended_count;
 }
@@ -260,7 +258,7 @@ on_idle_discard_sweep_timer(gpointer user_data)
     const int threshold_min = cirrus::power::compute_idle_tab_discard_minutes(
         cirrus::power::current_state(), high_pressure);
     const gint64 threshold_us = static_cast<gint64>(threshold_min) * 60LL * G_USEC_PER_SEC;
-    const gint64 now_us = g_get_monotonic_time();
+    const gint64 now_us = boottime_us();
 
     int discarded = 0;
     const int n_pages = adw_tab_view_get_n_pages(view->tab_view);
@@ -283,7 +281,6 @@ on_idle_discard_sweep_timer(gpointer user_data)
         orion::log_debug(
             "on_idle_discard_sweep_timer: discarded %d idle background tab(s) (threshold=%d min, high_pressure=%d)",
             discarded, threshold_min, high_pressure ? 1 : 0);
-        orion_webview_tab_view_schedule_heap_trim(view);
     }
 
     if (!orion_webview_tab_view_has_sleepable_inactive_tabs(view))
@@ -298,7 +295,7 @@ on_idle_discard_sweep_timer(gpointer user_data)
 static void
 sync_idle_discard_timer(OrionWebviewTabView* view)
 {
-    if (!view || !view->tab_view) return;
+    if (!view || view->disposing || !view->tab_view) return;
 
     if (!orion_webview_tab_view_has_sleepable_inactive_tabs(view))
     {
@@ -879,6 +876,7 @@ on_page_selected(AdwTabView* self, GParamSpec* pspec, gpointer user_data)
         if (ORION_IS_WEBVIEW_TAB_CONTAINER(prev_selected_child_strong.get())) {
             OrionWebviewTabContainer* prev_container =
                 ORION_WEBVIEW_TAB_CONTAINER(prev_selected_child_strong.get());
+            orion_webview_tab_container_set_last_active_time(prev_container, orion::tm::unix_time_utc64_now());
             if (OrionWebviewTabContent* prev_content = orion_webview_tab_container_get_content(prev_container)) {
                 orion_webview_tab_content_mark_active(prev_content);
             }
@@ -901,6 +899,11 @@ on_page_selected(AdwTabView* self, GParamSpec* pspec, gpointer user_data)
             ? orion_webview_tab_container_ensure_content_attached(ORION_WEBVIEW_TAB_CONTAINER(child))
             : orion_webview_tab_view_get_current_tab_content(view);
         if (content) {
+            const bool was_suspended = orion_webview_tab_content_get_is_suspended(content) != FALSE;
+            if (was_suspended && ORION_IS_WEBVIEW_TAB_CONTAINER(child)) {
+                view->cpp_data.pending_unsuspend_tab_id =
+                    orion_webview_tab_container_get_id(ORION_WEBVIEW_TAB_CONTAINER(child));
+            }
             orion_webview_tab_content_mark_active(content);
             if (orion_webview_tab_content_needs_wake(content)) {
                 orion_webview_tab_content_wake(content);
@@ -1039,65 +1042,54 @@ flush_selected_page_to_backend(OrionWebviewTabView* orion_view)
     AdwTabPage* page = adw_tab_view_get_selected_page(view);
     if (!page) return;
     OrionWebviewTabContainer* container = ORION_WEBVIEW_TAB_CONTAINER(adw_tab_page_get_child(page));
-    orion::WindowId window_id = main_window_get_window_id(win);
+    if (!container) return;
 
-    orion::gtk::WeakRefWrapper win_weak(G_OBJECT(win));
-    orion::gtk::WeakRefWrapper container_weak(container);
+    const orion::WindowId window_id = main_window_get_window_id(win);
+    const orion::TabId tab_id = orion_webview_tab_container_get_id(container);
 
-    global_core_api->get_windows({window_id}, [win_weak,window_id,container_weak](orion::GetWindowsReply reply){
-        VERIFY_LOG(reply.err);
-        if (reply.windows.empty()) return;
-        const orion::WindowDto& window = reply.windows[0];
-        orion::TabId old_tab_id = window.selected_tab_id;
-
-        auto win_strong = win_weak.lock();
-        if (!win_strong) return;
-        MainWindow* win = MAIN_WINDOW(win_strong.get());
-
-        auto container_strong = container_weak.lock();
-        if (!container_strong) return;
-        OrionWebviewTabContainer* container = ORION_WEBVIEW_TAB_CONTAINER(container_strong.get());
-
-        // Mark current time as last active time of the old/previously selected tab
-        OrionWebviewTabContainer* old_container = main_window_get_orion_webview_tab_container_by_tab_id(
-            win, old_tab_id
-        );
-        if (old_container) {
+    // Update last active time on the previously selected tab without a get_windows DB round-trip.
+    const orion::TabId old_tab_id = orion_view->cpp_data.last_flushed_selected_tab_id;
+    if (old_tab_id.value != 0 && old_tab_id != tab_id) {
+        if (OrionWebviewTabContainer* old_container =
+                main_window_get_orion_webview_tab_container_by_tab_id(win, old_tab_id)) {
             orion_webview_tab_container_set_last_active_time(old_container, orion::tm::unix_time_utc64_now());
         }
-        
-        orion::UpdateWindowQuery query{};
-        query.id = window_id;
-        query.selected_tab_id = orion_webview_tab_container_get_id(container);
-        query.update_selected_tab_id = true;
+    }
+    orion_view->cpp_data.last_flushed_selected_tab_id = tab_id;
 
-        global_core_api->update_window(query, [win_weak,tab_id=query.selected_tab_id](orion::Error err){
-            VERIFY_LOG(err);
+    // Determine suspended state directly from in-memory tab state (avoiding a get_tabs round-trip).
+    OrionWebviewTabContent* content = orion_webview_tab_container_get_content(container);
+    const bool needs_unsuspend =
+        (orion_view->cpp_data.pending_unsuspend_tab_id == tab_id) ||
+        (content && orion_webview_tab_content_get_is_suspended(content));
+    if (orion_view->cpp_data.pending_unsuspend_tab_id == tab_id) {
+        orion_view->cpp_data.pending_unsuspend_tab_id = orion::TabId(0);
+    }
 
-            global_core_api->get_tabs({tab_id}, [win_weak,tab_id](orion::GetTabsReply reply){
-                VERIFY_LOG(reply.err);
-                if (reply.tabs.empty()) return;
-                orion::TabDto tab = reply.tabs[0];
-                
-                // unsuspend the tab if it is suspended
-                if (tab.is_suspended) {
-                    orion::UpdateTabQuery query{
-                        .id = tab.id,
-                        .is_suspended = false,
-                        .update_is_suspended = true,
-                    };
-                    global_core_api->update_tab(query, [win_weak,tab_id=tab.id](orion::Error err){
-                        VERIFY_LOG(err);
-                        auto win_ptr = win_weak.lock();
-                        if (!win_ptr) return;
-                        MainWindow* win = MAIN_WINDOW(win_ptr.get());
-                        OrionWebviewTabContent* tc = main_window_get_orion_webview_tab_content_by_tab_id(win, tab_id);
-                        if (tc && orion_webview_tab_content_needs_wake(tc)) {
-                            orion_webview_tab_content_wake(tc);
-                        }
-                    });
-                }
-            });
+    orion::UpdateWindowQuery query{};
+    query.id = window_id;
+    query.selected_tab_id = tab_id;
+    query.update_selected_tab_id = true;
+
+    orion::gtk::WeakRefWrapper win_weak(G_OBJECT(win));
+    global_core_api->update_window(query, [win_weak, tab_id, needs_unsuspend](orion::Error err){
+        VERIFY_LOG(err);
+        if (!needs_unsuspend) return;
+
+        orion::UpdateTabQuery tab_query{
+            .id = tab_id,
+            .is_suspended = false,
+            .update_is_suspended = true,
+        };
+        global_core_api->update_tab(tab_query, [win_weak, tab_id](orion::Error tab_err){
+            VERIFY_LOG(tab_err);
+            auto win_ptr = win_weak.lock();
+            if (!win_ptr) return;
+            MainWindow* win = MAIN_WINDOW(win_ptr.get());
+            OrionWebviewTabContent* tc = main_window_get_orion_webview_tab_content_by_tab_id(win, tab_id);
+            if (tc && orion_webview_tab_content_needs_wake(tc)) {
+                orion_webview_tab_content_wake(tc);
+            }
         });
     });
 }
@@ -2652,7 +2644,7 @@ orion_webview_tab_view_load_from_backend(
 
 // called when the widget is hidden (by calling gtk_widget_set_visibility for example)
 static void
-orion_webview_tab_view_unmap(GtkWidget* widget, gpointer user_data)
+orion_webview_tab_view_unmap(GtkWidget* widget, gpointer /*user_data*/)
 {
     orion::log_verbose("orion_webview_tabview: orion_webview_tab_view_unmap: widget=%p", widget);
     OrionWebviewTabView* self = ORION_WEBVIEW_TAB_VIEW(widget);
@@ -2664,6 +2656,49 @@ orion_webview_tab_view_unmap(GtkWidget* widget, gpointer user_data)
     }
     // do not disconnect from other signals or observers here, we still want to get notified
     // even when the widget is hidden
+}
+
+static void
+orion_webview_tab_view_on_unmap_after(GtkWidget* widget, gpointer /*user_data*/)
+{
+    OrionWebviewTabView* self = ORION_WEBVIEW_TAB_VIEW(widget);
+    if (self->disposing || !self->tab_view) return;
+    if (AdwTabPage* page = adw_tab_view_get_selected_page(self->tab_view)) {
+        GtkWidget* child = adw_tab_page_get_child(page);
+        if (child && ORION_IS_WEBVIEW_TAB_CONTAINER(child)) {
+            if (OrionWebviewTabContent* content =
+                    orion_webview_tab_container_get_content(ORION_WEBVIEW_TAB_CONTAINER(child))) {
+                orion_webview_tab_content_mark_active(content);
+            }
+        }
+    }
+    sync_idle_discard_timer(self);
+}
+
+static void
+orion_webview_tab_view_on_map_after(GtkWidget* widget, gpointer /*user_data*/)
+{
+    OrionWebviewTabView* self = ORION_WEBVIEW_TAB_VIEW(widget);
+    if (self->disposing || !self->tab_view) return;
+    GtkRoot* root = gtk_widget_get_root(widget);
+    const bool overview_active =
+        (root && MAIN_IS_WINDOW(root) &&
+         main_window_is_tab_overview_active_or_closing(MAIN_WINDOW(root)));
+    if (!overview_active) {
+        if (AdwTabPage* page = adw_tab_view_get_selected_page(self->tab_view)) {
+            GtkWidget* child = adw_tab_page_get_child(page);
+            if (child && ORION_IS_WEBVIEW_TAB_CONTAINER(child)) {
+                if (OrionWebviewTabContent* content =
+                        orion_webview_tab_container_ensure_content_attached(ORION_WEBVIEW_TAB_CONTAINER(child))) {
+                    orion_webview_tab_content_mark_active(content);
+                    if (orion_webview_tab_content_needs_wake(content)) {
+                        orion_webview_tab_content_wake(content);
+                    }
+                }
+            }
+        }
+    }
+    sync_idle_discard_timer(self);
 }
 
 OrionWebviewTabView*
@@ -2694,6 +2729,7 @@ orion_webview_tab_view_dispose(GObject* object)
     orion::log_verbose("orion_webview_tab_view_dispose: object=%p", object);
 
     OrionWebviewTabView* self = ORION_WEBVIEW_TAB_VIEW(object);
+    self->disposing = true;
     if (self->power_listener_id != 0)
     {
         cirrus::power::unsubscribe(self->power_listener_id);
@@ -2710,11 +2746,6 @@ orion_webview_tab_view_dispose(GObject* object)
         g_source_remove(self->idle_discard_timer_id);
         self->idle_discard_timer_id = 0;
         self->idle_discard_interval_sec = 0;
-    }
-    if (self->heap_trim_timer_id != 0)
-    {
-        g_source_remove(self->heap_trim_timer_id);
-        self->heap_trim_timer_id = 0;
     }
     if(self->cpp_data.tabs_change_observer.has_value())
     {
@@ -2761,6 +2792,8 @@ orion_webview_tab_view_init(OrionWebviewTabView* self)
     g_signal_connect_after(self->tab_view, "page-attached", G_CALLBACK(on_audio_aggregate_page_attached), self);
     g_signal_connect(self->tab_view, "page-detached", G_CALLBACK(on_audio_aggregate_page_detached), self);
     g_signal_connect(self, "unmap", G_CALLBACK(orion_webview_tab_view_unmap), NULL);
+    g_signal_connect_after(self, "unmap", G_CALLBACK(orion_webview_tab_view_on_unmap_after), NULL);
+    g_signal_connect_after(self, "map", G_CALLBACK(orion_webview_tab_view_on_map_after), NULL);
     g_signal_connect(self->tab_view, "setup-menu", G_CALLBACK(on_tab_view_setup_menu), self);
 
     GMenu* menu = g_menu_new();

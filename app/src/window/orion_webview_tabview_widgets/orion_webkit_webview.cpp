@@ -3923,6 +3923,8 @@ register_top_bar_color_observer(OrionWebkitWebview* self)
         "if(!handler)return;"
         "let lastPacked=-2;"
         "let raf=0;"
+        "let moUnchanged=0;"
+        "let moBackoffUntil=0;"
         "const parse=(s)=>{"
         "if(!s||s==='transparent')return null;"
         "const m=s.match(/rgba?\\((\\d+),\\s*(\\d+),\\s*(\\d+)(?:,\\s*([\\d.]+))?\\)/);"
@@ -3940,7 +3942,7 @@ register_top_bar_color_observer(OrionWebkitWebview* self)
         "}"
         "return [Math.round(r),Math.round(g),Math.round(b)];"
         "};"
-        "const sample=()=>{"
+        "const sample=(fromMutation)=>{"
         "try{"
         "if(!document.URL||document.URL==='about:blank')return;"
         "const vw=window.innerWidth||0;"
@@ -3978,30 +3980,47 @@ register_top_bar_color_observer(OrionWebkitWebview* self)
         "const eq=(a,b)=>Math.abs(a[0]-b[0])+Math.abs(a[1]-b[1])+Math.abs(a[2]-b[2])<=12;"
         "const rgb=eq(c1,c3)?c1:(eq(c1,c2)?c1:(eq(c2,c3)?c2:c1));"
         "const packed=(rgb[0]*65536)+(rgb[1]*256)+rgb[2];"
-        "if(packed!==lastPacked){lastPacked=packed;handler.postMessage(packed);}"
+        "if(packed!==lastPacked){lastPacked=packed;moUnchanged=0;handler.postMessage(packed);}"
+        "else if(fromMutation){moUnchanged++;if(moUnchanged>=3)moBackoffUntil=Date.now()+15000;}"
         "}catch(_){}"
         "};"
+        "let scrollTimer=0;"
         "let timer=0;"
-        "const schedule=(delay)=>{"
+        "let pendingFromMutation=false;"
+        "const runSample=(fromMutation)=>{"
+        "if(!document.hidden&&!raf){const fm=!!fromMutation;raf=requestAnimationFrame(()=>{raf=0;sample(fm);});}"
+        "};"
+        "const scheduleScroll=()=>{"
+        "if(document.hidden||scrollTimer)return;"
+        "scrollTimer=setTimeout(()=>{scrollTimer=0;runSample(false);},260);"
+        "};"
+        "const schedule=(delay,fromMutation)=>{"
         "if(document.hidden)return;"
         "if(timer)clearTimeout(timer);"
+        "pendingFromMutation=!!fromMutation;"
         "timer=setTimeout(()=>{"
         "timer=0;"
-        "if(!document.hidden&&!raf)raf=requestAnimationFrame(()=>{raf=0;sample();});"
+        "const fm=pendingFromMutation;"
+        "pendingFromMutation=false;"
+        "runSample(fm);"
         "},delay||260);"
         "};"
-        "window.addEventListener('scroll',()=>schedule(260),{passive:true,capture:true});"
-        "window.addEventListener('scrollend',()=>schedule(40),{passive:true,capture:true});"
-        "window.addEventListener('resize',()=>schedule(260),{passive:true});"
-        "window.addEventListener('load',()=>schedule(120),{passive:true});"
-        "document.addEventListener('visibilitychange',()=>{if(!document.hidden)schedule(60);});"
+        "window.addEventListener('scroll',scheduleScroll,{passive:true,capture:true});"
+        "window.addEventListener('scrollend',()=>{if(scrollTimer){clearTimeout(scrollTimer);scrollTimer=0;}schedule(40,false);},{passive:true,capture:true});"
+        "window.addEventListener('resize',()=>schedule(260,false),{passive:true});"
+        "window.addEventListener('load',()=>{moUnchanged=0;schedule(120,false);},{passive:true});"
+        "document.addEventListener('visibilitychange',()=>{if(!document.hidden){moUnchanged=0;schedule(60,false);}});"
         "if(typeof MutationObserver!=='undefined'){"
-        "const mo=new MutationObserver(()=>schedule(650));"
+        "const mo=new MutationObserver(()=>{"
+        "if(document.hidden)return;"
+        "if(moUnchanged>=3){const now=Date.now();if(now<moBackoffUntil)return;moBackoffUntil=now+15000;}"
+        "if(!timer)schedule(650,true);"
+        "});"
         "const opts={attributes:true,attributeFilter:['class','style','data-color-mode','data-theme','data-dark-theme','data-light-theme']};"
         "if(document.documentElement)mo.observe(document.documentElement,opts);"
         "if(document.body)mo.observe(document.body,opts);"
         "}"
-        "schedule(180);"
+        "schedule(180,false);"
         "})();";
 
     WebKitUserScript* script = webkit_user_script_new_for_world(
@@ -4269,8 +4288,6 @@ orion_webview_constructed(GObject* object)
     // Attempt to make camera/microphone access work
     webkit_settings_set_enable_media_stream(settings, TRUE);
     webkit_settings_set_enable_webrtc(settings, TRUE);   // often needed too
-    // Ensure WebKit Back-Forward Cache (BFCache) is enabled for instant back/forward
-    webkit_settings_set_enable_page_cache(settings, TRUE);
 
     // Match WebKitGTK tile compositor backing color to theme/page (prevents white flashes
     // on un-rasterized tiles during ultra-fast 240 Hz scrolling on dark pages like X.com).
@@ -4524,6 +4541,12 @@ orion_webview_dispose(GObject* object)
         g_clear_pointer(&sheet, webkit_user_style_sheet_unref);
     }
     self->cpp_data.page_tweaks_font_size_style_sheets.clear();
+
+    for(WebKitUserStyleSheet*& sheet : self->cpp_data.page_tweaks_font_family_style_sheets)
+    {
+        g_clear_pointer(&sheet, webkit_user_style_sheet_unref);
+    }
+    self->cpp_data.page_tweaks_font_family_style_sheets.clear();
 
     for(auto& pair : self->cpp_data.page_tweaks_element_blockers)
     {
@@ -4873,6 +4896,16 @@ orion_webkit_webview_set_page_tweaks_enabled(OrionWebkitWebview* self, gboolean 
             webkit_user_style_sheet_unref(sheet);
         }
         self->cpp_data.page_tweaks_font_family_style_sheets.clear();
+
+        for(auto& pair : self->cpp_data.page_tweaks_element_blockers)
+        {
+            if(pair.second)
+            {
+                webkit_user_content_manager_remove_style_sheet(mgr, pair.second);
+                webkit_user_style_sheet_unref(pair.second);
+            }
+        }
+        self->cpp_data.page_tweaks_element_blockers.clear();
 
         if(self->constructed && self->cpp_data.sticky_headers_disabled_on_page)
         {

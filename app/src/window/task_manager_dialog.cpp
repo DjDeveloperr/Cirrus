@@ -31,6 +31,11 @@ struct _CirrusTaskManagerDialog {
     AdwDialog parent_instance;
 
     GWeakRef main_window_weak;
+    GWeakRef root_window_weak;
+    GWeakRef toplevel_weak;
+    gulong root_is_active_sig;
+    gulong toplevel_state_sig;
+
     GtkWidget* chrome_card;
     GtkLabel* total_pss_value_label;
     GtkLabel* active_procs_value_label;
@@ -42,6 +47,7 @@ struct _CirrusTaskManagerDialog {
 
     guint refresh_timer_id;
     guint followup_timer_id;
+    bool needs_refresh_on_resume;
 };
 
 G_DEFINE_TYPE(CirrusTaskManagerDialog, cirrus_task_manager_dialog, ADW_TYPE_DIALOG)
@@ -555,10 +561,37 @@ refresh_task_manager(CirrusTaskManagerDialog* self)
     }
 }
 
+bool
+is_dialog_active_and_visible(CirrusTaskManagerDialog* self)
+{
+    if (!self || !gtk_widget_get_mapped(GTK_WIDGET(self))) {
+        return false;
+    }
+    GtkRoot* root = gtk_widget_get_root(GTK_WIDGET(self));
+    if (root && GTK_IS_WINDOW(root)) {
+        if (!gtk_window_is_active(GTK_WINDOW(root))) {
+            return false;
+        }
+        GdkSurface* surface = gtk_native_get_surface(GTK_NATIVE(root));
+        if (surface && GDK_IS_TOPLEVEL(surface)) {
+            const GdkToplevelState st = gdk_toplevel_get_state(GDK_TOPLEVEL(surface));
+            if ((st & (GDK_TOPLEVEL_STATE_MINIMIZED | GDK_TOPLEVEL_STATE_SUSPENDED)) != 0) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 gboolean
 on_refresh_timer_tick(gpointer user_data)
 {
     auto* self = CIRRUS_TASK_MANAGER_DIALOG(user_data);
+    if (!is_dialog_active_and_visible(self)) {
+        self->refresh_timer_id = 0;
+        self->needs_refresh_on_resume = true;
+        return G_SOURCE_REMOVE;
+    }
     refresh_task_manager(self);
     return G_SOURCE_CONTINUE;
 }
@@ -577,9 +610,112 @@ stop_timers(CirrusTaskManagerDialog* self)
 }
 
 void
+update_refresh_timer(CirrusTaskManagerDialog* self)
+{
+    if (!self) {
+        return;
+    }
+    if (is_dialog_active_and_visible(self)) {
+        if (self->refresh_timer_id == 0) {
+            if (self->needs_refresh_on_resume) {
+                self->needs_refresh_on_resume = false;
+                refresh_task_manager(self);
+            }
+            self->refresh_timer_id = g_timeout_add_seconds(2, on_refresh_timer_tick, self);
+        }
+    } else {
+        if (self->refresh_timer_id != 0) {
+            g_source_remove(self->refresh_timer_id);
+            self->refresh_timer_id = 0;
+        }
+        self->needs_refresh_on_resume = true;
+    }
+}
+
+void
+on_root_focus_or_state_changed(GObject* /*obj*/, GParamSpec* /*pspec*/, gpointer user_data)
+{
+    update_refresh_timer(CIRRUS_TASK_MANAGER_DIALOG(user_data));
+}
+
+void
+disconnect_root_watchers(CirrusTaskManagerDialog* self)
+{
+    if (!self) {
+        return;
+    }
+    if (auto* root = static_cast<GObject*>(g_weak_ref_get(&self->root_window_weak))) {
+        if (self->root_is_active_sig != 0) {
+            g_signal_handler_disconnect(root, self->root_is_active_sig);
+        }
+        g_object_unref(root);
+    }
+    self->root_is_active_sig = 0;
+    g_weak_ref_set(&self->root_window_weak, nullptr);
+
+    if (auto* toplevel = static_cast<GObject*>(g_weak_ref_get(&self->toplevel_weak))) {
+        if (self->toplevel_state_sig != 0) {
+            g_signal_handler_disconnect(toplevel, self->toplevel_state_sig);
+        }
+        g_object_unref(toplevel);
+    }
+    self->toplevel_state_sig = 0;
+    g_weak_ref_set(&self->toplevel_weak, nullptr);
+}
+
+void
+attach_root_watchers(CirrusTaskManagerDialog* self)
+{
+    disconnect_root_watchers(self);
+    if (!self) {
+        return;
+    }
+    GtkRoot* root = gtk_widget_get_root(GTK_WIDGET(self));
+    if (!root || !GTK_IS_WINDOW(root)) {
+        return;
+    }
+
+    g_weak_ref_set(&self->root_window_weak, root);
+    self->root_is_active_sig = g_signal_connect(
+        root,
+        "notify::is-active",
+        G_CALLBACK(on_root_focus_or_state_changed),
+        self);
+
+    GdkSurface* surface = gtk_native_get_surface(GTK_NATIVE(root));
+    if (surface && GDK_IS_TOPLEVEL(surface)) {
+        g_weak_ref_set(&self->toplevel_weak, surface);
+        self->toplevel_state_sig = g_signal_connect(
+            surface,
+            "notify::state",
+            G_CALLBACK(on_root_focus_or_state_changed),
+            self);
+    }
+}
+
+void
+on_dialog_map(GtkWidget* widget, gpointer /*user_data*/)
+{
+    auto* self = CIRRUS_TASK_MANAGER_DIALOG(widget);
+    attach_root_watchers(self);
+    update_refresh_timer(self);
+}
+
+void
+on_dialog_unmap(GtkWidget* widget, gpointer /*user_data*/)
+{
+    auto* self = CIRRUS_TASK_MANAGER_DIALOG(widget);
+    disconnect_root_watchers(self);
+    stop_timers(self);
+    self->needs_refresh_on_resume = true;
+}
+
+void
 on_dialog_closed(AdwDialog* dialog, gpointer /*user_data*/)
 {
-    stop_timers(CIRRUS_TASK_MANAGER_DIALOG(dialog));
+    auto* self = CIRRUS_TASK_MANAGER_DIALOG(dialog);
+    disconnect_root_watchers(self);
+    stop_timers(self);
 }
 
 } // namespace
@@ -588,7 +724,10 @@ static void
 cirrus_task_manager_dialog_dispose(GObject* object)
 {
     auto* self = CIRRUS_TASK_MANAGER_DIALOG(object);
+    disconnect_root_watchers(self);
     stop_timers(self);
+    g_weak_ref_clear(&self->root_window_weak);
+    g_weak_ref_clear(&self->toplevel_weak);
     g_weak_ref_clear(&self->main_window_weak);
     G_OBJECT_CLASS(cirrus_task_manager_dialog_parent_class)->dispose(object);
 }
@@ -604,8 +743,13 @@ static void
 cirrus_task_manager_dialog_init(CirrusTaskManagerDialog* self)
 {
     g_weak_ref_init(&self->main_window_weak, nullptr);
+    g_weak_ref_init(&self->root_window_weak, nullptr);
+    g_weak_ref_init(&self->toplevel_weak, nullptr);
+    self->root_is_active_sig = 0;
+    self->toplevel_state_sig = 0;
     self->refresh_timer_id = 0;
     self->followup_timer_id = 0;
+    self->needs_refresh_on_resume = false;
 
     gtk_widget_add_css_class(GTK_WIDGET(self), "cirrus-sheet-host");
     adw_dialog_set_follows_content_size(ADW_DIALOG(self), TRUE);
@@ -670,6 +814,8 @@ cirrus_task_manager_dialog_init(CirrusTaskManagerDialog* self)
     self->chrome_card = cirrus_sheet_chrome_new("Task Manager", body, 580, ADW_DIALOG(self));
     adw_dialog_set_child(ADW_DIALOG(self), self->chrome_card);
 
+    g_signal_connect(self, "map", G_CALLBACK(on_dialog_map), nullptr);
+    g_signal_connect(self, "unmap", G_CALLBACK(on_dialog_unmap), nullptr);
     g_signal_connect(self, "closed", G_CALLBACK(on_dialog_closed), nullptr);
 }
 
@@ -680,7 +826,7 @@ cirrus_task_manager_dialog_new(MainWindow* main_window)
     g_weak_ref_set(&self->main_window_weak, main_window);
 
     refresh_task_manager(self);
-    self->refresh_timer_id = g_timeout_add_seconds(2, on_refresh_timer_tick, self);
+    self->needs_refresh_on_resume = false;
 
     if (self->chrome_card) {
         cirrus_glass_card_animate_entrance(CIRRUS_GLASS_CARD(self->chrome_card));

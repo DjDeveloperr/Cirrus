@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <glib/gi18n.h>
 #include <gtk/gtk.h>
 #include <common/src/log.h>
@@ -44,27 +45,34 @@ updating_orion_dialog_new()
     return ADW_DIALOG(g_object_new(UPDATING_ORION_DIALOG_TYPE, NULL));
 }
 
+static void
+stop_progress_timer(UpdatingOrionDialog* win)
+{
+    if (win && win->progress_timer_id != 0) {
+        g_source_remove(win->progress_timer_id);
+        win->progress_timer_id = 0;
+    }
+}
+
 static gboolean
 on_progress_bar_timer(UpdatingOrionDialog* win)
 {
     gtk_progress_bar_set_fraction(win->progress_bar, win->fraction_downloaded);
 
     if (win->fraction_downloaded < 1.0) {
-        win->fraction_downloaded += 0.01;
+        win->fraction_downloaded = std::min(1.0, win->fraction_downloaded + 0.01);
+        return G_SOURCE_CONTINUE;
     }
 
-    return G_SOURCE_CONTINUE;
+    win->progress_timer_id = 0;
+    return G_SOURCE_REMOVE;
 }
 
 static void
 on_destroy(UpdatingOrionDialog* win, gpointer)
 {
     orion::log_info("updating_orion: on_destroy()");
-
-    if (win->progress_timer_id != 0) {
-        g_source_remove(win->progress_timer_id);
-        win->progress_timer_id = 0;
-    }
+    stop_progress_timer(win);
 }
 
 static void
@@ -86,6 +94,16 @@ updating_orion_dialog_map(GtkWidget* widget)
     if (self->chrome_card) {
         cirrus_glass_card_animate_entrance(CIRRUS_GLASS_CARD(self->chrome_card));
     }
+    if (self->progress_timer_id == 0 && self->fraction_downloaded < 1.0) {
+        self->progress_timer_id = g_timeout_add(125, G_SOURCE_FUNC(on_progress_bar_timer), self);
+    }
+}
+
+static void
+updating_orion_dialog_unmap(GtkWidget* widget)
+{
+    stop_progress_timer(UPDATING_ORION_DIALOG(widget));
+    GTK_WIDGET_CLASS(updating_orion_dialog_parent_class)->unmap(widget);
 }
 
 static void
@@ -111,8 +129,7 @@ updating_orion_dialog_init(UpdatingOrionDialog* self)
 
     g_signal_connect(self, "destroy", G_CALLBACK(on_destroy), nullptr);
 
-    // Start the periodic timer
-    self->progress_timer_id = g_timeout_add(100, G_SOURCE_FUNC(on_progress_bar_timer), self);
+    self->progress_timer_id = 0;
     self->fraction_downloaded = 0.0;
 }
 
@@ -121,6 +138,7 @@ updating_orion_dialog_class_init(UpdatingOrionDialogClass* klass)
 {
     GtkWidgetClass* widget_class = GTK_WIDGET_CLASS(klass);
     widget_class->map = updating_orion_dialog_map;
+    widget_class->unmap = updating_orion_dialog_unmap;
     gtk_widget_class_set_template_from_resource(widget_class, GRESOURCE_PREFIX "/src/window/updating_orion_dialog.ui");
 
     gtk_widget_class_bind_template_child(widget_class, UpdatingOrionDialog, sheet_body);

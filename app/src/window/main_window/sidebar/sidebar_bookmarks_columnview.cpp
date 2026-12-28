@@ -146,15 +146,23 @@ on_editable_cell_entry_finished(OrionEditableCellEntry* entry, const char* text,
 }
 
 static void
-sidebar_bookmarks_factory_unbind_a(GtkSignalListItemFactory* factory, GObject* listitem, gpointer user_data)
+sidebar_bookmarks_factory_unbind_a(GtkSignalListItemFactory* /*factory*/, GObject* listitem, gpointer /*user_data*/)
 {
-	GtkTreeExpander* tree_expander = GTK_TREE_EXPANDER(gtk_list_item_get_child(GTK_LIST_ITEM(listitem)));
-
-    orion::gtk::remove_click_controller(gtk_tree_expander_get_child(tree_expander));
+    GtkTreeExpander* tree_expander = GTK_TREE_EXPANDER(gtk_list_item_get_child(GTK_LIST_ITEM(listitem)));
+    if (!tree_expander || !gtk_widget_get_parent(GTK_WIDGET(tree_expander))) {
+        return;
+    }
+    GtkWidget* box = gtk_tree_expander_get_child(tree_expander);
+    if (!box) {
+        return;
+    }
+    if (GtkWidget* row_widget = orion::gtk::widget_get_column_view_row_widget(box)) {
+        orion::gtk::remove_multiple_click_controllers(row_widget);
+    }
 }
 
 static void
-sidebar_bookmarks_factory_bind_a(GtkSignalListItemFactory* factory, GObject* listitem, gpointer user_data)
+sidebar_bookmarks_factory_bind_a(GtkSignalListItemFactory* /*factory*/, GObject* listitem, gpointer user_data)
 {
 	GtkTreeExpander* tree_expander = GTK_TREE_EXPANDER(gtk_list_item_get_child(GTK_LIST_ITEM(listitem)));
 	GtkBox* box = GTK_BOX(gtk_tree_expander_get_child(tree_expander));
@@ -192,36 +200,35 @@ sidebar_bookmarks_factory_bind_a(GtkSignalListItemFactory* factory, GObject* lis
             break;
     }
 
-
-    if (popover_menu) {
-        BookmarksReleasedCallbackData* data = new BookmarksReleasedCallbackData;
-        data->parent = GTK_WIDGET(user_data);
-        data->cell = GTK_COLUMN_VIEW_CELL(listitem);
-        data->popover_menu = popover_menu;
-        data->user_data = gtk_column_view_get_model(sidebar_get_bookmarks_column_view(sidebar));
-        GtkTreeExpander* tree_expander =  GTK_TREE_EXPANDER(gtk_list_item_get_child(GTK_LIST_ITEM(listitem)));
-        GtkBox* box = GTK_BOX(gtk_tree_expander_get_child(tree_expander));
-        GtkWidget* row_widget = orion::gtk::widget_get_column_view_row_widget(GTK_WIDGET(box));
- 
-        orion::gtk::register_right_click_with_user_data_and_closure(GTK_WIDGET(user_data), row_widget, on_cell_row_secondary_released, data, 
-            [](gpointer data, GClosure* closure){
-                delete static_cast<BookmarksReleasedCallbackData*>(data);
-            });
-    }
-
     GtkWidget* row_widget = orion::gtk::widget_get_column_view_row_widget(GTK_WIDGET(box));
-    orion::gtk::remove_dnd_controllers(row_widget);
-    GtkDragSource* drag_source = gtk_drag_source_new();
-    g_signal_connect(drag_source, "prepare", G_CALLBACK(bookmarks_columnview_on_drag_source_prepare), listitem);
-    gtk_drag_source_set_actions(drag_source, GDK_ACTION_MOVE);
-    gtk_widget_add_controller(row_widget, GTK_EVENT_CONTROLLER(drag_source));
-    
-    GtkDropTarget* drop_target = gtk_drop_target_new(BOOKMARK_ARRAY_TYPE, GDK_ACTION_MOVE);
-    g_signal_connect(drop_target, "drop", G_CALLBACK(bookmarks_columnview_on_drop_target_drop), listitem);
-    g_signal_connect(drop_target, "motion", G_CALLBACK(bookmarks_columnview_on_drop_target_motion), listitem);
-    g_signal_connect(drop_target, "leave", G_CALLBACK(bookmarks_columnview_on_drop_target_leave), listitem);
-    g_signal_connect(drop_target, "accept", G_CALLBACK(bookmarks_columnview_on_drop_target_accept), listitem);
-    gtk_widget_add_controller(row_widget, GTK_EVENT_CONTROLLER(drop_target));
+    if (row_widget) {
+        orion::gtk::remove_multiple_click_controllers(row_widget);
+        if (popover_menu) {
+            BookmarksReleasedCallbackData* data = new BookmarksReleasedCallbackData;
+            data->parent = GTK_WIDGET(user_data);
+            data->cell = GTK_COLUMN_VIEW_CELL(listitem);
+            data->popover_menu = popover_menu;
+            data->user_data = gtk_column_view_get_model(sidebar_get_bookmarks_column_view(sidebar));
+
+            orion::gtk::register_right_click_with_user_data_and_closure(GTK_WIDGET(user_data), row_widget, on_cell_row_secondary_released, data,
+                [](gpointer data, GClosure* /*closure*/){
+                    delete static_cast<BookmarksReleasedCallbackData*>(data);
+                });
+        }
+
+        orion::gtk::remove_dnd_controllers(row_widget);
+        GtkDragSource* drag_source = gtk_drag_source_new();
+        g_signal_connect(drag_source, "prepare", G_CALLBACK(bookmarks_columnview_on_drag_source_prepare), listitem);
+        gtk_drag_source_set_actions(drag_source, GDK_ACTION_MOVE);
+        gtk_widget_add_controller(row_widget, GTK_EVENT_CONTROLLER(drag_source));
+
+        GtkDropTarget* drop_target = gtk_drop_target_new(BOOKMARK_ARRAY_TYPE, GDK_ACTION_MOVE);
+        g_signal_connect(drop_target, "drop", G_CALLBACK(bookmarks_columnview_on_drop_target_drop), listitem);
+        g_signal_connect(drop_target, "motion", G_CALLBACK(bookmarks_columnview_on_drop_target_motion), listitem);
+        g_signal_connect(drop_target, "leave", G_CALLBACK(bookmarks_columnview_on_drop_target_leave), listitem);
+        g_signal_connect(drop_target, "accept", G_CALLBACK(bookmarks_columnview_on_drop_target_accept), listitem);
+        gtk_widget_add_controller(row_widget, GTK_EVENT_CONTROLLER(drop_target));
+    }
 }
 
 void

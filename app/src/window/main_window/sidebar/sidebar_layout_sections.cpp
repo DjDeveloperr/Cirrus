@@ -281,11 +281,9 @@ on_webkit_favicon_changed(WebKitFaviconDatabase* db, const gchar* page_uri, cons
     if (changed_host.empty()) return;
 
     SidebarLayoutWidgets widgets = sidebar_get_layout_widgets(sidebar);
-    if (!widgets.favorites_grid) return;
+    if (!widgets.favorites_grid || !gtk_widget_get_visible(GTK_WIDGET(widgets.favorites_grid))) return;
 
-    // Otherwise the loader answers from its memory cache with the old icon
-    orion::gtk::forget_favicon_for_url(page_uri);
-
+    bool forgot = false;
     for (GtkWidget* tile = gtk_widget_get_first_child(GTK_WIDGET(widgets.favorites_grid));
          tile;
          tile = gtk_widget_get_next_sibling(tile))
@@ -293,6 +291,12 @@ on_webkit_favicon_changed(WebKitFaviconDatabase* db, const gchar* page_uri, cons
         const char* tile_host = static_cast<const char*>(g_object_get_data(G_OBJECT(tile), k_tile_host_key));
         const char* tile_url = static_cast<const char*>(g_object_get_data(G_OBJECT(tile), k_tile_url_key));
         if (!tile_host || changed_host != tile_host || !tile_url) continue;
+
+        if (!forgot) {
+            // Otherwise the loader answers from its memory cache with the old icon
+            orion::gtk::forget_favicon_for_url(page_uri);
+            forgot = true;
+        }
 
         GtkWidget* badge = gtk_button_get_child(GTK_BUTTON(tile));
         if (!badge) continue;

@@ -705,15 +705,15 @@ ProfilesDb::update_tab(
         }
     }
     bool source_is_shared_pinned = false;
-    bool target_is_shared_pinned = false; 
-    {
+    bool target_is_shared_pinned = false;
+    if (query.update_window_id && original_window_id != query.window_id) {
         ProfileId tmp_profile_id{0};
-        
+
         WindowId target_shared_pinned{0};
         VERIFY(window_id_get_profile_id(query.window_id, &tmp_profile_id));
         VERIFY(profile_id_get_shared_pinned_tabs_window_id(tmp_profile_id, &target_shared_pinned));
         target_is_shared_pinned = query.window_id == target_shared_pinned;
-        
+
         WindowId source_shared_pinned{0};
         VERIFY(window_id_get_profile_id(original_window_id, &tmp_profile_id));
         VERIFY(profile_id_get_shared_pinned_tabs_window_id(tmp_profile_id, &source_shared_pinned));

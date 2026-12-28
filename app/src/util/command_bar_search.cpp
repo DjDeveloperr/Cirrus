@@ -4,7 +4,7 @@
 #include <array>
 #include <cctype>
 #include <map>
-#include <set>
+#include <unordered_set>
 
 #include <glib.h>
 #include <glib/gi18n.h>
@@ -123,6 +123,18 @@ split_url(const std::string& url)
     return {host, lower(rest)};
 }
 
+bool
+contains_dot_token(const std::string& host, const std::string& token)
+{
+    if (token.empty() || host.size() <= token.size()) return false;
+    size_t pos = 1;
+    while ((pos = host.find(token, pos)) != std::string::npos) {
+        if (host[pos - 1] == '.') return true;
+        pos++;
+    }
+    return false;
+}
+
 int
 score_token(const std::string& token, const std::string& title, const std::string& host, const std::string& rest)
 {
@@ -138,7 +150,7 @@ score_token(const std::string& token, const std::string& title, const std::strin
 
     if (!host.empty() && starts_with(host, token)) {
         best = std::max(best, 34);
-    } else if (!host.empty() && contains(host, "." + token)) {
+    } else if (!host.empty() && contains_dot_token(host, token)) {
         best = std::max(best, 24);
     } else if (!host.empty() && token.size() >= 2 && contains(host, token)) {
         best = std::max(best, 14);
@@ -150,24 +162,56 @@ score_token(const std::string& token, const std::string& title, const std::strin
 }
 
 int
-score_tokens(const Candidate& candidate, const std::string& query, const std::vector<std::string>& tokens)
+score_tokens(const Candidate& candidate, const std::string& lowered_query, const std::vector<std::string>& tokens)
 {
     if (tokens.empty()) return 0;
-    bool is_action = candidate.kind == Kind::action;
-    std::string title = lower(is_action && !candidate.keywords.empty()
-        ? candidate.title + " " + candidate.keywords
-        : candidate.title);
-    auto [host, rest] = is_action ? std::pair<std::string, std::string>{"", ""} : split_url(candidate.url);
+
+    std::string fallback_title;
+    std::string fallback_search_text;
+    std::string fallback_host;
+    std::string fallback_rest;
+
+    const std::string* lower_title_ptr = nullptr;
+    const std::string* search_text_ptr = nullptr;
+    const std::string* host_ptr = nullptr;
+    const std::string* rest_ptr = nullptr;
+
+    if (candidate.prepared) {
+        lower_title_ptr = &candidate.lower_title;
+        search_text_ptr = &candidate.lower_search_text;
+        host_ptr = &candidate.host;
+        rest_ptr = &candidate.rest;
+    } else {
+        const bool is_action = candidate.kind == Kind::action;
+        fallback_title = lower(candidate.title);
+        fallback_search_text = (is_action && !candidate.keywords.empty())
+            ? lower(candidate.title + " " + candidate.keywords)
+            : fallback_title;
+        if (!is_action) {
+            auto [h, r] = split_url(candidate.url);
+            fallback_host = std::move(h);
+            fallback_rest = std::move(r);
+        }
+        lower_title_ptr = &fallback_title;
+        search_text_ptr = &fallback_search_text;
+        host_ptr = &fallback_host;
+        rest_ptr = &fallback_rest;
+    }
+
+    const std::string& search_text = *search_text_ptr;
+    const std::string& lower_title = *lower_title_ptr;
+    const std::string& host = *host_ptr;
+    const std::string& rest = *rest_ptr;
 
     int sum = 0;
     for (const std::string& token : tokens) {
-        int token_score = score_token(token, title, host, rest);
+        int token_score = score_token(token, search_text, host, rest);
         if (token_score == 0) return 0;
         sum += token_score;
     }
 
     int result = sum / static_cast<int>(tokens.size());
-    if (starts_with(lower(candidate.title), lower(query))) {
+    if (starts_with(lower_title, lowered_query)) {
         result += title_starts_with_query_bonus;
     }
     if (!host.empty() && tokens.size() == 1 && starts_with(host, tokens[0])) {
@@ -185,13 +229,19 @@ score_tokens(const Candidate& candidate, const std::string& query, const std::ve
 
 // Best matches first; equal scores keep source order (recency for history)
 std::vector<Match>
-top(const std::vector<Candidate>& candidates, const std::string& query, const std::vector<std::string>& tokens,
-    int count, const std::set<std::string>* exclude)
+top(const std::vector<Candidate>& candidates, const std::string& lowered_query, const std::vector<std::string>& tokens,
+    int count, const std::unordered_set<std::string>* exclude)
 {
     std::vector<Match> matches;
     for (const Candidate& candidate : candidates) {
-        if (exclude && exclude->count(url_key(candidate.url))) continue;
-        int s = score_tokens(candidate, query, tokens);
+        if (exclude) {
+            if (candidate.prepared) {
+                if (exclude->contains(candidate.cached_url_key)) continue;
+            } else if (exclude->contains(url_key(candidate.url))) {
+                continue;
+            }
+        }
+        int s = score_tokens(candidate, lowered_query, tokens);
         if (s > 0) matches.push_back({candidate, s});
     }
     std::stable_sort(matches.begin(), matches.end(), [](const Match& a, const Match& b){ return a.score > b.score; });
@@ -217,14 +267,17 @@ rank_empty(const std::vector<Candidate>& tabs, const std::vector<Candidate>& his
     const std::vector<Candidate>& actions, const RankOptions& options, int per_group)
 {
     int tab_count = options.scope ? per_group : per_group + 1;
-    std::set<std::string> open_keys;
-    for (const Candidate& tab : tabs) open_keys.insert(url_key(tab.url));
+    std::unordered_set<std::string> open_keys;
+    open_keys.reserve(tabs.size());
+    for (const Candidate& tab : tabs) {
+        open_keys.insert(tab.prepared ? tab.cached_url_key : url_key(tab.url));
+    }
 
     GroupResult tab_group{Kind::tab, take(tabs, tab_count, [&](const Candidate& t){
         return options.active_tab == 0 || t.tag != options.active_tab;
     })};
     GroupResult history_group{Kind::history, take(history, per_group, [&](const Candidate& h){
-        return !open_keys.count(url_key(h.url));
+        return !open_keys.contains(h.prepared ? h.cached_url_key : url_key(h.url));
     })};
     GroupResult action_group{Kind::action, take(actions, options.scope ? per_group : per_group + 1,
         [](const Candidate&){ return true; })};
@@ -240,23 +293,28 @@ rank_query(const std::string& query, const std::vector<Candidate>& tabs, const s
     const std::vector<Candidate>& bookmarks, const std::vector<Candidate>& actions, const RankOptions& options,
     int per_group)
 {
-    std::vector<std::string> tokens = split_tokens(lower(query));
+    const std::string lowered_query = lower(query);
+    const std::vector<std::string> tokens = split_tokens(lowered_query);
 
-    std::vector<Match> tab_matches = top(tabs, query, tokens, per_group, nullptr);
+    std::vector<Match> tab_matches = top(tabs, lowered_query, tokens, per_group, nullptr);
 
     // A shown open tab beats a bookmark of the same page, and a shown bookmark beats its history
     // entry. Only rows actually shown hide their duplicates: a tab that doesn't match the query (or
     // a group the scope filter hides) must not suppress a matching bookmark.
-    std::set<std::string> shown_keys;
+    std::unordered_set<std::string> shown_keys;
     if (!options.scope || *options.scope == Kind::tab) {
-        for (const Match& m : tab_matches) shown_keys.insert(url_key(m.candidate.url));
+        for (const Match& m : tab_matches) {
+            shown_keys.insert(m.candidate.prepared ? m.candidate.cached_url_key : url_key(m.candidate.url));
+        }
     }
-    std::vector<Match> bookmark_matches = top(bookmarks, query, tokens, per_group,
+    std::vector<Match> bookmark_matches = top(bookmarks, lowered_query, tokens, per_group,
         options.scope ? nullptr : &shown_keys);
     if (!options.scope || *options.scope == Kind::bookmark) {
-        for (const Match& m : bookmark_matches) shown_keys.insert(url_key(m.candidate.url));
+        for (const Match& m : bookmark_matches) {
+            shown_keys.insert(m.candidate.prepared ? m.candidate.cached_url_key : url_key(m.candidate.url));
+        }
     }
-    std::vector<Match> history_matches = top(history, query, tokens, per_group,
+    std::vector<Match> history_matches = top(history, lowered_query, tokens, per_group,
         options.scope ? nullptr : &shown_keys);
 
     std::vector<Match> action_matches;
@@ -271,7 +329,7 @@ rank_query(const std::string& query, const std::vector<Candidate>& tabs, const s
         open.icon_name = "ph-globe-simple-symbolic";
         action_matches.push_back({open, open_address_score});
     }
-    for (Match& m : top(actions, query, tokens, per_group, nullptr)) {
+    for (Match& m : top(actions, lowered_query, tokens, per_group, nullptr)) {
         action_matches.push_back(std::move(m));
     }
     {
@@ -385,6 +443,27 @@ relative_time(int64_t then, int64_t now)
     return result;
 }
 
+void
+prepare_candidate(Candidate& candidate)
+{
+    candidate.lower_title = lower(candidate.title);
+    if (candidate.kind == Kind::action) {
+        candidate.lower_search_text = !candidate.keywords.empty()
+            ? lower(candidate.title + " " + candidate.keywords)
+            : candidate.lower_title;
+        candidate.host.clear();
+        candidate.rest.clear();
+        candidate.cached_url_key.clear();
+    } else {
+        candidate.lower_search_text = candidate.lower_title;
+        auto [h, r] = split_url(candidate.url);
+        candidate.host = std::move(h);
+        candidate.rest = std::move(r);
+        candidate.cached_url_key = url_key(candidate.url);
+    }
+    candidate.prepared = true;
+}
+
 std::vector<Candidate>
 prepare_history(const std::vector<HistoryVisit>& visits)
 {
@@ -407,6 +486,13 @@ prepare_history(const std::vector<HistoryVisit>& visits)
         candidate.title = trim(visit.title).empty() ? display_url(visit.url) : visit.title;
         candidate.url = visit.url;
         candidate.subtitle = visit.when.empty() ? base : base + " · " + visit.when;
+        candidate.lower_title = lower(candidate.title);
+        candidate.lower_search_text = candidate.lower_title;
+        auto [parsed_host, parsed_rest] = split_url(visit.url);
+        candidate.host = std::move(parsed_host);
+        candidate.rest = std::move(parsed_rest);
+        candidate.cached_url_key = std::move(key);
+        candidate.prepared = true;
         result.push_back(std::move(candidate));
     }
     return result;
@@ -448,7 +534,9 @@ int
 score(const Candidate& candidate, const std::string& query)
 {
     std::string trimmed = trim(query);
-    return trimmed.empty() ? 0 : score_tokens(candidate, trimmed, split_tokens(lower(trimmed)));
+    if (trimmed.empty()) return 0;
+    std::string lowered_query = lower(trimmed);
+    return score_tokens(candidate, lowered_query, split_tokens(lowered_query));
 }
 
 std::string

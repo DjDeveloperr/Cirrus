@@ -4,6 +4,7 @@
 #include <array>
 #include <chrono>
 #include <map>
+#include <memory>
 #include <optional>
 #include <string>
 #include <unordered_map>
@@ -70,10 +71,17 @@ struct RowEntry {
 struct LibraryCache {
     orion::ProfileId profile_id{0};
     std::chrono::steady_clock::time_point loaded_at{};
-    std::vector<Candidate> history;
-    std::vector<Candidate> bookmarks;
+    std::shared_ptr<const std::vector<Candidate>> history;
+    std::shared_ptr<const std::vector<Candidate>> bookmarks;
     bool valid = false;
 };
+
+static const std::vector<Candidate>&
+empty_candidates()
+{
+    static const std::vector<Candidate> k_empty;
+    return k_empty;
+}
 
 struct CommandBarState {
     bool is_open = false;
@@ -90,8 +98,8 @@ struct CommandBarState {
 
     std::vector<Candidate> tabs;
     std::vector<Candidate> actions;
-    std::vector<Candidate> history;
-    std::vector<Candidate> bookmarks;
+    std::shared_ptr<const std::vector<Candidate>> history;
+    std::shared_ptr<const std::vector<Candidate>> bookmarks;
     orion::TabId active_tab_id{0};
     std::unordered_map<uint64_t, TabTarget> tab_targets;
     std::unordered_map<uint64_t, orion::gtk::GObjectPtr> tab_icons; // GIcon, owned
@@ -104,7 +112,6 @@ struct CommandBarState {
     guint64 session_generation = 0;
 
     LibraryCache library_cache;
-    std::unordered_map<std::string, orion::gtk::GObjectPtr> favicon_cache;
 
     orion::gtk::WeakRefWrapper restore_focus_widget;
 };
@@ -560,8 +567,8 @@ command_bar_rebuild(CommandBar* self, bool keep_selection)
     self->state->groups = rank(
         self->state->query,
         self->state->tabs,
-        self->state->history,
-        self->state->bookmarks,
+        self->state->history ? *self->state->history : empty_candidates(),
+        self->state->bookmarks ? *self->state->bookmarks : empty_candidates(),
         self->state->actions,
         opts);
 
@@ -643,8 +650,8 @@ cycle_scope(CommandBar* self, bool forward)
     std::vector<GroupResult> all = rank(
         self->state->query,
         self->state->tabs,
-        self->state->history,
-        self->state->bookmarks,
+        self->state->history ? *self->state->history : empty_candidates(),
+        self->state->bookmarks ? *self->state->bookmarks : empty_candidates(),
         self->state->actions,
         opts);
 
@@ -709,6 +716,7 @@ build_tabs_for_window(CommandBar* self, MainWindow* win)
             if (is_blank_url(uri)) {
                 c.subtitle = _("Start page");
             }
+            prepare_candidate(c);
             self->state->tabs.push_back(std::move(c));
             self->state->tab_targets[tag] = TabTarget{wid, tid};
             if (icon) {
@@ -729,6 +737,7 @@ build_base_actions(MainWindow* win)
         c.icon_name = icon;
         c.keywords = keywords;
         c.detail = detail;
+        prepare_candidate(c);
         return c;
     };
 
@@ -788,6 +797,7 @@ append_space_actions_async(CommandBar* self, MainWindow* win, guint64 generation
                         c.title = std::string(_("Open a new tab in ")) + space_label;
                         c.dot_color = orion::design::space_color_index(w.id.value);
                         c.keywords = std::string("space group ") + name;
+                        prepare_candidate(c);
                         self->state->actions.push_back(std::move(c));
                         added = true;
                     }
@@ -822,15 +832,18 @@ load_library_async(CommandBar* self, MainWindow* win, guint64 generation)
         if (!bar_obj) return;
         CommandBar* self = APP_COMMAND_BAR(bar_obj.get());
 
+        auto history_ptr = std::make_shared<const std::vector<Candidate>>(std::move(shared->history));
+        auto bookmarks_ptr = std::make_shared<const std::vector<Candidate>>(std::move(shared->bookmarks));
+
         self->state->library_cache.profile_id = profile_id;
         self->state->library_cache.loaded_at = std::chrono::steady_clock::now();
-        self->state->library_cache.history = shared->history;
-        self->state->library_cache.bookmarks = shared->bookmarks;
+        self->state->library_cache.history = history_ptr;
+        self->state->library_cache.bookmarks = bookmarks_ptr;
         self->state->library_cache.valid = true;
 
         if (!self->state->is_open || self->state->session_generation != generation) return;
-        self->state->history = shared->history;
-        self->state->bookmarks = shared->bookmarks;
+        self->state->history = std::move(history_ptr);
+        self->state->bookmarks = std::move(bookmarks_ptr);
         if (self->state->anim_tick_id != 0 && self->state->query.empty()) {
             self->state->pending_async_rebuild = true;
         } else {
@@ -879,6 +892,7 @@ load_library_async(CommandBar* self, MainWindow* win, guint64 generation)
                             c.title = b.name.empty() ? display_url(b.address) : b.name;
                             c.url = b.address;
                             c.subtitle = format_bookmark_location(b, folders);
+                            prepare_candidate(c);
                             shared->bookmarks.push_back(std::move(c));
                         }
                     }
@@ -1392,8 +1406,8 @@ command_bar_open(CommandBar* self, const std::string& initial_text, bool replace
         self->state->bookmarks = self->state->library_cache.bookmarks;
         fresh = (std::chrono::steady_clock::now() - self->state->library_cache.loaded_at) < k_library_max_age;
     } else {
-        self->state->history.clear();
-        self->state->bookmarks.clear();
+        self->state->history.reset();
+        self->state->bookmarks.reset();
     }
 
     self->state->setting_text = true;

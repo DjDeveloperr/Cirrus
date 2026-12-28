@@ -272,8 +272,12 @@ get_download_destination(orion::ProfileId id, std::string recommended_filename, 
 struct DownloadContextData {
     orion::DownloadId id = orion::DownloadId(0);
     bool has_failed = false;
-    int64_t current_size;
-    uint timeout_id;
+    int64_t current_size = 0;
+    int64_t last_persisted_size = -1;
+    orion::DownloadOperationState operation_state = orion::DownloadOperationState::downloading;
+    orion::DownloadOperationState last_persisted_state = orion::DownloadOperationState::downloading;
+    bool has_persisted_once = false;
+    uint timeout_id = 0;
 };
 
 static inline void
@@ -287,6 +291,16 @@ static int
 download_timer_callback(gpointer data)
 {
     auto& context_data = *static_cast<std::shared_ptr<DownloadContextData>*>(data);
+    if (context_data->has_persisted_once &&
+        context_data->current_size == context_data->last_persisted_size &&
+        context_data->operation_state == context_data->last_persisted_state)
+    {
+        return G_SOURCE_CONTINUE;
+    }
+    context_data->last_persisted_size = context_data->current_size;
+    context_data->last_persisted_state = context_data->operation_state;
+    context_data->has_persisted_once = true;
+
     orion::UpdateDownloadQuery query{};
     query.id = context_data->id;
     init_update_download_query_from_context_data(*context_data, query);
@@ -326,6 +340,9 @@ on_download_failed(WebKitDownload* download, GError* error, std::shared_ptr<Down
             query.operation_state = orion::DownloadOperationState::failed;
             break;
     }
+    (*data)->operation_state = query.operation_state;
+    (*data)->last_persisted_state = query.operation_state;
+    (*data)->has_persisted_once = true;
     global_core_api->update_downloads({query}, [](orion::Error err){ VERIFY_LOG(err); });
 }
 
@@ -341,7 +358,11 @@ on_download_finished(WebKitDownload* download, std::shared_ptr<DownloadContextDa
     {
         query.update_operation_state = true;
         query.operation_state = orion::DownloadOperationState::finished;
+        (*data)->operation_state = query.operation_state;
+        (*data)->last_persisted_state = query.operation_state;
     }
+    (*data)->last_persisted_size = (*data)->current_size;
+    (*data)->has_persisted_once = true;
     global_core_api->update_downloads({query}, [](orion::Error err){ VERIFY_LOG(err); });
 }
 
@@ -451,7 +472,7 @@ on_download_decide_destination(WebKitDownload* download, const gchar* suggested_
         data->has_failed = false;
 
 
-        data->timeout_id = g_timeout_add_full(G_PRIORITY_DEFAULT, 400, download_timer_callback, new decltype(data)(data),
+        data->timeout_id = g_timeout_add_seconds_full(G_PRIORITY_LOW, 1, download_timer_callback, new decltype(data)(data),
             [](gpointer data){ delete static_cast<std::shared_ptr<DownloadContextData>*>(data); });
         g_signal_connect_data(download_strong.get(), "failed", G_CALLBACK(on_download_failed), new decltype(data)(data),
             [](gpointer data, GClosure* closure){ delete static_cast<std::shared_ptr<DownloadContextData>*>(data); }, G_CONNECT_DEFAULT);
@@ -495,9 +516,14 @@ namespace {
     };
 
     struct ProrgressTimerCallbackData {
-        orion::DownloadId id;
-        size_t total_received;
-        size_t content_length;
+        orion::DownloadId id{};
+        size_t total_received = 0;
+        size_t content_length = 0;
+        size_t last_persisted_size = 0;
+        size_t last_persisted_total = 0;
+        orion::DownloadOperationState operation_state = orion::DownloadOperationState::downloading;
+        orion::DownloadOperationState last_persisted_state = orion::DownloadOperationState::downloading;
+        bool has_persisted_once = false;
     };
 }
 
@@ -517,8 +543,22 @@ static int
 download_progress_timer_callback(gpointer user_data)
 {
     auto* data = static_cast<std::shared_ptr<ProrgressTimerCallbackData>*>(user_data);
+    auto& d = **data;
+    const size_t total_size = std::max(d.content_length, d.total_received);
+    if (d.has_persisted_once &&
+        d.total_received == d.last_persisted_size &&
+        total_size == d.last_persisted_total &&
+        d.operation_state == d.last_persisted_state)
+    {
+        return G_SOURCE_CONTINUE;
+    }
+    d.last_persisted_size = d.total_received;
+    d.last_persisted_total = total_size;
+    d.last_persisted_state = d.operation_state;
+    d.has_persisted_once = true;
+
     orion::UpdateDownloadQuery query{};
-    prepare_update_download_query_with_progress(**data, query);
+    prepare_update_download_query_with_progress(d, query);
     global_core_api->update_downloads({query}, [](orion::Error err){ VERIFY_LOG(err); });
     return G_SOURCE_CONTINUE;
 }
@@ -531,7 +571,7 @@ on_backend_download_created_for_intercepted_download(orion::DownloadId download_
     std::shared_ptr<ProrgressTimerCallbackData> progress_data = std::make_shared<ProrgressTimerCallbackData>();
     progress_data->id = download_id;
 
-    guint timeout_id = g_timeout_add_full(G_PRIORITY_DEFAULT, 400, download_progress_timer_callback, new decltype(progress_data)(progress_data),
+    guint timeout_id = g_timeout_add_seconds_full(G_PRIORITY_LOW, 1, download_progress_timer_callback, new decltype(progress_data)(progress_data),
         [](gpointer data){ delete static_cast<std::shared_ptr<ProrgressTimerCallbackData>*>(data); });
 
     for(auto& header: headers)

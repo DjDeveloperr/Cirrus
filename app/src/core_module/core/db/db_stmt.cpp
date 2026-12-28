@@ -47,15 +47,31 @@ DbStmt::next(int* result_code, std::string* error_message)
     // May be NULL
     const char* sqlite_err_str = sqlite3_errstr(rc);
     
-    m_err = MAKE_ERROR(
-        ErrorCode::db_step,
-        "failed to execute sqlite step: %s (sqlite result code %d): %s:\n%s\n  -- args: %s",
-        sqlite_err_str,
-        rc,
-        errmsg,
-        m_sql.c_str(),
-        to_string(m_args).c_str()
-    );
+    char* expanded_sql = sqlite3_expanded_sql(m_stmt);
+    const char* err_sql = expanded_sql ? expanded_sql : m_sql.c_str();
+    if (!m_args.empty()) {
+        m_err = MAKE_ERROR(
+            ErrorCode::db_step,
+            "failed to execute sqlite step: %s (sqlite result code %d): %s:\n%s\n  -- args: %s",
+            sqlite_err_str,
+            rc,
+            errmsg,
+            err_sql,
+            to_string(m_args).c_str()
+        );
+    } else {
+        m_err = MAKE_ERROR(
+            ErrorCode::db_step,
+            "failed to execute sqlite step: %s (sqlite result code %d): %s:\n%s",
+            sqlite_err_str,
+            rc,
+            errmsg,
+            err_sql
+        );
+    }
+    if (expanded_sql) {
+        sqlite3_free(expanded_sql);
+    }
     
     return false;
 }
@@ -67,7 +83,7 @@ DbStmt::prepare(
 {
     m_db = db;
     m_sql = sql;
-    m_args = args;
+    m_col_name_to_index.clear();
     const char* tail = nullptr;
 
     int rc = sqlite3_prepare_v2(m_db->raw_db(), sql.c_str(), -1, &m_stmt, &tail);
@@ -139,15 +155,7 @@ DbStmt::prepare(
         }
     }
 
-    // Prepare result columns
-    int col_count = column_count();
-    for (int i = 0; i < col_count; ++i) {
-        const char* name = column_name(i);
-        if (name) {
-            m_col_name_to_index[name] = i;
-        }
-    }
-
+    // Result column name map is populated lazily in index_of_column().
     SUCCEED();
 }
 
@@ -345,6 +353,17 @@ DbStmt::variant(const std::string& col_name) const
 int
 DbStmt::index_of_column(const std::string& col_name) const
 {
+    if (m_col_name_to_index.empty() && m_stmt) {
+        auto& map = const_cast<std::unordered_map<std::string, int>&>(m_col_name_to_index);
+        const int col_count = column_count();
+        map.reserve(static_cast<size_t>(col_count));
+        for (int i = 0; i < col_count; ++i) {
+            const char* name = column_name(i);
+            if (name) {
+                map[name] = i;
+            }
+        }
+    }
     auto it = m_col_name_to_index.find(col_name);
     if (it == m_col_name_to_index.end()) {
         return -1;

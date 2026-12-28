@@ -353,6 +353,16 @@ WebNavigationV2Impl::notify_navigation_event(
     if(tab_id <= 0) {
         return;
     }
+    auto world = m_profile_world.lock();
+    auto* runtime = world ? world->runtime() : nullptr;
+    if(!runtime) {
+        return;
+    }
+    const auto extensions = runtime->get_extensions();
+    if(!extensions || extensions->empty()) {
+        return;
+    }
+
     auto& tab_frames = m_frames[tab_id];
     if(phase == WebExtensionNavigationPhase::before_navigate && frame_id == 0) {
         tab_frames.clear();
@@ -368,14 +378,16 @@ WebNavigationV2Impl::notify_navigation_event(
     }
     fs.error_occurred = (phase == WebExtensionNavigationPhase::error_occurred);
 
-    auto world = m_profile_world.lock();
-    auto* runtime = world ? world->runtime() : nullptr;
+    const auto has_listeners = [](auto& event) {
+        return event.count_if([](orion::bridge::WebViewBridge&) { return true; }) > 0;
+    };
     const double ts = now_timestamp_ms();
     const std::string effective_url = !url.empty() ? url : fs.url;
     const std::string frame_type = frame_id == 0 ? "outermost_frame" : "sub_frame";
 
     switch(phase) {
     case WebExtensionNavigationPhase::before_navigate: {
+        if(!has_listeners(onBeforeNavigate)) break;
         v2::WebNavigationEventDetailsStorage details;
         details.tabId = static_cast<int>(tab_id);
         details.url = effective_url;
@@ -390,6 +402,7 @@ WebNavigationV2Impl::notify_navigation_event(
         break;
     }
     case WebExtensionNavigationPhase::committed: {
+        if(!has_listeners(onCommitted)) break;
         v2::WebNavigationCommittedDetailsStorage details;
         details.tabId = static_cast<int>(tab_id);
         details.url = effective_url;
@@ -406,6 +419,7 @@ WebNavigationV2Impl::notify_navigation_event(
         break;
     }
     case WebExtensionNavigationPhase::dom_content_loaded: {
+        if(!has_listeners(onDOMContentLoaded)) break;
         v2::WebNavigationEventDetailsStorage details;
         details.tabId = static_cast<int>(tab_id);
         details.url = effective_url;
@@ -420,6 +434,7 @@ WebNavigationV2Impl::notify_navigation_event(
         break;
     }
     case WebExtensionNavigationPhase::completed: {
+        if(!has_listeners(onCompleted)) break;
         v2::WebNavigationEventDetailsStorage details;
         details.tabId = static_cast<int>(tab_id);
         details.url = effective_url;
@@ -434,6 +449,7 @@ WebNavigationV2Impl::notify_navigation_event(
         break;
     }
     case WebExtensionNavigationPhase::error_occurred: {
+        if(!has_listeners(onErrorOccurred)) break;
         v2::WebNavigationErrorDetailsStorage details;
         details.tabId = static_cast<int>(tab_id);
         details.url = effective_url;

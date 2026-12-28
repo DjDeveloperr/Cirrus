@@ -68,6 +68,10 @@ wrap_in_section_card(GtkBox* host, GtkWidget* child)
     g_object_unref(child);
 }
 
+static void stop_totp_timer(EditPasswordDialog* self);
+static void update_totp_timer_state(EditPasswordDialog* self);
+static void refresh_labels(EditPasswordDialog* self);
+
 static void
 on_edit_password_dialog_map(GtkWidget*, gpointer user_data)
 {
@@ -75,6 +79,20 @@ on_edit_password_dialog_map(GtkWidget*, gpointer user_data)
     if (self->chrome_card) {
         cirrus_glass_card_animate_entrance(CIRRUS_GLASS_CARD(self->chrome_card));
     }
+    refresh_labels(self);
+    update_totp_timer_state(self);
+}
+
+static void
+on_edit_password_dialog_unmap(GtkWidget*, gpointer user_data)
+{
+    stop_totp_timer(APP_EDIT_PASSWORD_DIALOG(user_data));
+}
+
+static void
+on_edit_password_dialog_closed(AdwDialog* dialog, gpointer)
+{
+    stop_totp_timer(APP_EDIT_PASSWORD_DIALOG(dialog));
 }
 
 AdwDialog*
@@ -146,6 +164,7 @@ refresh_visibility(EditPasswordDialog* self)
     set_visible(GTK_WIDGET(self->verification_code_box1), is_key_setup);
     set_visible(GTK_WIDGET(self->verification_code_box2), is_key_setup);
     set_visible(GTK_WIDGET(self->delete_box), is_key_setup);
+    update_totp_timer_state(self);
     gtk_widget_queue_resize(GTK_WIDGET(self->sheet_body));
     if (self->chrome_card) {
         gtk_widget_queue_resize(self->chrome_card);
@@ -178,6 +197,7 @@ void edit_password_dialog_set_password(EditPasswordDialog* dialog, const char* p
 void edit_password_dialog_set_verification_key(EditPasswordDialog* dialog, const char* verification_key)
 {
     g_string_assign(dialog->verification_key, verification_key);
+    update_totp_timer_state(dialog);
 }
 
 void edit_password_dialog_set_verification_code(EditPasswordDialog* dialog, const char* verification_code)
@@ -328,21 +348,40 @@ on_timer(gpointer user_data)
 {
     EditPasswordDialog* self = APP_EDIT_PASSWORD_DIALOG(user_data);
 
-    bool is_key_setup = (self->verification_key->len > 0);
-    uint64_t valid_seconds = 30 - (time(NULL) % 30);
-
-    orion::log_debug("edit_password_dialog: timer fired to refresh TOTP code: is_key_setup=%d valid_seconds=%d",
-        is_key_setup, valid_seconds
-    );
-
-    if (!is_key_setup) {
-        return G_SOURCE_CONTINUE; // continue the timer
+    const bool is_key_setup = (self->verification_key && self->verification_key->len > 0);
+    if (!is_key_setup || !gtk_widget_get_mapped(GTK_WIDGET(self))) {
+        self->timer_id = 0;
+        return G_SOURCE_REMOVE;
     }
 
     // do not refresh editables here, it would mess with for example text selection in GtkEntry
     refresh_labels(self);
 
     return G_SOURCE_CONTINUE; // continue the timer
+}
+
+static void
+stop_totp_timer(EditPasswordDialog* self)
+{
+    if (self && self->timer_id != 0) {
+        g_source_remove(self->timer_id);
+        self->timer_id = 0;
+    }
+}
+
+static void
+update_totp_timer_state(EditPasswordDialog* self)
+{
+    if (!self) {
+        return;
+    }
+    const bool is_key_setup = (self->verification_key && self->verification_key->len > 0);
+    const bool should_run = is_key_setup && gtk_widget_get_mapped(GTK_WIDGET(self));
+    if (should_run && self->timer_id == 0) {
+        self->timer_id = g_timeout_add_seconds(1, on_timer, self);
+    } else if (!should_run) {
+        stop_totp_timer(self);
+    }
 }
 
 static void
@@ -358,16 +397,13 @@ edit_password_dialog_finalize(GObject* object)
 {
     EditPasswordDialog* self = APP_EDIT_PASSWORD_DIALOG(object);
 
+    stop_totp_timer(self);
+
     g_string_free(self->url, TRUE);
     g_string_free(self->username, TRUE);
     g_string_free(self->password, TRUE);
     g_string_free(self->verification_key, TRUE);
     g_string_free(self->verification_code, TRUE);
-
-    if (self->timer_id) {
-        g_source_remove(self->timer_id);
-        self->timer_id = 0;
-    }
 
     std::destroy_at(&self->id);
 
@@ -425,16 +461,14 @@ edit_password_dialog_init(EditPasswordDialog* self)
     g_object_unref(body);
     adw_dialog_set_child(ADW_DIALOG(self), self->chrome_card);
 
+    self->timer_id = 0;
     g_signal_connect(self, "map", G_CALLBACK(on_edit_password_dialog_map), self);
+    g_signal_connect(self, "unmap", G_CALLBACK(on_edit_password_dialog_unmap), self);
+    g_signal_connect(self, "closed", G_CALLBACK(on_edit_password_dialog_closed), nullptr);
     g_signal_connect(self, "realize", G_CALLBACK(edit_password_dialog_realize), NULL);
     g_signal_connect(self->username_entry, "changed", G_CALLBACK(on_entry_changed), self);
     g_signal_connect(self->password_entry, "changed", G_CALLBACK(on_entry_changed), self);
     g_signal_connect(self->verification_key_entry, "changed", G_CALLBACK(on_entry_changed), self);
-
-    self->timer_id = g_timeout_add_seconds(1, on_timer, self);
-
-    // trigger the timer manually because the first timed call will trigger after 1 second
-    on_timer(self);
 }
 
 static void

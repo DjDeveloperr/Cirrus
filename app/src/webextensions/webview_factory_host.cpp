@@ -3089,6 +3089,52 @@ cached_power_features()
     return features;
 }
 
+struct CachedForegroundFeatures {
+    WebKitFeature* hidden_page_dom_timer_throttling = nullptr;
+    WebKitFeature* drop_near_suspended_assertion = nullptr;
+    WebKitFeature* allow_webgl_in_workers = nullptr;
+    WebKitFeature* canvas_color_space = nullptr;
+    WebKitFeature* support_hdr_display = nullptr;
+    WebKitFeature* support_hdr_compositor_tonemapping = nullptr;
+    WebKitFeature* allow_media_hw_fallback = nullptr;
+};
+
+const CachedForegroundFeatures&
+cached_foreground_features()
+{
+    static const CachedForegroundFeatures features = [] {
+        CachedForegroundFeatures result{};
+        if (WebKitFeatureList* list = webkit_settings_get_all_features()) {
+            const gsize count = webkit_feature_list_get_length(list);
+            for (gsize i = 0; i < count; ++i) {
+                WebKitFeature* feat = webkit_feature_list_get(list, i);
+                if (!feat) {
+                    continue;
+                }
+                const char* id = webkit_feature_get_identifier(feat);
+                if (g_strcmp0(id, "HiddenPageDOMTimerThrottlingAutoIncreases") == 0) {
+                    result.hidden_page_dom_timer_throttling = webkit_feature_ref(feat);
+                } else if (g_strcmp0(id, "ShouldDropNearSuspendedAssertionAfterDelay") == 0) {
+                    result.drop_near_suspended_assertion = webkit_feature_ref(feat);
+                } else if (g_strcmp0(id, "AllowWebGLInWorkers") == 0) {
+                    result.allow_webgl_in_workers = webkit_feature_ref(feat);
+                } else if (g_strcmp0(id, "CanvasColorSpace") == 0) {
+                    result.canvas_color_space = webkit_feature_ref(feat);
+                } else if (g_strcmp0(id, "SupportHDRDisplay") == 0) {
+                    result.support_hdr_display = webkit_feature_ref(feat);
+                } else if (g_strcmp0(id, "SupportHDRCompositorTonemapping") == 0) {
+                    result.support_hdr_compositor_tonemapping = webkit_feature_ref(feat);
+                } else if (g_strcmp0(id, "AllowMediaContentTypesRequiringHardwareSupportAsFallback") == 0) {
+                    result.allow_media_hw_fallback = webkit_feature_ref(feat);
+                }
+            }
+            webkit_feature_list_unref(list);
+        }
+        return result;
+    }();
+    return features;
+}
+
 void
 apply_power_state_to_settings(WebKitSettings* settings, const cirrus::power::PowerState& state)
 {
@@ -3432,37 +3478,29 @@ WebExtensionWebViewFactoryImpl::sync_web_view_common(WebViewRef related_view, bo
     webkit_settings_set_monospace_font_family(settings, monospace_font.c_str());
 
     if (!is_background_view) {
-        if (WebKitFeatureList* features = webkit_settings_get_all_features()) {
-            const gsize feature_count = webkit_feature_list_get_length(features);
-            auto set_feature = [&](const char* id, gboolean enabled) {
-                for (gsize i = 0; i < feature_count; ++i) {
-                    WebKitFeature* feat = webkit_feature_list_get(features, i);
-                    if (feat && g_strcmp0(webkit_feature_get_identifier(feat), id) == 0) {
-                        webkit_settings_set_feature_enabled(settings, feat, enabled);
-                        break;
-                    }
-                }
-            };
-
-            // Always-on WebKitGTK 2.54.3 power features: progressive background DOM timer
-            // throttling and dropping near-suspended process assertions after grace delay.
-            set_feature("HiddenPageDOMTimerThrottlingAutoIncreases", TRUE);
-            set_feature("ShouldDropNearSuspendedAssertionAfterDelay", TRUE);
-            // Enable off-main-thread WebGL and Display P3 wide-gamut 2D Canvas.
-            set_feature("AllowWebGLInWorkers", TRUE);
-            set_feature("CanvasColorSpace", TRUE);
-
-            // Apple Silicon Linux hardware features (Liquid Retina XDR HDR + AVD HW codec path):
-            const auto& apple = cirrus::apple_silicon::detect_profile();
-            if (apple.is_apple_silicon) {
-                if (apple.has_apple_dcp) {
-                    set_feature("SupportHDRDisplay", TRUE);
-                    set_feature("SupportHDRCompositorTonemapping", TRUE);
-                }
-                set_feature("AllowMediaContentTypesRequiringHardwareSupportAsFallback", TRUE);
+        const auto& feats = cached_foreground_features();
+        auto enable_feature = [&](WebKitFeature* feat) {
+            if (feat) {
+                webkit_settings_set_feature_enabled(settings, feat, TRUE);
             }
+        };
 
-            webkit_feature_list_unref(features);
+        // Always-on WebKitGTK 2.54.3 power features: progressive background DOM timer
+        // throttling and dropping near-suspended process assertions after grace delay.
+        enable_feature(feats.hidden_page_dom_timer_throttling);
+        enable_feature(feats.drop_near_suspended_assertion);
+        // Enable off-main-thread WebGL and Display P3 wide-gamut 2D Canvas.
+        enable_feature(feats.allow_webgl_in_workers);
+        enable_feature(feats.canvas_color_space);
+
+        // Apple Silicon Linux hardware features (Liquid Retina XDR HDR + AVD HW codec path):
+        const auto& apple = cirrus::apple_silicon::detect_profile();
+        if (apple.is_apple_silicon) {
+            if (apple.has_apple_dcp) {
+                enable_feature(feats.support_hdr_display);
+                enable_feature(feats.support_hdr_compositor_tonemapping);
+            }
+            enable_feature(feats.allow_media_hw_fallback);
         }
 
         // Apply dynamic power-state features (60fps cap, low-power WebGL, visibility video

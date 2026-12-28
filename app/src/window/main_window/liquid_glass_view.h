@@ -50,6 +50,29 @@ void orion_liquid_glass_append_card(
     float opacity,
     gboolean dark);
 
+// Pre-renders a 0.25x downscaled blurred backdrop texture of bg_node covering
+// [0, 0, viewport_w, viewport_h] for zero-blur-pass reuse across frames while a
+// dialog or CommandBar is open. Caller owns the returned GdkTexture (or NULL).
+GdkTexture* orion_liquid_glass_render_card_backdrop(
+    GskRenderer* renderer,
+    GskRenderNode* bg_node,
+    float viewport_w,
+    float viewport_h,
+    gboolean dark);
+
+// Renders a macOS Tahoe Liquid Glass card sampling cached_blur_tex when non-NULL,
+// falling back to live 0.25x downscaled blur of bg_node otherwise.
+void orion_liquid_glass_append_card_with_backdrop(
+    GtkSnapshot* snapshot,
+    GskRenderNode* bg_node,
+    GdkTexture* cached_blur_tex,
+    float viewport_w,
+    float viewport_h,
+    const graphene_rect_t* rect,
+    float radius,
+    float opacity,
+    gboolean dark);
+
 typedef enum {
     ORION_SIDEBAR_MATERIAL_DESKTOP_GLASS = 0,
     ORION_SIDEBAR_MATERIAL_CONTENT_GLASS = 1,
@@ -65,5 +88,6 @@ GtkWidget* orion_wallpaper_glass_get_child(OrionWallpaperGlass* self);
 void orion_wallpaper_glass_set_material(OrionWallpaperGlass* self, OrionSidebarMaterial material);
 OrionSidebarMaterial orion_wallpaper_glass_get_material(OrionWallpaperGlass* self);
 void orion_wallpaper_glass_set_content_source(OrionWallpaperGlass* self, GtkWidget* content_source);
+void orion_wallpaper_glass_invalidate_content_reflection(OrionWallpaperGlass* self);
 
 G_END_DECLS

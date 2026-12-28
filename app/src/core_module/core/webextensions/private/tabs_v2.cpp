@@ -321,6 +321,9 @@ TabsV2Impl::on_core_tabs_change(const orion::TabsChange& change)
             m_tab_window_map.erase(it);
         }
         m_tab_status_map.erase(deleted_id.value);
+        static_cast<WebNavigationV2Impl*>(
+            static_cast<WebExtensionsRuntimeImpl*>(world->runtime()))
+            ->remove_tab(deleted_id.value);
         v2::TabsRemovedInfoStorage removed_info;
         removed_info.windowId = window_id;
         removed_info.isWindowClosing = false;
@@ -370,8 +373,18 @@ TabsV2Impl::notify_tab_updated(
     const std::optional<std::string>& title)
 {
     if(tab_id <= 0) return;
+    auto world = m_profile_world.lock();
+    auto* runtime = world ? world->runtime() : nullptr;
+    if(!runtime) return;
+    const auto extensions = runtime->get_extensions();
+    if(!extensions || extensions->empty()) {
+        return;
+    }
     if(status) {
         m_tab_status_map[tab_id] = *status;
+    }
+    if(onUpdated.count_if([](orion::bridge::WebViewBridge&) { return true; }) == 0) {
+        return;
     }
     notify_tab_updated_async(m_profile_world, tab_id, status, url, title);
 }

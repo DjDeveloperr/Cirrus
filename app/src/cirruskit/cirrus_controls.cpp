@@ -174,7 +174,10 @@ cirrus_glass_card_snapshot(GtkWidget* widget, GtkSnapshot* snapshot)
 
     const graphene_rect_t rect = GRAPHENE_RECT_INIT(0.0f, 0.0f, w, h);
     const float effective_radius = compositor_popover_glass ? 14.0f : self->corner_radius;
-    if (self->backdrop_owned) {
+    GtkRoot* root = gtk_widget_get_root(widget);
+    const bool hc_mode =
+        root && GTK_IS_WIDGET(root) && gtk_widget_has_css_class(GTK_WIDGET(root), "orion-hc");
+    if (self->backdrop_owned && !hc_mode) {
         // Parent compositor (e.g. MainWindow's live GPU Liquid Glass card) already draws the
         // frosted backdrop blur, matte smoked tint, ambient shadow, and directional specular rim
         // in lockstep with the card transform. Skip painting a duplicate surface and let the
@@ -2122,6 +2125,9 @@ cirrus_sheet_chrome_new(
     AdwDialog* host_dialog)
 {
     GtkWidget* card = cirrus_glass_card_new(CK_CARD_SHEET, 16.0f);
+    if (host_dialog != nullptr) {
+        cirrus_glass_card_set_backdrop_owned(CIRRUS_GLASS_CARD(card), TRUE);
+    }
     if (content_width > 0) {
         const int scaled_w = std::min(ui_scale_px(content_width), ui_scale_px(880));
         gtk_widget_set_size_request(card, scaled_w, -1);

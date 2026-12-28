@@ -372,8 +372,8 @@ dimming {
   margin: 0 4px;
   padding: 0 6px;
   transition-property: outline, outline-width, outline-offset, outline-color;
-  transition-duration: 300ms;
-  animation-timing-function: ease-in-out;
+  transition-duration: 120ms;
+  transition-timing-function: ease-in-out;
   outline: 0 solid transparent;
   outline-offset: 4px;
 }
@@ -2996,7 +2996,7 @@ list.orion-omnibox-list > row.orion-omnibox-row:selected .orion-omnibox-badge {
   border: none;
   box-shadow: none;
   color: var(--orion-text-primary);
-  transition: background-color 100ms ease-out, box-shadow 100ms ease-out;
+  transition: background-color 100ms ease-out;
 }
 
 #main-window.orion-dark #header-bar-box #address-entry,
@@ -3393,7 +3393,7 @@ list.orion-omnibox-list > row.orion-omnibox-row:selected .orion-omnibox-badge {
   box-shadow: none;
   font-size: 14px;
   color: var(--orion-text-secondary);
-  transition: background-color 90ms ease-out, color 90ms ease-out, box-shadow 90ms ease-out;
+  transition: background-color 90ms ease-out, color 90ms ease-out;
 }
 
 #main-window.orion-sidebar-layout #sidebar .navigation-sidebar > row:hover:not(:selected),
@@ -3618,7 +3618,7 @@ button.sp-wallpaper-swatch {
   background-color: transparent;
   background-image: none;
   box-shadow: 0 1px 3px rgba(0, 0, 0, 0.10);
-  transition: border-color 110ms ease-out, box-shadow 110ms ease-out;
+  transition: border-color 110ms ease-out;
 }
 button.sp-wallpaper-swatch:hover {
   border-color: rgba(0, 0, 0, 0.36);
@@ -3671,7 +3671,7 @@ button.sp-wallpaper-swatch.sp-swatch-selected {
   background-color: rgba(255, 255, 255, 0.80);
   border: 1px solid rgba(0, 0, 0, 0.10);
   box-shadow: 0 4px 18px rgba(0, 0, 0, 0.08), inset 0 1px 0 rgba(255, 255, 255, 0.88);
-  transition: background-color 110ms ease-out, border-color 110ms ease-out, box-shadow 110ms ease-out;
+  transition: background-color 110ms ease-out, border-color 110ms ease-out;
 }
 
 #main-window.orion-dark #search-recommendations .sp-search-bar {
@@ -4753,7 +4753,7 @@ popover.menu separator,
   padding: 0 7px;
   border-radius: 7px;
   font-size: 13px;
-  transition: background-color 90ms ease-out, color 90ms ease-out, box-shadow 90ms ease-out;
+  transition: background-color 90ms ease-out, color 90ms ease-out;
 }
 
 #tabs-list-view.orion-animated-tab-list > row:hover:not(:selected) .orion-tab-row-inner {
@@ -4777,7 +4777,7 @@ popover.menu separator,
   box-shadow: none;
   font-size: 13px;
   color: var(--orion-text-secondary);
-  transition: background-color 90ms ease-out, color 90ms ease-out, box-shadow 90ms ease-out;
+  transition: background-color 90ms ease-out, color 90ms ease-out;
 }
 
 #main-window.orion-sidebar-layout #sidebar #tabs-list-view.orion-animated-tab-list > row:hover:not(:selected) .orion-tab-row-inner,
@@ -5224,7 +5224,7 @@ dialog.cirrus-sheet-host.bottom-sheet bottom-sheet > sheet {
   background-color: #ffffff;
   background-image: none;
   box-shadow: 0 1px 1px rgba(0, 0, 0, 0.05);
-  transition: background-color 110ms ease-out, border-color 110ms ease-out, box-shadow 110ms ease-out;
+  transition: background-color 110ms ease-out, border-color 110ms ease-out;
 }
 
 .cirrus-settings-dialog checkbutton > radio,
@@ -5656,7 +5656,8 @@ popover.cirrus-popover,
 
 popover.cirrus-popover > contents,
 #main-window popover.cirrus-popover > contents,
-#main-window:not(.orion-compositor-glass) popover.cirrus-popover > contents {
+#main-window:not(.orion-compositor-glass) popover.cirrus-popover > contents,
+#main-window:not(.orion-dark):not(.orion-compositor-glass) popover.cirrus-popover > contents {
   background: transparent;
   background-color: transparent;
   background-image: none;
@@ -5664,15 +5665,7 @@ popover.cirrus-popover > contents,
   outline: none;
   padding: 0;
   border-radius: 16px;
-  box-shadow:
-    0 18px 42px rgba(0, 0, 0, 0.44),
-    0 3px 10px rgba(0, 0, 0, 0.24);
-}
-
-#main-window:not(.orion-dark):not(.orion-compositor-glass) popover.cirrus-popover > contents {
-  box-shadow:
-    0 14px 34px rgba(0, 0, 0, 0.16),
-    0 2px 8px rgba(0, 0, 0, 0.08);
+  box-shadow: none;
 }
 
 #main-window.orion-compositor-glass popover.cirrus-popover > contents,

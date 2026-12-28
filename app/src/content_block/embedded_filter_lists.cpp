@@ -918,7 +918,7 @@ normalize_filter_list_version(std::string s)
     //   26 December 2025
     //   20260730
     std::smatch match{};
-    std::regex re(R"((\d+) ([a-zA-Z]+) (\d{4}))");
+    static const std::regex re(R"((\d+) ([a-zA-Z]+) (\d{4}))");
     if (!std::regex_match(s, match, re)) {
         return s;
     }
@@ -982,9 +982,11 @@ filter_list_should_update(
     }
 
     const auto version_to_unix = [](const std::string& version) -> int64_t {
+        static const std::regex date_re(R"((\d{4})-(\d{2})-(\d{2}))");
+        static const std::regex unix_re(R"(\d{10})");
         std::smatch match{};
 
-        if (std::regex_match(version, match, std::regex(R"((\d{4})-(\d{2})-(\d{2}))"))) {
+        if (std::regex_match(version, match, date_re)) {
             const std::chrono::year_month_day date{
                 std::chrono::year{std::stoi(match[1].str())},
                 std::chrono::month{static_cast<unsigned int>(std::stoul(match[2].str()))},
@@ -996,7 +998,7 @@ filter_list_should_update(
                 std::chrono::sys_days{date}.time_since_epoch()).count();
         }
 
-        if (std::regex_match(version, std::regex(R"(\d{10})"))) {
+        if (std::regex_match(version, unix_re)) {
             return std::stoll(version);
         }
 
@@ -1190,7 +1192,6 @@ reload_webview_filters_using_website_setting(WebViewFactory* webview_factory, We
         if (GPOINTER_TO_INT(g_object_get_data(G_OBJECT(webview), "cirrus-cb-attached-state")) == target_state) {
             return;
         }
-        g_object_set_data(G_OBJECT(webview), "cirrus-cb-attached-state", GINT_TO_POINTER(target_state));
         reload_webview_filters_using_setting_value_with_cb(webview_factory, webview, enable_content_blockers, nullptr);
     });
 }

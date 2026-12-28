@@ -1,9 +1,29 @@
+#include <algorithm>
+#include <cmath>
+#include <optional>
 #include <core/webextensions/private/alarms.h>
 #include <core/webextensions/runtime_impl.h>
 #include <common/src/dispatch.h>
 #include <common/src/cast.h>
 
 namespace WebExtensions {
+
+namespace {
+// Enforce Chrome MV3-compatible minimum repeating period (30 s = 0.5 min) and a
+// 1000 ms hard floor on alarm scheduling so extensions cannot spin 0 ms timers.
+constexpr double kMinRepeatingPeriodMinutes = 0.5;
+constexpr double kMinAlarmDelayMs = 1000.0;
+constexpr double kMaxAlarmDelayMs = 1e15;
+
+double
+clamp_repeating_period_minutes(double period_minutes)
+{
+    if (!std::isfinite(period_minutes)) {
+        return kMinRepeatingPeriodMinutes;
+    }
+    return std::max(period_minutes, kMinRepeatingPeriodMinutes);
+}
+} // namespace
 
 void
 AlarmsImpl::set_profile_world(
@@ -49,15 +69,24 @@ AlarmsImpl::create(
     }
 
     updateNowTime();
+    const double now_ms = static_cast<double>(m_now.count());
+    const std::optional<double> clamped_period = alarm_info.periodInMinutes
+        ? std::optional<double>(clamp_repeating_period_minutes(*alarm_info.periodInMinutes))
+        : std::nullopt;
+
     double scheduled_time = 0;
     if(alarm_info.when) {
-        scheduled_time = *alarm_info.when;
+        const double when_ms = std::isfinite(*alarm_info.when) ? *alarm_info.when : now_ms;
+        scheduled_time = std::max(when_ms, now_ms + kMinAlarmDelayMs);
     }
     else if(alarm_info.delayInMinutes) {
-        scheduled_time = m_now.count() + *alarm_info.delayInMinutes * 60.0 * 1000.0;
+        const double delay_ms = std::isfinite(*alarm_info.delayInMinutes)
+            ? (*alarm_info.delayInMinutes * 60.0 * 1000.0)
+            : 0.0;
+        scheduled_time = now_ms + std::max(delay_ms, kMinAlarmDelayMs);
     }
-    else if(alarm_info.periodInMinutes) {
-        scheduled_time = m_now.count() + *alarm_info.periodInMinutes * 60.0 * 1000.0;
+    else if(clamped_period) {
+        scheduled_time = now_ms + std::max(*clamped_period * 60.0 * 1000.0, kMinAlarmDelayMs);
     }
     else {
         promise.reject("AlarmCreateInfo requires when, delayInMinutes, or periodInMinutes");
@@ -71,8 +100,8 @@ AlarmsImpl::create(
     alarm.extension_id = extension_id;
     alarm.name = alarm_name;
     alarm.scheduledTime = scheduled_time;
-    if(alarm_info.periodInMinutes) {
-        alarm.periodInMinutes = *alarm_info.periodInMinutes;
+    if(clamped_period) {
+        alarm.periodInMinutes = *clamped_period;
     }
     alarm.persistAcrossSessions = alarm_info.persistAcrossSessions
         ? *alarm_info.persistAcrossSessions
@@ -120,7 +149,10 @@ AlarmsImpl::triggerAlarm(const std::shared_ptr<AlarmImpl>& alarm)
         const v2::Alarm alarm_view = v2::from_storage(*alarm);
         onAlarm.notify_extension(alarm->extension_id, alarm_view);
         if(alarm->periodInMinutes) {
-            alarm->scheduledTime = m_now.count() + *alarm->periodInMinutes * 60.0 * 1000.0;
+            const double period_min = clamp_repeating_period_minutes(*alarm->periodInMinutes);
+            alarm->periodInMinutes = period_min;
+            alarm->scheduledTime = static_cast<double>(m_now.count()) +
+                std::max(period_min * 60.0 * 1000.0, kMinAlarmDelayMs);
         }
         else {
             alarm->valid = false;
@@ -165,8 +197,11 @@ AlarmsImpl::scheduleTimer()
     if(!earliestAlarm || earliestAlarm->scheduled) {
         return;
     }
-    double waitFor = earliestAlarm->scheduledTime - m_now.count();
-    waitFor = std::max(0.0, waitFor);
+    double waitFor = earliestAlarm->scheduledTime - static_cast<double>(m_now.count());
+    waitFor = std::clamp(
+        std::isfinite(waitFor) ? waitFor : kMinAlarmDelayMs,
+        kMinAlarmDelayMs,
+        kMaxAlarmDelayMs);
     earliestAlarm->scheduled = true;
     std::weak_ptr<AlarmImpl> hint = earliestAlarm;
     auto profile_world = m_profile_world;

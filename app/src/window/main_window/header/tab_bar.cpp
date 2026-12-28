@@ -976,72 +976,65 @@ tab_bar_snapshot(GtkWidget* widget, GtkSnapshot* snapshot)
             break;
         }
     }
+    GtkAdjustment* adjustment = gtk_scrolled_window_get_hadjustment(tab_bar->unpinned_tabs_scrolled_window);
+    const double val = adjustment ? gtk_adjustment_get_value(adjustment) : 0.0;
+    const double lower = adjustment ? gtk_adjustment_get_lower(adjustment) : 0.0;
+    const double upper = adjustment ? gtk_adjustment_get_upper(adjustment) : 0.0;
+    const double page_size = adjustment ? gtk_adjustment_get_page_size(adjustment) : 0.0;
+
+    const bool fade_left = (val > lower + 0.5);
+    const bool fade_right = (val < upper - page_size - 0.5);
+
+    if (!fade_left && !fade_right)
+    {
+        gtk_widget_snapshot_child(widget, GTK_WIDGET(tab_bar->unpinned_tabs_scrolled_window), snapshot);
+        return;
+    }
+
     if(gtk_widget_compute_bounds(widget, GTK_WIDGET(tab_bar->unpinned_tabs_scrolled_window), &bounds))
     {
         //NOTE: these are calculated manually because the box based nature of this widget class causes compute bounds to fail
         bounds.origin = next_origin;
-        bounds.size.width = gtk_widget_get_width(GTK_WIDGET(tab_bar->unpinned_tabs_scrolled_window));
-        GskColorStop stops_right[] = {
-            { 0.00f, { 1, 0, 0, 1 } },
-            //{ 0.95f, { 1, 1, 1, 1 } },
-            { 0.965f, { 1, 0, 0, 1 } },
-            { 1.00f, { 1, 0, 0, 0 } },
-        };
-        GskColorStop stops_left[] = {
-            { 0.00f, { 1, 0, 0, 0 } },
-            { 0.035f, { 1, 0, 0, 1 } },
-            //{ 0.05f, { 1, 1, 1, 1 } },
-            { 1.00f, { 1, 0, 0, 1 } },
-        };
-        GdkRGBA opaque = { 1, 1, 1, 1 };
+        bounds.size.width = static_cast<float>(gtk_widget_get_width(GTK_WIDGET(tab_bar->unpinned_tabs_scrolled_window)));
 
-
-        graphene_point_t start{bounds.origin.x, bounds.origin.y + bounds.size.height/2}, end{bounds.origin.x + bounds.size.width, bounds.origin.y + bounds.size.height/2};
-        GskRenderNode *mask_right, *mask_left;
-        
-        GtkAdjustment* adjustment = gtk_scrolled_window_get_hadjustment(tab_bar->unpinned_tabs_scrolled_window);
-        if((gtk_adjustment_get_upper(adjustment)-gtk_adjustment_get_page_size(adjustment)) != gtk_adjustment_get_value(adjustment))
+        GskColorStop stops[4];
+        gsize n_stops = 0;
+        if (fade_left && fade_right)
         {
-            mask_right = gsk_linear_gradient_node_new(&bounds, &start, &end, stops_right, 3);
+            stops[0] = { 0.00f,  { 1.0f, 1.0f, 1.0f, 0.0f } };
+            stops[1] = { 0.035f, { 1.0f, 1.0f, 1.0f, 1.0f } };
+            stops[2] = { 0.965f, { 1.0f, 1.0f, 1.0f, 1.0f } };
+            stops[3] = { 1.00f,  { 1.0f, 1.0f, 1.0f, 0.0f } };
+            n_stops = 4;
+        }
+        else if (fade_left)
+        {
+            stops[0] = { 0.00f,  { 1.0f, 1.0f, 1.0f, 0.0f } };
+            stops[1] = { 0.035f, { 1.0f, 1.0f, 1.0f, 1.0f } };
+            stops[2] = { 1.00f,  { 1.0f, 1.0f, 1.0f, 1.0f } };
+            n_stops = 3;
         }
         else
         {
-            mask_right = gsk_color_node_new(&opaque, &bounds);
+            stops[0] = { 0.00f,  { 1.0f, 1.0f, 1.0f, 1.0f } };
+            stops[1] = { 0.965f, { 1.0f, 1.0f, 1.0f, 1.0f } };
+            stops[2] = { 1.00f,  { 1.0f, 1.0f, 1.0f, 0.0f } };
+            n_stops = 3;
         }
-        defer([mask_right]{ gsk_render_node_unref(mask_right); });
-        
-        if(gtk_adjustment_get_lower(adjustment) != gtk_adjustment_get_value(adjustment))
-        {
-            mask_left = gsk_linear_gradient_node_new(&bounds, &start, &end, stops_left, 3);
-        }
-        else
-        {
-            mask_left = gsk_color_node_new(&opaque, &bounds);
-        }
-        defer([mask_left]{ gsk_render_node_unref(mask_left); });
 
-        //NOTE: structured like this to better show the stucture of what gtk_snapshot_pop corresponds to what
-        gtk_snapshot_save(snapshot);
+        const float mid_y = bounds.origin.y + bounds.size.height * 0.5f;
+        const graphene_point_t start = GRAPHENE_POINT_INIT(bounds.origin.x, mid_y);
+        const graphene_point_t end = GRAPHENE_POINT_INIT(bounds.origin.x + bounds.size.width, mid_y);
 
         gtk_snapshot_push_mask(snapshot, GSK_MASK_MODE_ALPHA);
-        {
-            gtk_snapshot_append_node(snapshot, mask_right);
-        }
+        gtk_snapshot_append_linear_gradient(snapshot, &bounds, &start, &end, stops, n_stops);
         gtk_snapshot_pop(snapshot);
-        {
-            gtk_snapshot_push_mask(snapshot, GSK_MASK_MODE_ALPHA);
-            {
-                gtk_snapshot_append_node(snapshot, mask_left);
-            }
-            gtk_snapshot_pop(snapshot);
-            {
-                gtk_widget_snapshot_child(widget, GTK_WIDGET(tab_bar->unpinned_tabs_scrolled_window), snapshot);
-            }
-            gtk_snapshot_pop(snapshot);
-        }
+        gtk_widget_snapshot_child(widget, GTK_WIDGET(tab_bar->unpinned_tabs_scrolled_window), snapshot);
         gtk_snapshot_pop(snapshot);
-
-        gtk_snapshot_restore(snapshot);
+    }
+    else
+    {
+        gtk_widget_snapshot_child(widget, GTK_WIDGET(tab_bar->unpinned_tabs_scrolled_window), snapshot);
     }
 }
 

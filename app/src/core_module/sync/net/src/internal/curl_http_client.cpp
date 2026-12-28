@@ -11,6 +11,7 @@
 #else
 #include <../common/src/single_thread_map.h>
 #endif
+#include <algorithm>
 #include <stddef.h>
 #include <string>
 #include <string.h> //memcpy & strerror & strerror
@@ -419,9 +420,47 @@ CurlHttpClient::process()
     try_dispatch_cancel_cb();
     return !m_active_requests.empty() || !m_result_queue.empty();
 #else
-    std::this_thread::sleep_for(std::chrono::microseconds(200));
     int done = multi_process(false);
     try_dispatch_cancel_cb();
+    if (done <= -1 || m_active_requests.empty()) {
+        return false;
+    }
+
+    constexpr int kMaxPollWaitMs = 25;
+    long curl_timeout_ms = -1;
+    if (curl_multi_timeout(m_multi_handle, &curl_timeout_ms) != CURLM_OK) {
+        curl_timeout_ms = kMaxPollWaitMs;
+    }
+    if (curl_timeout_ms == 0) {
+        done = multi_process(false);
+        try_dispatch_cancel_cb();
+        if (done <= -1 || m_active_requests.empty()) {
+            return false;
+        }
+        curl_timeout_ms = -1;
+        if (curl_multi_timeout(m_multi_handle, &curl_timeout_ms) != CURLM_OK) {
+            curl_timeout_ms = kMaxPollWaitMs;
+        }
+    }
+
+    int wait_ms = kMaxPollWaitMs;
+    if (curl_timeout_ms > 0) {
+        wait_ms = static_cast<int>(std::clamp<long>(curl_timeout_ms, 1L, static_cast<long>(kMaxPollWaitMs)));
+    } else if (curl_timeout_ms == 0) {
+        wait_ms = 1;
+    }
+
+    int numfds = 0;
+    CURLMcode pmc = curl_multi_poll(m_multi_handle, nullptr, 0, wait_ms, &numfds);
+    if (pmc != CURLM_OK) {
+        orion::log_error("curl_multi_poll failed: %s", curl_multi_strerror(pmc));
+        return false;
+    }
+
+    if (numfds > 0) {
+        done = multi_process(false);
+        try_dispatch_cancel_cb();
+    }
     return done > -1 && !m_active_requests.empty(); //process returns true when user should call it again
 #endif
 }
@@ -438,10 +477,31 @@ CurlHttpClient::block()
     try_dispatch_cancel_cb();
     return result;
 #else
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(HTTP_CLIENT_DEFAULT_TIMEOUT_MS);
     int done = multi_process(true);
-    uint64_t elapsed_time = -200;
-    while (done > -1 && !m_active_requests.empty() && (elapsed_time += 200) < HTTP_CLIENT_DEFAULT_TIMEOUT_MS) {
-        std::this_thread::sleep_for(std::chrono::microseconds(200));
+    while (done > -1 && !m_active_requests.empty()) {
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= deadline) {
+            break;
+        }
+        const int64_t remaining_ms = std::max<int64_t>(
+            1,
+            std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count());
+        long curl_timeout_ms = -1;
+        if (curl_multi_timeout(m_multi_handle, &curl_timeout_ms) != CURLM_OK || curl_timeout_ms < 0) {
+            curl_timeout_ms = static_cast<long>(remaining_ms);
+        }
+        const int wait_ms = static_cast<int>(std::clamp<long>(
+            std::min<long>(curl_timeout_ms, static_cast<long>(remaining_ms)),
+            1L,
+            static_cast<long>(HTTP_CLIENT_DEFAULT_TIMEOUT_MS)));
+
+        CURLMcode pmc = curl_multi_poll(m_multi_handle, nullptr, 0, wait_ms, nullptr);
+        if (pmc != CURLM_OK) {
+            orion::log_error("curl_multi_poll failed in block(): %s", curl_multi_strerror(pmc));
+            done = -1;
+            break;
+        }
         done = multi_process(true);
     }
     try_dispatch_cancel_cb();
@@ -606,6 +666,7 @@ CurlHttpClient::do_http_request(HttpClient::RequestDto request, HttpClient::Resu
         mc = curl_multi_add_handle(m_multi_handle, handle);
         if (mc == CURLM_OK) {
             m_active_requests.insert(handle, rd);
+            curl_multi_wakeup(m_multi_handle);
             return;
         }
     }
@@ -694,8 +755,10 @@ CurlHttpClient::try_dispatch_cancel_cb()
 void
 CurlHttpClient::cancel(HttpClient::CancelCb cb)
 {
-    //TODO send cancel signal to curl somehow?
     HttpClientIntf::cancel(cb);
+    if (m_multi_handle) {
+        curl_multi_wakeup(m_multi_handle);
+    }
     //here we rely on the fact that curl_multi_xxx is thread safe. we could introduce a guard though.
     cleanup_all();
     try_dispatch_cancel_cb();

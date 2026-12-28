@@ -8,9 +8,11 @@
 #include <fcntl.h>
 #include <gio/gio.h>
 #include <glib.h>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <string_view>
+#include <time.h>
 #include <unistd.h>
 #include <unordered_map>
 #include <utility>
@@ -158,17 +160,29 @@ is_force_power_saver_env_enabled() noexcept
            equals_ignore_case(sv, "yes") || equals_ignore_case(sv, "on");
 }
 
+struct AsyncInitContext {
+    uint64_t generation = 0;
+};
+
 struct PowerManager {
     std::atomic<uint8_t> state_bits{0};
     std::mutex mutex;
     bool initialized = false;
+    uint64_t init_generation = 0;
     bool force_power_saver = false;
     bool has_battery = false;
     GPowerProfileMonitor* monitor = nullptr;
     gulong monitor_handler_id = 0;
     guint battery_poll_source_id = 0;
+    GCancellable* dbus_cancellable = nullptr;
+    GDBusProxy* upower_proxy = nullptr;
+    gulong upower_props_sig = 0;
+    GDBusConnection* system_bus = nullptr;
+    guint login1_sub_id = 0;
     ListenerId next_listener_id = 1;
     std::unordered_map<ListenerId, PowerStateCallback> listeners;
+    ListenerId next_resume_listener_id = 1;
+    std::unordered_map<ListenerId, ResumeCallback> resume_listeners;
 };
 
 PowerManager&
@@ -222,6 +236,10 @@ update_state_and_notify(
         }
     }
 
+    if (update_on_battery) {
+        dew::adaptive_refresh::global_controller().set_on_battery_override(
+            next_state.on_battery ? 1 : 0);
+    }
     if (update_low_power || update_power_saver) {
         dew::adaptive_refresh::set_low_power_mode(next_state.is_aggressive());
     }
@@ -261,7 +279,7 @@ on_battery_poll_tick(gpointer)
     auto& mgr = manager();
     {
         std::lock_guard<std::mutex> lock(mgr.mutex);
-        if (!mgr.initialized || !mgr.has_battery) {
+        if (!mgr.initialized || !mgr.has_battery || mgr.upower_proxy != nullptr) {
             mgr.battery_poll_source_id = 0;
             return G_SOURCE_REMOVE;
         }
@@ -275,12 +293,265 @@ on_battery_poll_tick(gpointer)
     return G_SOURCE_CONTINUE;
 }
 
+void
+on_upower_properties_changed(
+    GDBusProxy* /*proxy*/,
+    GVariant* changed_properties,
+    GStrv /*invalidated_properties*/,
+    gpointer /*user_data*/)
+{
+    if (!changed_properties) {
+        return;
+    }
+    {
+        auto& mgr = manager();
+        std::lock_guard<std::mutex> lock(mgr.mutex);
+        if (!mgr.initialized) {
+            return;
+        }
+    }
+    gboolean on_battery = FALSE;
+    if (g_variant_lookup(changed_properties, "OnBattery", "b", &on_battery)) {
+        update_state_and_notify(
+            true, on_battery != FALSE,
+            false, false,
+            false, false);
+    }
+}
+
+void
+on_upower_proxy_ready(GObject* /*source_object*/, GAsyncResult* res, gpointer user_data)
+{
+    std::unique_ptr<AsyncInitContext> ctx(static_cast<AsyncInitContext*>(user_data));
+
+    GError* err = nullptr;
+    GDBusProxy* proxy = g_dbus_proxy_new_for_bus_finish(res, &err);
+    const bool cancelled = err && g_error_matches(err, G_IO_ERROR, G_IO_ERROR_CANCELLED);
+    if (err) {
+        g_error_free(err);
+    }
+    if (cancelled) {
+        if (proxy) {
+            g_object_unref(proxy);
+        }
+        return;
+    }
+
+    bool upower_usable = false;
+    bool upower_on_battery = false;
+    if (proxy) {
+        char* owner = g_dbus_proxy_get_name_owner(proxy);
+        if (owner) {
+            g_free(owner);
+            GVariant* prop = g_dbus_proxy_get_cached_property(proxy, "OnBattery");
+            if (prop) {
+                if (g_variant_is_of_type(prop, G_VARIANT_TYPE_BOOLEAN)) {
+                    upower_on_battery = (g_variant_get_boolean(prop) != FALSE);
+                    upower_usable = true;
+                }
+                g_variant_unref(prop);
+            }
+        }
+    }
+
+    auto& mgr = manager();
+    if (upower_usable) {
+        const gulong props_sig = g_signal_connect(
+            proxy,
+            "g-properties-changed",
+            G_CALLBACK(on_upower_properties_changed),
+            nullptr);
+
+        guint old_poll_source_id = 0;
+        bool accepted = false;
+        {
+            std::lock_guard<std::mutex> lock(mgr.mutex);
+            if (mgr.initialized && mgr.init_generation == ctx->generation) {
+                mgr.upower_proxy = proxy;
+                mgr.upower_props_sig = props_sig;
+                old_poll_source_id = mgr.battery_poll_source_id;
+                mgr.battery_poll_source_id = 0;
+                accepted = true;
+            }
+        }
+
+        if (!accepted) {
+            g_signal_handler_disconnect(proxy, props_sig);
+            g_object_unref(proxy);
+            return;
+        }
+        if (old_poll_source_id != 0) {
+            g_source_remove(old_poll_source_id);
+        }
+
+        update_state_and_notify(
+            true, upower_on_battery,
+            false, false,
+            false, false);
+        return;
+    }
+
+    if (proxy) {
+        g_object_unref(proxy);
+    }
+
+    // UPower unavailable on this system: fall back to 30 s sysfs polling if a system battery exists.
+    std::lock_guard<std::mutex> lock(mgr.mutex);
+    if (mgr.initialized &&
+        mgr.init_generation == ctx->generation &&
+        mgr.has_battery &&
+        mgr.battery_poll_source_id == 0 &&
+        mgr.upower_proxy == nullptr) {
+        mgr.battery_poll_source_id = g_timeout_add_seconds_full(
+            G_PRIORITY_LOW,
+            kBatteryPollIntervalSec,
+            on_battery_poll_tick,
+            nullptr,
+            nullptr);
+    }
+}
+
+void
+on_prepare_for_sleep_signal(
+    GDBusConnection* /*connection*/,
+    const gchar* /*sender_name*/,
+    const gchar* /*object_path*/,
+    const gchar* /*interface_name*/,
+    const gchar* /*signal_name*/,
+    GVariant* parameters,
+    gpointer /*user_data*/)
+{
+    if (!parameters || !g_variant_is_of_type(parameters, G_VARIANT_TYPE("(b)"))) {
+        return;
+    }
+
+    gboolean going_to_sleep = FALSE;
+    g_variant_get(parameters, "(b)", &going_to_sleep);
+    if (going_to_sleep != FALSE) {
+        return;
+    }
+
+    auto& mgr = manager();
+    bool forced = false;
+    bool has_battery = false;
+    GDBusProxy* upower_ref = nullptr;
+    GPowerProfileMonitor* monitor_ref = nullptr;
+    std::vector<ResumeCallback> resume_cbs;
+
+    {
+        std::lock_guard<std::mutex> lock(mgr.mutex);
+        if (!mgr.initialized) {
+            return;
+        }
+        forced = mgr.force_power_saver;
+        has_battery = mgr.has_battery;
+        if (mgr.upower_proxy) {
+            upower_ref = G_DBUS_PROXY(g_object_ref(mgr.upower_proxy));
+        }
+        if (mgr.monitor) {
+            monitor_ref = G_POWER_PROFILE_MONITOR(g_object_ref(mgr.monitor));
+        }
+        resume_cbs.reserve(mgr.resume_listeners.size());
+        for (const auto& [id, cb] : mgr.resume_listeners) {
+            (void)id;
+            if (cb) {
+                resume_cbs.push_back(cb);
+            }
+        }
+    }
+
+    bool have_battery_reading = false;
+    bool on_battery = false;
+    if (has_battery) {
+        on_battery = dew::adaptive_refresh::detect_on_battery_in_dir(kPowerSupplyDir);
+        have_battery_reading = true;
+    } else if (upower_ref) {
+        GVariant* prop = g_dbus_proxy_get_cached_property(upower_ref, "OnBattery");
+        if (prop) {
+            if (g_variant_is_of_type(prop, G_VARIANT_TYPE_BOOLEAN)) {
+                on_battery = (g_variant_get_boolean(prop) != FALSE);
+                have_battery_reading = true;
+            }
+            g_variant_unref(prop);
+        }
+    }
+    if (upower_ref) {
+        g_object_unref(upower_ref);
+    }
+
+    bool have_saver_reading = false;
+    bool os_saver = false;
+    if (monitor_ref) {
+        os_saver = g_power_profile_monitor_get_power_saver_enabled(monitor_ref) != FALSE;
+        have_saver_reading = true;
+        g_object_unref(monitor_ref);
+    }
+
+    if (have_battery_reading || have_saver_reading) {
+        update_state_and_notify(
+            have_battery_reading, on_battery,
+            have_saver_reading, forced || os_saver,
+            false, false);
+    }
+
+    for (const auto& cb : resume_cbs) {
+        cb();
+    }
+}
+
+void
+on_system_bus_ready(GObject* /*source_object*/, GAsyncResult* res, gpointer user_data)
+{
+    std::unique_ptr<AsyncInitContext> ctx(static_cast<AsyncInitContext*>(user_data));
+
+    GError* err = nullptr;
+    GDBusConnection* conn = g_bus_get_finish(res, &err);
+    if (err) {
+        g_error_free(err);
+    }
+    if (!conn) {
+        return;
+    }
+
+    const guint sub_id = g_dbus_connection_signal_subscribe(
+        conn,
+        "org.freedesktop.login1",
+        "org.freedesktop.login1.Manager",
+        "PrepareForSleep",
+        "/org/freedesktop/login1",
+        nullptr,
+        G_DBUS_SIGNAL_FLAGS_NONE,
+        on_prepare_for_sleep_signal,
+        nullptr,
+        nullptr);
+
+    auto& mgr = manager();
+    bool accepted = false;
+    {
+        std::lock_guard<std::mutex> lock(mgr.mutex);
+        if (mgr.initialized && mgr.init_generation == ctx->generation) {
+            mgr.system_bus = conn;
+            mgr.login1_sub_id = sub_id;
+            accepted = true;
+        }
+    }
+
+    if (!accepted) {
+        if (sub_id != 0) {
+            g_dbus_connection_signal_unsubscribe(conn, sub_id);
+        }
+        g_object_unref(conn);
+    }
+}
+
 } // namespace
 
 void
 init()
 {
     auto& mgr = manager();
+    uint64_t generation = 0;
+    GCancellable* cancellable = nullptr;
 
     {
         std::lock_guard<std::mutex> lock(mgr.mutex);
@@ -288,7 +559,10 @@ init()
             return;
         }
         mgr.initialized = true;
+        generation = ++mgr.init_generation;
         mgr.force_power_saver = is_force_power_saver_env_enabled();
+        cancellable = g_cancellable_new();
+        mgr.dbus_cancellable = G_CANCELLABLE(g_object_ref(cancellable));
     }
 
     GPowerProfileMonitor* monitor = g_power_profile_monitor_dup_default();
@@ -308,30 +582,44 @@ init()
         ? dew::adaptive_refresh::detect_on_battery_in_dir(kPowerSupplyDir)
         : false;
 
-    guint poll_source_id = 0;
-    if (has_battery) {
-        poll_source_id = g_timeout_add_seconds_full(
-            G_PRIORITY_LOW,
-            kBatteryPollIntervalSec,
-            on_battery_poll_tick,
-            nullptr,
-            nullptr);
-    }
-
     bool forced = false;
     {
         std::lock_guard<std::mutex> lock(mgr.mutex);
         mgr.monitor = monitor;
         mgr.monitor_handler_id = handler_id;
         mgr.has_battery = has_battery;
-        mgr.battery_poll_source_id = poll_source_id;
+        mgr.battery_poll_source_id = 0;
         forced = mgr.force_power_saver;
     }
 
+    // Immediately push initial battery + power-saver state (and set adaptive_refresh
+    // battery override so it never spawns duplicate 30 s sysfs polling).
     update_state_and_notify(
         true, on_battery,
         true, forced || os_power_saver,
         false, false);
+
+    // Connect asynchronously to UPower for event-driven OnBattery updates; only fall
+    // back to 30 s sysfs polling if UPower is unavailable.
+    g_dbus_proxy_new_for_bus(
+        G_BUS_TYPE_SYSTEM,
+        G_DBUS_PROXY_FLAGS_NONE,
+        nullptr,
+        "org.freedesktop.UPower",
+        "/org/freedesktop/UPower",
+        "org.freedesktop.UPower",
+        cancellable,
+        on_upower_proxy_ready,
+        new AsyncInitContext{generation});
+
+    // Subscribe asynchronously to systemd-logind PrepareForSleep for resume notifications.
+    g_bus_get(
+        G_BUS_TYPE_SYSTEM,
+        cancellable,
+        on_system_bus_ready,
+        new AsyncInitContext{generation});
+
+    g_object_unref(cancellable);
 }
 
 void
@@ -341,10 +629,16 @@ shutdown()
     GPowerProfileMonitor* monitor = nullptr;
     gulong handler_id = 0;
     guint poll_source_id = 0;
+    GCancellable* cancellable = nullptr;
+    GDBusProxy* upower_proxy = nullptr;
+    gulong upower_props_sig = 0;
+    GDBusConnection* system_bus = nullptr;
+    guint login1_sub_id = 0;
 
     {
         std::lock_guard<std::mutex> lock(mgr.mutex);
         mgr.initialized = false;
+        ++mgr.init_generation;
         mgr.force_power_saver = false;
         mgr.has_battery = false;
 
@@ -356,12 +650,42 @@ shutdown()
         poll_source_id = mgr.battery_poll_source_id;
         mgr.battery_poll_source_id = 0;
 
+        cancellable = mgr.dbus_cancellable;
+        mgr.dbus_cancellable = nullptr;
+
+        upower_proxy = mgr.upower_proxy;
+        mgr.upower_proxy = nullptr;
+        upower_props_sig = mgr.upower_props_sig;
+        mgr.upower_props_sig = 0;
+
+        system_bus = mgr.system_bus;
+        mgr.system_bus = nullptr;
+        login1_sub_id = mgr.login1_sub_id;
+        mgr.login1_sub_id = 0;
+
         mgr.listeners.clear();
+        mgr.resume_listeners.clear();
         mgr.state_bits.store(0, std::memory_order_release);
     }
 
+    if (cancellable) {
+        g_cancellable_cancel(cancellable);
+        g_object_unref(cancellable);
+    }
     if (poll_source_id != 0) {
         g_source_remove(poll_source_id);
+    }
+    if (upower_proxy) {
+        if (upower_props_sig != 0) {
+            g_signal_handler_disconnect(upower_proxy, upower_props_sig);
+        }
+        g_object_unref(upower_proxy);
+    }
+    if (system_bus) {
+        if (login1_sub_id != 0) {
+            g_dbus_connection_signal_unsubscribe(system_bus, login1_sub_id);
+        }
+        g_object_unref(system_bus);
     }
     if (monitor) {
         if (handler_id != 0) {
@@ -370,6 +694,7 @@ shutdown()
         g_object_unref(monitor);
     }
     dew::adaptive_refresh::set_low_power_mode(false);
+    dew::adaptive_refresh::global_controller().set_on_battery_override(-1);
 }
 
 void
@@ -421,6 +746,43 @@ unsubscribe(ListenerId id)
     auto& mgr = manager();
     std::lock_guard<std::mutex> lock(mgr.mutex);
     mgr.listeners.erase(id);
+}
+
+ListenerId
+subscribe_resume(ResumeCallback cb)
+{
+    if (!cb) {
+        return 0;
+    }
+    auto& mgr = manager();
+    std::lock_guard<std::mutex> lock(mgr.mutex);
+    const ListenerId id = mgr.next_resume_listener_id++;
+    mgr.resume_listeners.emplace(id, std::move(cb));
+    return id;
+}
+
+void
+unsubscribe_resume(ListenerId id)
+{
+    if (id == 0) {
+        return;
+    }
+    auto& mgr = manager();
+    std::lock_guard<std::mutex> lock(mgr.mutex);
+    mgr.resume_listeners.erase(id);
+}
+
+int64_t
+boottime_us() noexcept
+{
+#if defined(CLOCK_BOOTTIME)
+    struct timespec ts{};
+    if (clock_gettime(CLOCK_BOOTTIME, &ts) == 0) {
+        return static_cast<int64_t>(ts.tv_sec) * 1'000'000LL +
+               static_cast<int64_t>(ts.tv_nsec / 1000L);
+    }
+#endif
+    return static_cast<int64_t>(g_get_monotonic_time());
 }
 
 int

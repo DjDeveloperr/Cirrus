@@ -1,7 +1,36 @@
 #include <core/profiles_db/profiles_db.h>
+#include <ctime>
 #include <format>
+#include <utility>
 
 namespace orion {
+
+namespace {
+
+std::pair<int64_t, int64_t>
+local_day_utc_bounds(int64_t unix_secs)
+{
+    std::time_t t = static_cast<std::time_t>(unix_secs);
+    std::tm start_tm{};
+    if (!localtime_r(&t, &start_tm)) {
+        int64_t rem = unix_secs % 86400;
+        int64_t day_start = unix_secs - rem - (rem < 0 ? 86400 : 0);
+        return {day_start, day_start + 86400};
+    }
+    start_tm.tm_hour = 0;
+    start_tm.tm_min = 0;
+    start_tm.tm_sec = 0;
+    start_tm.tm_isdst = -1;
+
+    std::tm end_tm = start_tm;
+    end_tm.tm_mday += 1;
+
+    std::time_t start_utc = mktime(&start_tm);
+    std::time_t end_utc = mktime(&end_tm);
+    return {static_cast<int64_t>(start_utc), static_cast<int64_t>(end_utc)};
+}
+
+} // namespace
 
 //-------------------------------------------------------------------------
 // History entries
@@ -235,26 +264,21 @@ ProfilesDb::create_history_entry(
         *entry_id = entry.id;
     }
 
-    {
+    if (days_change) {
         // notify about the change in the number of history entries for the day
+        const auto [utc_day_start, utc_day_end] = local_day_utc_bounds(query.visited_at.value);
+
         std::string sql = R"(
-            SELECT COUNT(*) AS count,
-                -- local start of the day converted to UTC
-                CAST(strftime('%s', datetime(strftime('%Y-%m-%d 00:00:00', datetime(?2, 'unixepoch', 'localtime')), 'utc')) AS INTEGER)
-                    AS utc_day_start
+            SELECT COUNT(*) AS count
             FROM history_entries
-            WHERE profile_id = ?1 AND
-                -- local start of the day converted to UTC
-                visited_at >= CAST(strftime('%s', datetime(strftime('%Y-%m-%d 00:00:00', datetime(?2, 'unixepoch', 'localtime')), 'utc')) AS INTEGER)
-                AND
-                -- local end of the day converted to UTC (exclusive)
-                visited_at < CAST(strftime('%s', datetime(strftime('%Y-%m-%d 00:00:00', datetime(?2, 'unixepoch', 'localtime')), '+1 day', 'utc')) AS INTEGER);
+            WHERE profile_id = ?1 AND visited_at >= ?2 AND visited_at < ?3;
         )";
 
         DbStmt stmt;
         VERIFY(m_db->query(sql, {
             query.profile_id.value,
-            query.visited_at.value,
+            utc_day_start,
+            utc_day_end,
         }, &stmt));
 
         bool has_row = stmt.next();
@@ -265,17 +289,15 @@ ProfilesDb::create_history_entry(
         }
 
         HistoryEntryDay day{};
-        day.start_of_day = UnixTimeUtc64(stmt.integer("utc_day_start"));
-        day.visit_count = stmt.integer("count");
+        day.start_of_day = UnixTimeUtc64(utc_day_start);
+        day.visit_count = stmt.integer(0);
 
-        if (days_change) {
-            if (day.visit_count == 1) {
-                // if this is the first entry for the day, we need to create a new day record
-                days_change->created.push_back(day);
-            } else {
-                // otherwise, we just update the existing day record
-                days_change->updated.push_back(day);
-            }
+        if (day.visit_count == 1) {
+            // if this is the first entry for the day, we need to create a new day record
+            days_change->created.push_back(day);
+        } else {
+            // otherwise, we just update the existing day record
+            days_change->updated.push_back(day);
         }
     }
     SUCCEED();

@@ -27,8 +27,9 @@ struct PowerState {
 
 using ListenerId = uint64_t;
 using PowerStateCallback = std::function<void(const PowerState&)>;
+using ResumeCallback = std::function<void()>;
 
-// Initialize GPowerProfileMonitor + battery polling integration (idempotent, GTK main thread).
+// Initialize GPowerProfileMonitor + event-driven UPower / login1 integration (idempotent, GTK main thread).
 void init();
 void shutdown();
 
@@ -43,6 +44,14 @@ bool is_aggressive();
 // Subscribe/unsubscribe to state changes on the GTK main loop.
 ListenerId subscribe(PowerStateCallback cb);
 void unsubscribe(ListenerId id);
+
+// Subscribe/unsubscribe to system resume notifications (login1 PrepareForSleep(false)) on the GTK main loop.
+ListenerId subscribe_resume(ResumeCallback cb);
+void unsubscribe_resume(ListenerId id);
+
+// Monotonic timestamp in microseconds that includes system suspend time (CLOCK_BOOTTIME),
+// falling back to g_get_monotonic_time() if CLOCK_BOOTTIME is unavailable.
+int64_t boottime_us() noexcept;
 
 // Pure policy helper: compute background tab auto-suspend idle threshold (in minutes).
 // Returns:

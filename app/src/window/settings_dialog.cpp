@@ -1238,9 +1238,17 @@ settings_dialog_refresh_configured_websites(SettingsDialog* self)
 } // namespace
 
 static gboolean
-on_content_blocker_progress_tick(GtkWidget* widget, GdkFrameClock*, gpointer)
+on_content_blocker_progress_timer(gpointer user_data)
 {
-    gtk_progress_bar_pulse(GTK_PROGRESS_BAR(widget));
+    SettingsDialog* self = SETTINGS_DIALOG(user_data);
+    GtkProgressBar* bar = self->content_blocker_sync_progress_bar;
+    if (!bar) {
+        self->content_blocker_progress_tick_id = 0;
+        return G_SOURCE_REMOVE;
+    }
+    if (gtk_widget_get_mapped(GTK_WIDGET(bar)) && gtk_widget_is_visible(GTK_WIDGET(bar))) {
+        gtk_progress_bar_pulse(bar);
+    }
     return G_SOURCE_CONTINUE;
 }
 
@@ -1254,15 +1262,12 @@ settings_dialog_set_filter_lists_syncing(SettingsDialog* self, bool is_syncing)
         !is_syncing && !self->content_blocker_update_pending);
 
     if (is_syncing && self->content_blocker_progress_tick_id == 0) {
-        self->content_blocker_progress_tick_id = gtk_widget_add_tick_callback(
-            GTK_WIDGET(self->content_blocker_sync_progress_bar),
-            on_content_blocker_progress_tick,
-            nullptr,
-            nullptr);
+        self->content_blocker_progress_tick_id = g_timeout_add(
+            80,
+            on_content_blocker_progress_timer,
+            self);
     } else if (!is_syncing && self->content_blocker_progress_tick_id != 0) {
-        gtk_widget_remove_tick_callback(
-            GTK_WIDGET(self->content_blocker_sync_progress_bar),
-            self->content_blocker_progress_tick_id);
+        g_source_remove(self->content_blocker_progress_tick_id);
         self->content_blocker_progress_tick_id = 0;
         gtk_progress_bar_set_fraction(self->content_blocker_sync_progress_bar, 0.0);
     }
@@ -1537,9 +1542,7 @@ on_destroy(SettingsDialog* self, gpointer user_data)
     orion::contentblock::filter_lists_sync_change().clear_observer(
         &self->filter_lists_sync_observer_id);
     if (self->content_blocker_progress_tick_id != 0) {
-        gtk_widget_remove_tick_callback(
-            GTK_WIDGET(self->content_blocker_sync_progress_bar),
-            self->content_blocker_progress_tick_id);
+        g_source_remove(self->content_blocker_progress_tick_id);
         self->content_blocker_progress_tick_id = 0;
     }
 }
@@ -1804,6 +1807,11 @@ static void
 settings_dialog_finalize(GObject* object)
 {
     SettingsDialog* self = SETTINGS_DIALOG(object);
+
+    if (self->content_blocker_progress_tick_id != 0) {
+        g_source_remove(self->content_blocker_progress_tick_id);
+        self->content_blocker_progress_tick_id = 0;
+    }
 
     std::destroy_at(&self->tab_layout_observer_id);
     std::destroy_at(&self->filter_lists_observer_id);

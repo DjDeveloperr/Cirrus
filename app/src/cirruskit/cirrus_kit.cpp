@@ -226,18 +226,32 @@ draw_squircle_gradient(
     if (!snapshot || !rect || !top_color || !bottom_color) return;
     if (rect->size.width <= 0.5f || rect->size.height <= 0.5f) return;
 
-    GskPath* path = build_squircle_path(rect, radius);
-    const GdkRGBA mask_col{1.0f, 1.0f, 1.0f, 1.0f};
-    gtk_snapshot_push_mask(snapshot, GSK_MASK_MODE_ALPHA);
-    gtk_snapshot_append_fill(snapshot, path, GSK_FILL_RULE_WINDING, &mask_col);
-    gtk_snapshot_pop(snapshot);
-
     const GskColorStop stops[2] = {
         {0.0f, *top_color},
         {1.0f, *bottom_color},
     };
     const graphene_point_t p0 = GRAPHENE_POINT_INIT(rect->origin.x, rect->origin.y);
     const graphene_point_t p1 = GRAPHENE_POINT_INIT(rect->origin.x, rect->origin.y + rect->size.height);
+
+    // Zero-FBO fast path for pure circular capsules (where squircle smooth_blend == 0.0)
+    const float half_min = 0.5f * std::min(rect->size.width, rect->size.height);
+    const float clamped_r = std::clamp(radius, 0.0f, half_min);
+    const float pill_ratio = (half_min > 0.0f) ? (clamped_r / half_min) : 0.0f;
+    if (pill_ratio >= 0.92f || clamped_r <= 0.5f) {
+        GskRoundedRect rrect;
+        gsk_rounded_rect_init_from_rect(&rrect, rect, clamped_r);
+        gtk_snapshot_push_rounded_clip(snapshot, &rrect);
+        gtk_snapshot_append_linear_gradient(snapshot, rect, &p0, &p1, stops, 2);
+        gtk_snapshot_pop(snapshot);
+        return;
+    }
+
+    GskPath* path = build_squircle_path(rect, radius);
+    const GdkRGBA mask_col{1.0f, 1.0f, 1.0f, 1.0f};
+    gtk_snapshot_push_mask(snapshot, GSK_MASK_MODE_ALPHA);
+    gtk_snapshot_append_fill(snapshot, path, GSK_FILL_RULE_WINDING, &mask_col);
+    gtk_snapshot_pop(snapshot);
+
     gtk_snapshot_append_linear_gradient(snapshot, rect, &p0, &p1, stops, 2);
     gtk_snapshot_pop(snapshot);
     gsk_path_unref(path);
@@ -254,6 +268,26 @@ draw_squircle_rim(
 {
     if (!snapshot || !rect || !top_color || !bottom_color || stroke_width <= 0.0f) return;
     if (rect->size.width <= 1.0f || rect->size.height <= 1.0f) return;
+
+    const GdkRGBA mid_color{
+        (top_color->red + bottom_color->red) * 0.5f,
+        (top_color->green + bottom_color->green) * 0.5f,
+        (top_color->blue + bottom_color->blue) * 0.5f,
+        top_color->alpha * 0.55f + bottom_color->alpha * 0.45f,
+    };
+
+    // Zero-FBO fast path for pure circular capsules (where squircle smooth_blend == 0.0)
+    const float half_min = 0.5f * std::min(rect->size.width, rect->size.height);
+    const float clamped_r = std::clamp(radius, 0.0f, half_min);
+    const float pill_ratio = (half_min > 0.0f) ? (clamped_r / half_min) : 0.0f;
+    if (pill_ratio >= 0.92f || clamped_r <= 0.5f) {
+        GskRoundedRect rrect;
+        gsk_rounded_rect_init_from_rect(&rrect, rect, clamped_r);
+        const float widths[4] = {stroke_width, stroke_width, stroke_width, stroke_width};
+        const GdkRGBA colors[4] = {*top_color, mid_color, *bottom_color, mid_color};
+        gtk_snapshot_append_border(snapshot, &rrect, widths, colors);
+        return;
+    }
 
     // Inset by half stroke width so the hairline sits cleanly inside the squircle edge
     const float inset = stroke_width * 0.5f;
@@ -272,11 +306,7 @@ draw_squircle_rim(
 
     const GskColorStop stops[3] = {
         {0.0f, *top_color},
-        {0.38f, GdkRGBA{
-            (top_color->red + bottom_color->red) * 0.5f,
-            (top_color->green + bottom_color->green) * 0.5f,
-            (top_color->blue + bottom_color->blue) * 0.5f,
-            top_color->alpha * 0.55f + bottom_color->alpha * 0.45f}},
+        {0.38f, mid_color},
         {1.0f, *bottom_color},
     };
     const graphene_point_t p0 = GRAPHENE_POINT_INIT(rect->origin.x, rect->origin.y);
@@ -473,13 +503,46 @@ measure_pango_text(
     g_object_unref(layout);
 }
 
+namespace {
+
+GtkCssProvider* g_ui_scale_provider = nullptr;
+float g_cached_ui_scale = -1.0f;
+bool g_ui_scale_signals_connected = false;
+
+void refresh_ui_scale_css_provider();
+
+void
+on_gtk_settings_scale_changed(GObject*, GParamSpec*, gpointer)
+{
+    g_cached_ui_scale = -1.0f;
+    refresh_ui_scale_css_provider();
+}
+
+void
+ensure_ui_scale_signals_connected(GtkSettings* settings)
+{
+    if (!settings || g_ui_scale_signals_connected) {
+        return;
+    }
+    g_ui_scale_signals_connected = true;
+    g_signal_connect(settings, "notify::gtk-xft-dpi", G_CALLBACK(on_gtk_settings_scale_changed), nullptr);
+    g_signal_connect(settings, "notify::gtk-font-name", G_CALLBACK(on_gtk_settings_scale_changed), nullptr);
+}
+
+} // namespace
+
 double
 ui_scale_factor()
 {
+    if (g_cached_ui_scale > 0.0f) {
+        return static_cast<double>(g_cached_ui_scale);
+    }
+
     GtkSettings* settings = gtk_settings_get_default();
     if (!settings) {
         return 1.0;
     }
+    ensure_ui_scale_signals_connected(settings);
 
     gint xft_dpi = 0;
     gchar* font_name = nullptr;
@@ -511,7 +574,9 @@ ui_scale_factor()
     }
     g_free(font_name);
 
-    return std::clamp(dpi_scale * std::sqrt(font_pt_ratio), 0.78, 1.30);
+    const double scale = std::clamp(dpi_scale * std::sqrt(font_pt_ratio), 0.78, 1.30);
+    g_cached_ui_scale = static_cast<float>(scale);
+    return scale;
 }
 
 int
@@ -524,8 +589,6 @@ ui_scale_px(int baseline_px)
 }
 
 namespace {
-
-GtkCssProvider* g_ui_scale_provider = nullptr;
 
 void
 refresh_ui_scale_css_provider()
@@ -621,19 +684,15 @@ refresh_ui_scale_css_provider()
     gtk_css_provider_load_from_string(g_ui_scale_provider, css);
 }
 
-void
-on_gtk_settings_scale_changed(GObject*, GParamSpec*, gpointer)
-{
-    refresh_ui_scale_css_provider();
-}
-
 } // namespace
 
 void
 install_ui_scale_css_provider()
 {
+    g_cached_ui_scale = -1.0f;
     if (g_ui_scale_provider) {
         refresh_ui_scale_css_provider();
+        ensure_ui_scale_signals_connected(gtk_settings_get_default());
         return;
     }
 
@@ -649,11 +708,7 @@ install_ui_scale_css_provider()
         GTK_STYLE_PROVIDER_PRIORITY_USER + 2
     );
     refresh_ui_scale_css_provider();
-
-    if (GtkSettings* settings = gtk_settings_get_default()) {
-        g_signal_connect(settings, "notify::gtk-xft-dpi", G_CALLBACK(on_gtk_settings_scale_changed), nullptr);
-        g_signal_connect(settings, "notify::gtk-font-name", G_CALLBACK(on_gtk_settings_scale_changed), nullptr);
-    }
+    ensure_ui_scale_signals_connected(gtk_settings_get_default());
 }
 
 } // namespace cirruskit

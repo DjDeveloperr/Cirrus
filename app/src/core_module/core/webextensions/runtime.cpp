@@ -1107,6 +1107,10 @@ void
 WebExtensionsRuntimeImpl::configure_web_view(
     orion::bridge::WebViewBridge& web_view_bridge)
 {
+    if(m_extensions.empty()) {
+        return;
+    }
+
     struct ContentScriptRegistration {
         orion::ExtensionId extension_id;
         std::string script_world;

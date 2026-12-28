@@ -1741,6 +1741,22 @@ profiles_db_migrations()
                     ON windows(profile_id, seq_num);
             )")
         },
+        DbMigration{
+            "0088.4c8f2b1e-7d63-4a9c-9e14-8b2d5f0a3c71",
+            DbUp(R"(
+                CREATE INDEX IF NOT EXISTS idx_history_entries_profile_visited
+                    ON history_entries(profile_id, visited_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_favicon_page_urls_icon_id
+                    ON favicon_page_urls(icon_id);
+                CREATE INDEX IF NOT EXISTS idx_tabs_parent_tab_id
+                    ON tabs(parent_tab_id) WHERE parent_tab_id != 0;
+            )"),
+            DbDown(R"(
+                DROP INDEX IF EXISTS idx_tabs_parent_tab_id;
+                DROP INDEX IF EXISTS idx_favicon_page_urls_icon_id;
+                DROP INDEX IF EXISTS idx_history_entries_profile_visited;
+            )")
+        },
     };
 }
 

@@ -131,7 +131,36 @@ on_reading_list_list_view_map(GtkListView* view, gpointer user_data)
     gtk_list_view_set_model(view, GTK_SELECTION_MODEL(selection));
 
     g_signal_connect(selection, "notify::selected-item", G_CALLBACK(on_reading_list_selection_changed), view);
+    g_object_unref(selection);
 
+}
+
+static void
+unparent_reading_list_popover(GtkWidget* popover)
+{
+    if (gtk_widget_get_parent(popover)) {
+        gtk_widget_unparent(popover);
+    }
+}
+
+static gboolean
+unparent_reading_list_popover_idle(gpointer popover)
+{
+    unparent_reading_list_popover(GTK_WIDGET(popover));
+    g_object_unref(popover);
+    return G_SOURCE_REMOVE;
+}
+
+static void
+on_reading_list_popover_closed(GtkPopover* popover, gpointer /*user_data*/)
+{
+    g_idle_add(unparent_reading_list_popover_idle, g_object_ref(popover));
+}
+
+static void
+on_reading_list_popover_parent_destroy(GtkWidget* /*parent*/, gpointer popover)
+{
+    unparent_reading_list_popover(GTK_WIDGET(popover));
 }
 
 void
@@ -144,10 +173,13 @@ on_reading_list_list_view_secondary_released(GtkGestureClick* gesture, gint n_pr
     g_menu_append_section(menu, NULL, G_MENU_MODEL(section));
     g_object_unref(section);
 
+    GtkWidget* parent = gtk_event_controller_get_widget(GTK_EVENT_CONTROLLER(gesture));
     GtkWidget* popover = gtk_popover_menu_new_from_model(G_MENU_MODEL(menu));
     gtk_popover_set_has_arrow(GTK_POPOVER(popover), FALSE);
     g_object_unref(menu);
-    gtk_widget_set_parent(popover, gtk_event_controller_get_widget(GTK_EVENT_CONTROLLER(gesture)));
+    gtk_widget_set_parent(popover, parent);
+    g_signal_connect(popover, "closed", G_CALLBACK(on_reading_list_popover_closed), NULL);
+    g_signal_connect_object(parent, "destroy", G_CALLBACK(on_reading_list_popover_parent_destroy), popover, G_CONNECT_DEFAULT);
 
     GdkRectangle rec = {.x = (int)x, .y = (int)y, .width = 1, .height = 1};
     gtk_popover_set_pointing_to(GTK_POPOVER(popover), &rec);
@@ -197,10 +229,13 @@ on_reading_list_list_view_row_secondary_released(GtkGestureClick* gesture, gint 
     g_menu_append_section(menu, NULL, G_MENU_MODEL(section));
     g_object_unref(section);
 
+    GtkWidget* parent = gtk_event_controller_get_widget(GTK_EVENT_CONTROLLER(gesture));
     GtkWidget* popover = gtk_popover_menu_new_from_model(G_MENU_MODEL(menu));
     gtk_popover_set_has_arrow(GTK_POPOVER(popover), FALSE);
     g_object_unref(menu);
-    gtk_widget_set_parent(popover, gtk_event_controller_get_widget(GTK_EVENT_CONTROLLER(gesture)));
+    gtk_widget_set_parent(popover, parent);
+    g_signal_connect(popover, "closed", G_CALLBACK(on_reading_list_popover_closed), NULL);
+    g_signal_connect_object(parent, "destroy", G_CALLBACK(on_reading_list_popover_parent_destroy), popover, G_CONNECT_DEFAULT);
 
     GdkRectangle rec = {.x = (int)x, .y = (int)y, .width = 1, .height = 1};
     gtk_popover_set_pointing_to(GTK_POPOVER(popover), &rec);

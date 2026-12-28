@@ -412,6 +412,15 @@ void
 Controller::notify_input(uint64_t now_ns) noexcept
 {
     const uint64_t ts = (now_ns != 0) ? now_ns : monotonic_now_ns();
+    if (now_ns == 0 && sleeping_waiters_.load(std::memory_order_relaxed) == 0) {
+        const uint64_t prev = last_input_ns_.load(std::memory_order_relaxed);
+        const uint64_t throttle_ns = std::min<uint64_t>(
+            100'000'000ULL,
+            boost_ns_.load(std::memory_order_relaxed) / 4);
+        if (ts >= prev && (ts - prev) < throttle_ns) {
+            return;
+        }
+    }
     last_input_ns_.store(ts, std::memory_order_release);
     wake_waiters();
 }
@@ -467,8 +476,10 @@ Controller::set_is_apple_silicon(bool apple_silicon) noexcept
 void
 Controller::set_on_battery_override(int override_val) noexcept
 {
-    battery_override_.store(override_val, std::memory_order_release);
-    wake_waiters();
+    const int prev = battery_override_.exchange(override_val, std::memory_order_acq_rel);
+    if (prev != override_val) {
+        wake_waiters();
+    }
 }
 
 bool

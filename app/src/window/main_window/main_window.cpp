@@ -258,6 +258,12 @@ struct _MainWindow
     GtkWidget* pull_refresh_pill;
     GtkRevealer* zoom_hud_revealer;
     GtkLabel* zoom_hud_label;
+
+    GdkTexture* card_blur_cache;
+    GskRenderNode* card_blur_source_node;
+    float card_blur_w;
+    float card_blur_h;
+    gboolean card_blur_dark;
     OrionLiquidGlassView* main_toolbar_view;
 
     GtkLabel* link_label;
@@ -1243,6 +1249,12 @@ main_window_dispose(GObject* object)
 {
     MainWindow* self = MAIN_WINDOW(object);
 
+    g_clear_object(&self->card_blur_cache);
+    g_clear_pointer(&self->card_blur_source_node, gsk_render_node_unref);
+    self->card_blur_w = 0.0f;
+    self->card_blur_h = 0.0f;
+    self->card_blur_dark = FALSE;
+
     if (self->pending_sidebar_visibility_tick_id != 0 && self->overlay_split_view) {
         gtk_widget_remove_tick_callback(
             GTK_WIDGET(self->overlay_split_view),
@@ -1680,6 +1692,9 @@ main_window_update_space_class(MainWindow* self)
     }
     std::string css_class = orion::design::space_css_class(self->wrapper.window_id.value);
     gtk_widget_add_css_class(GTK_WIDGET(self), css_class.c_str());
+    if (self->sidebar_glass) {
+        orion_wallpaper_glass_invalidate_content_reflection(self->sidebar_glass);
+    }
 }
 
 // Chrome-style vertical tabs: the address bar and Back/Forward always stay in the top header bar.
@@ -3160,6 +3175,9 @@ on_windows_change(MainWindow* self, const orion::WindowsChange& change)
             main_window_sync_page_zoom_button(self);
             main_window_sync_popup_blocked_button(self);
             main_window_on_current_website_change(self);
+            if (self->sidebar_glass) {
+                orion_wallpaper_glass_invalidate_content_reflection(self->sidebar_glass);
+            }
         }
 
         if (change.updated_is_suspended && window_dto.is_suspended) {
@@ -4471,16 +4489,21 @@ main_window_get_is_webkit_fullscreen(MainWindow* self)
 }
 
 static void
-handle_focus_mode_and_fullscreen_motion(MainWindow* win, gdouble x, gdouble y)
+handle_focus_mode_and_fullscreen_motion(MainWindow* win, gdouble /*x*/, gdouble y)
 {
     GAction* action = g_action_map_lookup_action(G_ACTION_MAP(win), "toggle-focus-mode");
-    gboolean is_focus_mode = g_variant_get_boolean(g_action_get_state(action));
+    g_autoptr(GVariant) focus_state = action ? g_action_get_state(action) : nullptr;
+    gboolean is_focus_mode = focus_state ? g_variant_get_boolean(focus_state) : FALSE;
     gboolean is_borderless_window = gtk_window_is_fullscreen(GTK_WINDOW(win));
 
     GAction* always_show_toolbar_in_fullscreen_action = g_action_map_lookup_action(
         G_ACTION_MAP(win), "always-show-toolbar-in-fullscreen");
-    gboolean always_show_toolbar_in_fullscreen = g_variant_get_boolean(
-        g_action_get_state(always_show_toolbar_in_fullscreen_action));
+    g_autoptr(GVariant) always_show_state = always_show_toolbar_in_fullscreen_action
+        ? g_action_get_state(always_show_toolbar_in_fullscreen_action)
+        : nullptr;
+    gboolean always_show_toolbar_in_fullscreen = always_show_state
+        ? g_variant_get_boolean(always_show_state)
+        : FALSE;
 
     if (!is_focus_mode && (win->webkit_fullscreen || !is_borderless_window || always_show_toolbar_in_fullscreen)) {
         return;
@@ -4656,6 +4679,9 @@ main_window_switch_to_tab(MainWindow* win, orion::TabDto tab)
         return;
     }
     adw_tab_view_set_selected_page(view, adw_tab_view_get_nth_page(view, (int)tab.index));
+    if (win->sidebar_glass) {
+        orion_wallpaper_glass_invalidate_content_reflection(win->sidebar_glass);
+    }
 }
 
 void
@@ -5098,6 +5124,9 @@ main_window_on_current_website_change(MainWindow* self)
     self->wrapper.current_website = website;
 
     main_window_update_enable_compatibility_mode_action_state(self, website);
+    if (self->sidebar_glass) {
+        orion_wallpaper_glass_invalidate_content_reflection(self->sidebar_glass);
+    }
     
     // orion::gtk::WeakRefWrapper self_weak(self);
 
@@ -5893,10 +5922,93 @@ snapshot_child_in_window_space(
 }
 
 static void
+clear_card_blur_cache(MainWindow* self)
+{
+    g_clear_object(&self->card_blur_cache);
+    g_clear_pointer(&self->card_blur_source_node, gsk_render_node_unref);
+    self->card_blur_w = 0.0f;
+    self->card_blur_h = 0.0f;
+    self->card_blur_dark = FALSE;
+}
+
+static GskRenderNode*
+extract_card_backdrop_identity(GskRenderNode* node)
+{
+    GskRenderNode* cur = node;
+    for (int depth = 0; depth < 4 && cur != nullptr; ++depth) {
+        const GskRenderNodeType type = gsk_render_node_get_node_type(cur);
+        if (type == GSK_TRANSFORM_NODE) {
+            cur = gsk_transform_node_get_child(cur);
+        } else if (type == GSK_CONTAINER_NODE && gsk_container_node_get_n_children(cur) == 1) {
+            cur = gsk_container_node_get_child(cur, 0);
+        } else {
+            break;
+        }
+    }
+    return cur ? cur : node;
+}
+
+static GdkTexture*
+acquire_card_blur_backdrop(
+    MainWindow* self,
+    GtkWidget* widget,
+    GskRenderNode* bg_node,
+    float w,
+    float h,
+    gboolean dark)
+{
+    if (!bg_node || w <= 1.0f || h <= 1.0f) {
+        return nullptr;
+    }
+
+    GskRenderNode* identity = extract_card_backdrop_identity(bg_node);
+    const bool cache_hit =
+        self->card_blur_cache != nullptr &&
+        identity != nullptr &&
+        identity == self->card_blur_source_node &&
+        std::fabs(self->card_blur_w - w) < 0.5f &&
+        std::fabs(self->card_blur_h - h) < 0.5f &&
+        self->card_blur_dark == dark;
+    if (cache_hit) {
+        return self->card_blur_cache;
+    }
+
+    GtkNative* native = gtk_widget_get_native(widget);
+    GskRenderer* renderer = native ? gtk_native_get_renderer(native) : nullptr;
+    if (!renderer) {
+        return nullptr;
+    }
+
+    GdkTexture* tex = orion_liquid_glass_render_card_backdrop(renderer, bg_node, w, h, dark);
+    if (!tex) {
+        return nullptr;
+    }
+
+    g_clear_object(&self->card_blur_cache);
+    self->card_blur_cache = tex;
+    g_clear_pointer(&self->card_blur_source_node, gsk_render_node_unref);
+    if (identity) {
+        self->card_blur_source_node = gsk_render_node_ref(identity);
+    }
+    self->card_blur_w = w;
+    self->card_blur_h = h;
+    self->card_blur_dark = dark;
+    return self->card_blur_cache;
+}
+
+static void
+main_window_unmap(GtkWidget* widget)
+{
+    clear_card_blur_cache(MAIN_WINDOW(widget));
+    GTK_WIDGET_CLASS(main_window_parent_class)->unmap(widget);
+}
+
+static void
 main_window_snapshot(GtkWidget* widget, GtkSnapshot* snapshot)
 {
     MainWindow* self = MAIN_WINDOW(widget);
     if (gtk_widget_has_css_class(widget, "orion-hc")) {
+        clear_card_blur_cache(self);
         GTK_WIDGET_CLASS(main_window_parent_class)->snapshot(widget, snapshot);
         return;
     }
@@ -5927,6 +6039,7 @@ main_window_snapshot(GtkWidget* widget, GtkSnapshot* snapshot)
         !adw_tab_overview_get_open(self->tab_overview);
 
     if (!is_dialog_host || !base_content || (!has_visible_dialog && !has_cmd_bar)) {
+        clear_card_blur_cache(self);
         GTK_WIDGET_CLASS(main_window_parent_class)->snapshot(widget, snapshot);
         return;
     }
@@ -6027,8 +6140,11 @@ main_window_snapshot(GtkWidget* widget, GtkSnapshot* snapshot)
 
                 // Single unified opacity group for both the GPU frosted backdrop and the card UI:
                 // zero double-blending on Frame 0 and one fewer offscreen FBO per frame.
-                orion_liquid_glass_append_card(
-                    base_target, under_node, w, h, &anim_rect, 16.0f * scale, 1.0f, dark);
+                GdkTexture* cmd_blur_tex = (!has_visible_dialog)
+                    ? acquire_card_blur_backdrop(self, widget, under_node, w, h, dark)
+                    : nullptr;
+                orion_liquid_glass_append_card_with_backdrop(
+                    base_target, under_node, cmd_blur_tex, w, h, &anim_rect, 16.0f * scale, 1.0f, dark);
 
                 if (xform_active) {
                     const graphene_point_t pivot = GRAPHENE_POINT_INIT(px, py + dy);
@@ -6065,8 +6181,9 @@ main_window_snapshot(GtkWidget* widget, GtkSnapshot* snapshot)
     }
 
     // 2. Render each presented AdwDialog (Touch ID / Passkeys / Keychain / Alerts / Settings)
-    //    over a live GPU Tahoe Liquid Glass card sampling bg_node.
+    //    over a live GPU Tahoe Liquid Glass card sampling bg_node (reusing cached 0.25x blur).
     if (has_visible_dialog) {
+        GdkTexture* dialog_blur_tex = acquire_card_blur_backdrop(self, widget, bg_node, w, h, dark);
         for (GtkWidget* dlg = gtk_widget_get_next_sibling(base_content);
              dlg != nullptr;
              dlg = gtk_widget_get_next_sibling(dlg)) {
@@ -6108,8 +6225,8 @@ main_window_snapshot(GtkWidget* widget, GtkSnapshot* snapshot)
                     }
                 }
 
-                orion_liquid_glass_append_card(
-                    snapshot, bg_node, w, h, &card_rect, 18.0f, card_opacity, dark);
+                orion_liquid_glass_append_card_with_backdrop(
+                    snapshot, bg_node, dialog_blur_tex, w, h, &card_rect, 18.0f, card_opacity, dark);
 
                 if (ancestor_opacity < 0.999f) {
                     gtk_snapshot_push_opacity(snapshot, ancestor_opacity);
@@ -6206,6 +6323,7 @@ main_window_class_init(MainWindowClass* klass)
 
     
     GtkWidgetClass* widget_class = GTK_WIDGET_CLASS(klass);
+    widget_class->unmap = main_window_unmap;
     widget_class->snapshot = main_window_snapshot;
 
 	gtk_widget_class_set_template_from_resource(widget_class, GRESOURCE_PREFIX "/src/window/main_window/main_window.ui");

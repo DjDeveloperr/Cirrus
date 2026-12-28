@@ -24,7 +24,7 @@ struct _DownloadsItemWidget
 
     DownloadsItem* item;
     guint pulse_tick_id;
-    gint64 last_pulse_us;
+    bool is_indeterminate_downloading;
 };
 
 struct _DownloadsItemWidgetClass
@@ -134,32 +134,37 @@ static void
 stop_progress_pulse(DownloadsItemWidget* self)
 {
     if (self && self->pulse_tick_id != 0) {
-        if (self->progress_bar) {
-            gtk_widget_remove_tick_callback(GTK_WIDGET(self->progress_bar), self->pulse_tick_id);
-        }
+        g_source_remove(self->pulse_tick_id);
         self->pulse_tick_id = 0;
-        self->last_pulse_us = 0;
     }
 }
 
 static gboolean
-on_progress_pulse_tick(GtkWidget* widget, GdkFrameClock* clock, gpointer user_data)
+on_progress_pulse_timer(gpointer user_data)
 {
     DownloadsItemWidget* self = APP_DOWNLOADS_ITEM_WIDGET(user_data);
-    if (!self->item ||
+    if (!self->progress_bar ||
+        !self->item ||
+        !self->is_indeterminate_downloading ||
         downloads_item_get_operation_state(self->item) != orion::DownloadOperationState::downloading ||
-        !gtk_widget_get_mapped(widget)) {
+        !gtk_widget_get_mapped(GTK_WIDGET(self->progress_bar))) {
         self->pulse_tick_id = 0;
-        self->last_pulse_us = 0;
         return G_SOURCE_REMOVE;
     }
 
-    const gint64 now_us = clock ? gdk_frame_clock_get_frame_time(clock) : g_get_monotonic_time();
-    if (self->last_pulse_us == 0 || (now_us - self->last_pulse_us) >= 60'000) {
-        self->last_pulse_us = now_us;
-        gtk_progress_bar_pulse(GTK_PROGRESS_BAR(widget));
-    }
+    gtk_progress_bar_pulse(self->progress_bar);
     return G_SOURCE_CONTINUE;
+}
+
+static void
+start_progress_pulse_if_mapped(DownloadsItemWidget* self)
+{
+    if (!self || !self->progress_bar || !self->is_indeterminate_downloading) {
+        return;
+    }
+    if (self->pulse_tick_id == 0 && gtk_widget_get_mapped(GTK_WIDGET(self->progress_bar))) {
+        self->pulse_tick_id = g_timeout_add(60, on_progress_pulse_timer, self);
+    }
 }
 
 //the result of this is typecast to double in blueprint, but for some reason, it instead expects a float
@@ -172,23 +177,21 @@ get_progress_bar_fraction(DownloadsItemWidget* self, int64_t total_size, int64_t
     {
         if(orion::DownloadOperationState(operation_state) == orion::DownloadOperationState::downloading)
         {
-            GtkProgressBar* progress_bar = self->progress_bar;
-            if (progress_bar && self->pulse_tick_id == 0) {
-                self->last_pulse_us = 0;
-                self->pulse_tick_id = gtk_widget_add_tick_callback(
-                    GTK_WIDGET(progress_bar), on_progress_pulse_tick, self, NULL);
-            }
-            if (progress_bar) {
-                gtk_progress_bar_pulse(progress_bar);
+            self->is_indeterminate_downloading = true;
+            start_progress_pulse_if_mapped(self);
+            if (self->progress_bar && gtk_widget_get_mapped(GTK_WIDGET(self->progress_bar))) {
+                gtk_progress_bar_pulse(self->progress_bar);
             }
             return 0.0f;
         }
         else
         {
+            self->is_indeterminate_downloading = false;
             stop_progress_pulse(self);
             return 1.0f;
         }
     }
+    self->is_indeterminate_downloading = false;
     stop_progress_pulse(self);
     float unrefined_fraction = (double)current_size/(double)total_size; 
     float refined_fraction = std::clamp(unrefined_fraction, 0.0f, 1.0f);
@@ -343,8 +346,20 @@ static void
 downloads_item_widget_init(DownloadsItemWidget* win)
 {
 	win->pulse_tick_id = 0;
-	win->last_pulse_us = 0;
+	win->is_indeterminate_downloading = false;
 	gtk_widget_init_template(GTK_WIDGET(win));
+}
+
+static void
+downloads_item_widget_map(GtkWidget* widget)
+{
+    GTK_WIDGET_CLASS(downloads_item_widget_parent_class)->map(widget);
+    DownloadsItemWidget* self = APP_DOWNLOADS_ITEM_WIDGET(widget);
+    if (self->item &&
+        self->is_indeterminate_downloading &&
+        downloads_item_get_operation_state(self->item) == orion::DownloadOperationState::downloading) {
+        start_progress_pulse_if_mapped(self);
+    }
 }
 
 static void
@@ -384,6 +399,8 @@ downloads_item_widget_set_item(DownloadsItemWidget* self, DownloadsItem* item)
 {
     if(self->item != item)
     {
+        self->is_indeterminate_downloading = false;
+        stop_progress_pulse(self);
         g_clear_object(&self->item);
         if(item)
         {
@@ -424,6 +441,7 @@ downloads_item_widget_class_init(DownloadsItemWidgetClass* klass)
     obj_signals[CONTEXT_MENU_CLOSED] = g_signal_new("context-menu-closed", G_OBJECT_CLASS_TYPE(object_class), GSignalFlags(0), 0, NULL, NULL, g_cclosure_marshal_VOID__VOID, G_TYPE_NONE, 0);
 
     GtkWidgetClass* widget_class = GTK_WIDGET_CLASS(klass);
+    widget_class->map = downloads_item_widget_map;
     widget_class->unmap = downloads_item_widget_unmap;
     gtk_widget_class_set_template_from_resource(widget_class, GRESOURCE_PREFIX "/src/window/columnview/downloads_item_widget.ui");
     gtk_widget_class_bind_template_child(widget_class, DownloadsItemWidget, file_icon);

@@ -43,6 +43,8 @@ struct CppWrapper {
     orion::ObserverId show_favicons_inside_tabs_observer;
     orion::ObserverId sidebar_page_observer;
     orion::ObserverId tab_layout_observer;
+    guint bookmarks_search_debounce_id = 0;
+    guint reading_list_search_debounce_id = 0;
 };
 
 }
@@ -527,6 +529,8 @@ tabs_window_selection_list_view_reload(GtkListView* view, orion::ProfileId profi
             
             g_signal_connect(selection, "window-selected", G_CALLBACK(on_tabs_window_window_selection_model_window_selected), view);
             gtk_list_view_set_model(view, GTK_SELECTION_MODEL(selection));
+            g_object_unref(selection);
+            g_object_unref(store);
         });
     });
 }
@@ -551,11 +555,23 @@ on_tabs_window_selection_list_view_map(GtkListView* view, gpointer user_data)
     orion::gtk::WeakRefWrapper view_weak(view);
     orion::ObserverId* observer_id = new orion::ObserverId;
     *observer_id = global_core_api->windows_change().add_observer([view_weak](const orion::WindowsChange& change){
+        // Skip full spaces list rebuild when only selected_tab_id (or other non-list fields) changed.
+        const bool list_relevant =
+            !change.created.empty()
+            || !change.deleted.empty()
+            || change.updated_name
+            || change.updated_icon_name
+            || change.updated_seq_num
+            || change.updated_is_tab_group
+            || change.updated_is_private;
+        if (!list_relevant) return;
+
         auto view_strong = view_weak.lock();
         if (!view_strong) return;
         GtkListView* view = GTK_LIST_VIEW(view_strong.get());
 
         MainWindow* win = MAIN_WINDOW(gtk_widget_get_root(GTK_WIDGET(view)));
+        if (!win) return;
         orion::ProfileId profile_id = main_window_get_current_profile_id(win);
         orion::WindowId this_window_id = main_window_get_window_id(win);
         
@@ -588,6 +604,21 @@ setup_context_menus(Sidebar* self)
     orion::gtk::setup_context_menu(builder, GTK_WIDGET(self), &self->bookmarks_column_view_popover_menu, "bookmarks_dialog_bookmarks_column_view_context_menu");
 
 	g_object_unref(builder);
+}
+
+static void
+sidebar_dispose(GObject* gobject)
+{
+    Sidebar* self = APP_SIDEBAR(gobject);
+    if (self->cpp_wrapper.bookmarks_search_debounce_id != 0) {
+        g_source_remove(self->cpp_wrapper.bookmarks_search_debounce_id);
+        self->cpp_wrapper.bookmarks_search_debounce_id = 0;
+    }
+    if (self->cpp_wrapper.reading_list_search_debounce_id != 0) {
+        g_source_remove(self->cpp_wrapper.reading_list_search_debounce_id);
+        self->cpp_wrapper.reading_list_search_debounce_id = 0;
+    }
+    G_OBJECT_CLASS(sidebar_parent_class)->dispose(gobject);
 }
 
 static void
@@ -753,40 +784,68 @@ sidebar_unrealize(Sidebar* self, gpointer user_data)
     sidebar_layout_sections_detach(self);
 }
 
-static void
-on_reading_list_entry_changed(GtkEditable *editable, gpointer user_data)
+static constexpr guint k_sidebar_search_debounce_ms = 150;
+
+static gboolean
+on_reading_list_search_debounce_timeout(gpointer user_data)
 {
     Sidebar* sidebar = APP_SIDEBAR(user_data);
+    sidebar->cpp_wrapper.reading_list_search_debounce_id = 0;
 
-    const char *text = gtk_editable_get_text(editable);
-    std::string text_str(text);
-    orion::log_debug("on_bookmarks_entry_changed: text: '%s'", text);
+    const char* text = gtk_editable_get_text(GTK_EDITABLE(sidebar->reading_list_entry));
+    std::string text_str(text ? text : "");
+    orion::log_debug("on_reading_list_entry_changed: text: '%s'", text_str.c_str());
 
     bool show_read = get_sidebar_readinglist_show_read(sidebar);
-    if (text_str.length() > 0)
-    {
+    if (text_str.length() > 0) {
         reading_list_list_view_refetch_data(sidebar->reading_list_list_view, text_str, show_read);
-    }else
-    {
+    } else {
         reading_list_list_view_refetch_data(sidebar->reading_list_list_view, "", show_read);
     }
+    return G_SOURCE_REMOVE;
 }
 
 static void
-on_bookmarks_entry_changed(GtkEditable *editable, gpointer user_data)
+on_reading_list_entry_changed(GtkEditable* /*editable*/, gpointer user_data)
 {
     Sidebar* sidebar = APP_SIDEBAR(user_data);
+    if (sidebar->cpp_wrapper.reading_list_search_debounce_id != 0) {
+        g_source_remove(sidebar->cpp_wrapper.reading_list_search_debounce_id);
+    }
+    sidebar->cpp_wrapper.reading_list_search_debounce_id = g_timeout_add(
+        k_sidebar_search_debounce_ms,
+        on_reading_list_search_debounce_timeout,
+        sidebar);
+}
 
-    const char *text = gtk_editable_get_text(editable);
-    std::string text_str(text);
-    orion::log_debug("on_bookmarks_entry_changed: text: '%s'", text);
-    if (text_str.length() > 0)
-    {
+static gboolean
+on_bookmarks_search_debounce_timeout(gpointer user_data)
+{
+    Sidebar* sidebar = APP_SIDEBAR(user_data);
+    sidebar->cpp_wrapper.bookmarks_search_debounce_id = 0;
+
+    const char* text = gtk_editable_get_text(GTK_EDITABLE(sidebar->bookmarks_entry));
+    std::string text_str(text ? text : "");
+    orion::log_debug("on_bookmarks_entry_changed: text: '%s'", text_str.c_str());
+    if (text_str.length() > 0) {
         sidebar_bookmarks_column_view_map_flat_query(sidebar->bookmarks_columnview, sidebar, std::move(text_str));
-    }else
-    {
+    } else {
         sidebar_bookmarks_column_view_map(sidebar->bookmarks_columnview, sidebar);
     }
+    return G_SOURCE_REMOVE;
+}
+
+static void
+on_bookmarks_entry_changed(GtkEditable* /*editable*/, gpointer user_data)
+{
+    Sidebar* sidebar = APP_SIDEBAR(user_data);
+    if (sidebar->cpp_wrapper.bookmarks_search_debounce_id != 0) {
+        g_source_remove(sidebar->cpp_wrapper.bookmarks_search_debounce_id);
+    }
+    sidebar->cpp_wrapper.bookmarks_search_debounce_id = g_timeout_add(
+        k_sidebar_search_debounce_ms,
+        on_bookmarks_search_debounce_timeout,
+        sidebar);
 }
 /*
 static void
@@ -989,6 +1048,7 @@ sidebar_root(GtkWidget* self)
 static void
 sidebar_class_init(SidebarClass* klass)
 {
+    G_OBJECT_CLASS(klass)->dispose = sidebar_dispose;
     G_OBJECT_CLASS(klass)->finalize = sidebar_finalize;
     GtkWidgetClass* widget_class = GTK_WIDGET_CLASS(klass);
     widget_class->root = sidebar_root;
