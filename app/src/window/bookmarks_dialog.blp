@@ -17,8 +17,8 @@ SizeGroup {
 }
 
 template $BookmarksDialog: Adw.Dialog {
-  content-width: 1000;
-  content-height: 700;
+  content-width: 840;
+  content-height: 580;
   title: _("Library");
   name: "bookmarks-dialog";
   styles [
@@ -37,94 +37,94 @@ template $BookmarksDialog: Adw.Dialog {
         content: ListBox sidebar_list_box {
           styles [
           ]
-          margin-top:20;
-          margin-start:20;
-          margin-end:20;
-          margin-bottom:20;
+          margin-top:10;
+          margin-start:10;
+          margin-end:10;
+          margin-bottom:10;
           vexpand:true;
           show-separators:false;
           activate-on-single-click:true;
           Box history{
             Image {
-              margin-top:7;
-              margin-start:7;
-              margin-end:9;
-              margin-bottom:7;
+              margin-top:5;
+              margin-start:6;
+              margin-end:8;
+              margin-bottom:5;
               icon-name:"clock-alt-symbolic";
-              pixel-size:24;
+              pixel-size:16;
             }
             Label {
-              margin-end:20;
+              margin-end:12;
               label:_("History");
             }
           }
           Box bookmarks{
             Image {
-              margin-top:7;
-              margin-start:7;
-              margin-end:9;
-              margin-bottom:7;
+              margin-top:5;
+              margin-start:6;
+              margin-end:8;
+              margin-bottom:5;
               icon-name:"bookmark-filled-symbolic";
-              pixel-size:24;
+              pixel-size:16;
             }
             Label {
-              margin-end:20;
+              margin-end:12;
               label:_("Bookmarks");
             }
           }
           Box reading_list {
             Image {
-              margin-top:7;
-              margin-start:7;
-              margin-end:9;
-              margin-bottom:7;
+              margin-top:5;
+              margin-start:6;
+              margin-end:8;
+              margin-bottom:5;
               icon-name:"open-book-symbolic"; //TODO: find a glasses icon
-              pixel-size:24;
+              pixel-size:16;
             }
             Label {
-              margin-end:20;
+              margin-end:12;
               label:_("Reading List");
             }
           }
           Box passwords{
             Image {
-              margin-top:7;
-              margin-start:7;
-              margin-end:9;
-              margin-bottom:7;
+              margin-top:5;
+              margin-start:6;
+              margin-end:8;
+              margin-bottom:5;
               icon-name:"key4-symbolic";
-              pixel-size:24;
+              pixel-size:16;
             }
             Label {
-              margin-end:20;
+              margin-end:12;
               label:_("Passwords");
             }
           }
           Box extensions{
             Image {
-              margin-top:7;
-              margin-start:7;
-              margin-end:9;
-              margin-bottom:7;
+              margin-top:5;
+              margin-start:6;
+              margin-end:8;
+              margin-bottom:5;
               icon-name:"puzzle-piece-symbolic";
-              pixel-size:24;
+              pixel-size:16;
             }
             Label {
-              margin-end:20;
+              margin-end:12;
               label:_("Extensions");
             }
           }
           Box profiles{
             Image {
-              margin-top:7;
-              margin-start:7;
-              margin-end:9;
-              margin-bottom:7;
+              margin-top:5;
+              margin-start:6;
+              margin-end:8;
+              margin-bottom:5;
               icon-name:"person-symbolic";
-              pixel-size:24;
+              pixel-size:16;
             }
             Label {
-              margin-end:20;
+              margin-end:12;
               label:_("Profiles");
             }
           }

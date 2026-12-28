@@ -53,6 +53,7 @@
 #include "window/main_window/header/bookmarks_bar.h"
 #include "window/main_window/sidebar/reading_list_toggle_group.h"
 #include "window/main_window/sidebar/sidebar.h"
+#include "cirruskit/cirrus_kit.h"
 #include "window/main_window/js_sidebar/js_sidebar.h"
 #include "window/search_recommendations.h"
 #include "window/window_list_box.h"
@@ -5336,8 +5337,13 @@ key_pressed_cb(GtkEventControllerKey* controller, guint keyval, guint keycode, G
 // note that when gtk_widget_init_template() is called, each child widget
 // is not a descendant of the main window yet, so the main window pointer
 // cannot be retrieved using gtk_widget_get_root() or similar in the child
-static constexpr double kSidebarWidthDefault = 240.0;
-static constexpr double kSidebarWidthMin = 160.0;
+static double
+default_sidebar_width()
+{
+    return std::max(156.0, std::round(212.0 * cirruskit::ui_scale_factor()));
+}
+
+static constexpr double kSidebarWidthMin = 148.0;
 static constexpr double kSidebarWidthMax = 520.0;
 
 static std::string
@@ -5361,7 +5367,7 @@ load_saved_sidebar_width()
             return w;
         }
     }
-    return kSidebarWidthDefault;
+    return default_sidebar_width();
 }
 
 static void
@@ -5384,7 +5390,7 @@ main_window_apply_sidebar_width(MainWindow* self, double width)
     int win_w = gtk_widget_get_width(GTK_WIDGET(self));
     double max_allowed = kSidebarWidthMax;
     if (win_w > 0) {
-        max_allowed = std::min(kSidebarWidthMax, std::max(kSidebarWidthDefault, win_w * 0.5));
+        max_allowed = std::min(kSidebarWidthMax, std::max(default_sidebar_width(), win_w * 0.5));
     }
     double clamped = std::round(std::clamp(width, kSidebarWidthMin, max_allowed));
     self->sidebar_width = clamped;
@@ -5438,7 +5444,7 @@ on_sidebar_resize_double_click(GtkGestureClick* gesture, gint n_press, gdouble x
 {
     if (n_press == 2) {
         MainWindow* self = MAIN_WINDOW(user_data);
-        main_window_apply_sidebar_width(self, kSidebarWidthDefault);
+        main_window_apply_sidebar_width(self, default_sidebar_width());
         save_sidebar_width(self->sidebar_width);
     }
 }
@@ -6172,6 +6178,7 @@ main_window_class_init(MainWindowClass* klass)
 	GdkDisplay* display = gdk_display_get_default();
 	gtk_style_context_add_provider_for_display(display, GTK_STYLE_PROVIDER(provider), GTK_STYLE_PROVIDER_PRIORITY_USER);
     g_object_unref(provider);
+    cirruskit::install_ui_scale_css_provider();
 
     gtk_widget_class_bind_template_child(widget_class, MainWindow, header_bar);
     gtk_widget_class_bind_template_child(widget_class, MainWindow, bookmarks_bar);

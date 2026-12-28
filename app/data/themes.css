@@ -2,7 +2,31 @@
 * {
   --margin-near: 6px;
   --small-button-icon-size: 12px;
-  --address-entry-min-width: 300px;
+  --address-entry-min-width: 260px;
+  --cirrus-ctrl-h: 28px;
+  --cirrus-ctrl-pad-y: 2px;
+  --cirrus-ctrl-pad-x: 10px;
+  --cirrus-pill-h: 32px;
+  --cirrus-pill-btn: 28px;
+  --cirrus-url-inline-btn: 24px;
+  --cirrus-addr-pad-x: 34px;
+  --cirrus-bar-pad-y: 7px;
+  --cirrus-bar-pad-x: 10px;
+  --cirrus-sidebar-topbar-h: 46px;
+  --cirrus-tab-row-h: 31px;
+  --cirrus-icon-md: 15px;
+  --cirrus-icon-sm: 13px;
+  --cirrus-settings-nav-h: 30px;
+  --cirrus-settings-row-h: 42px;
+  --cirrus-settings-hdr-pad-y: 10px;
+  --cirrus-settings-hdr-pad-x: 20px;
+  --cirrus-settings-rail-pad-t: 14px;
+  --cirrus-settings-rail-pad-x: 14px;
+  --cirrus-menu-row-h: 24px;
+  --cirrus-menu-pad: 5px;
+  --cirrus-omnibox-row-h: 32px;
+  --cirrus-cmd-input-h: 46px;
+  --cirrus-cmd-row-h: 34px;
   --highlight-outline-color: color(from var(--accent-color) srgb r g b / 0.5);/*rgba(239, 134, 97, 0.7)*/
   /* This should be very similar to default Adwaita's GtkButton not-hovered background color */
   --adw-button-bg-color: color-mix(in srgb,
@@ -1787,9 +1811,9 @@ dimming {
 }
 
 #main-window.orion-sidebar-layout .orion-sidebar-topbar {
-  min-height: 48px;
-  padding: 6px 10px;
-  margin-bottom: 6px;
+  min-height: var(--cirrus-sidebar-topbar-h);
+  padding: var(--cirrus-bar-pad-y) var(--cirrus-bar-pad-x);
+  margin-bottom: 4px;
 }
 
 #main-window.orion-sidebar-layout #sidebar .navigation-sidebar {
@@ -1858,20 +1882,20 @@ dimming {
 #main-window .orion-nav-host .toolbar-button,
 #main-window #header-bar-box .toolbar-button,
 #main-window #header-bar-box .toolbar-button > button {
-  min-width: 34px;
-  min-height: 34px;
+  min-width: var(--cirrus-pill-h);
+  min-height: var(--cirrus-pill-h);
   padding: 0;
   border-radius: 9999px;
   background: none;
   box-shadow: none;
   color: var(--orion-icon-default, var(--orion-text-secondary));
-  -gtk-icon-size: 18px;
+  -gtk-icon-size: var(--cirrus-icon-md);
   transition: background-color 100ms ease-out, color 100ms ease-out;
 }
 
 #main-window .orion-sidebar-topbar .orion-chrome-icon-button,
 #main-window .orion-sidebar-topbar .orion-chrome-icon-button image {
-  -gtk-icon-size: 20px;
+  -gtk-icon-size: var(--cirrus-icon-md);
 }
 
 #main-window .orion-chrome-icon-button:backdrop,
@@ -2008,7 +2032,7 @@ list.orion-omnibox-list > row.orion-omnibox-row {
   background-color: transparent;
   padding: 0;
   margin: 1px 0;
-  min-height: 36px;
+  min-height: var(--cirrus-omnibox-row-h);
   transition: background-color 70ms ease-out;
 }
 
@@ -2029,7 +2053,7 @@ list.orion-omnibox-list > row.orion-omnibox-action-row {
 }
 
 list.orion-omnibox-list > row.orion-omnibox-search-row {
-  min-height: 34px;
+  min-height: var(--cirrus-omnibox-row-h);
 }
 
 .orion-omnibox-icon {
@@ -2132,11 +2156,11 @@ list.orion-omnibox-list > row.orion-omnibox-row:selected .orion-omnibox-badge {
 /* Address pill in the sidebar */
 #main-window .orion-address-host #address-entry {
   min-width: 0;
-  min-height: 36px;
+  min-height: var(--cirrus-pill-h);
   border-radius: 10px;
   background-color: var(--orion-chrome-fill);
   box-shadow: inset 0 0 0 1px var(--orion-chrome-stroke);
-  font-size: 13.5px;
+  font-size: 13px;
 }
 
 #main-window .orion-address-host #address-entry:focus-within {
@@ -2159,10 +2183,10 @@ list.orion-omnibox-list > row.orion-omnibox-row:selected .orion-omnibox-badge {
 #main-window.orion-sidebar-layout #sidebar .navigation-sidebar > row,
 #main-window.orion-sidebar-layout #sidebar .navigation-sidebar > child,
 #main-window .orion-sidebar-row {
-  min-height: 34px;
+  min-height: var(--cirrus-tab-row-h);
   margin: 1px 0;
-  padding: 0 8px 0 10px;
-  border-radius: 8px;
+  padding: 0 7px 0 9px;
+  border-radius: 7px;
   border: none;
   outline: none;
   background: none;
@@ -2498,8 +2522,8 @@ list.orion-omnibox-list > row.orion-omnibox-row:selected .orion-omnibox-badge {
 }
 
 #main-window .orion-command-bar-input-row {
-  min-height: 54px;
-  padding: 0 14px 0 18px;
+  min-height: var(--cirrus-cmd-input-h);
+  padding: 0 12px 0 16px;
 }
 
 #main-window .orion-command-bar-search-icon {
@@ -2577,8 +2601,8 @@ list.orion-omnibox-list > row.orion-omnibox-row:selected .orion-omnibox-badge {
 }
 
 #main-window .orion-command-bar-row {
-  min-height: 38px;
-  padding: 0 12px 0 10px;
+  min-height: var(--cirrus-cmd-row-h);
+  padding: 0 10px 0 9px;
   margin: 1px 0;
   border-radius: 8px;
   border: 1px solid transparent;
@@ -2656,8 +2680,8 @@ list.orion-omnibox-list > row.orion-omnibox-row:selected .orion-omnibox-badge {
 }
 
 #main-window .orion-command-bar-footer {
-  min-height: 34px;
-  padding: 0 18px;
+  min-height: var(--cirrus-ctrl-h);
+  padding: 0 14px;
   border-top: 1px solid rgba(0, 0, 0, 0.07);
 }
 
@@ -2747,8 +2771,8 @@ list.orion-omnibox-list > row.orion-omnibox-row:selected .orion-omnibox-badge {
 
 #main-window.orion-sidebar-layout #header-bar-box,
 #main-window.orion-sidebar-layout #header-bar-box.mini-toolbar-header-bar-box {
-  padding: 10px 12px;
-  min-height: 34px;
+  padding: var(--cirrus-bar-pad-y) var(--cirrus-bar-pad-x);
+  min-height: var(--cirrus-pill-h);
 }
 
 /* Flush edge-to-edge browser viewport (zero bottom/right/left padding, zero rounded frame clipping) */
@@ -2789,7 +2813,7 @@ list.orion-omnibox-list > row.orion-omnibox-row:selected .orion-omnibox-badge {
 /* Left Nav Glass Capsule [ ‹ › ] & Right Action Glass Capsule [ ↓ ★ + ❐ ] */
 #main-window.orion-sidebar-layout #header-bar-box .orion-nav-cluster,
 #main-window.orion-sidebar-layout #header-bar-box box.orion-toolbar-actions {
-  min-height: 34px;
+  min-height: var(--cirrus-pill-h);
   padding: 0 2px;
   border-radius: 9999px;
   background-color: transparent;
@@ -2799,16 +2823,16 @@ list.orion-omnibox-list > row.orion-omnibox-row:selected .orion-omnibox-badge {
 }
 
 #main-window.orion-sidebar-layout #header-bar-box box.orion-toolbar-actions.orion-menu-pill {
-  min-width: 34px;
-  min-height: 34px;
+  min-width: var(--cirrus-pill-h);
+  min-height: var(--cirrus-pill-h);
   padding: 0;
-  margin-left: 6px;
+  margin-left: 5px;
 }
 
 #main-window.orion-sidebar-layout #header-bar-box #header-menu-button,
 #main-window.orion-sidebar-layout #header-bar-box #header-menu-button > button {
-  min-width: 34px;
-  min-height: 34px;
+  min-width: var(--cirrus-pill-h);
+  min-height: var(--cirrus-pill-h);
 }
 
 /* High-contrast fallback when GPU Liquid Glass is disabled */
@@ -2831,12 +2855,12 @@ list.orion-omnibox-list > row.orion-omnibox-row:selected .orion-omnibox-badge {
   border: none;
 }
 
-/* Collapsed sidebar toggle pill on the far left (exact 34x34 circular capsule) */
+/* Collapsed sidebar toggle pill on the far left (uniform circular capsule) */
 #main-window.orion-sidebar-layout #header-bar-box #show-sidebar {
-  min-width: 34px;
-  min-height: 34px;
+  min-width: var(--cirrus-pill-h);
+  min-height: var(--cirrus-pill-h);
   padding: 0;
-  margin: 0 6px 0 0;
+  margin: 0 5px 0 0;
   border-radius: 9999px;
   background-color: transparent;
   background-image: none;
@@ -2852,11 +2876,11 @@ list.orion-omnibox-list > row.orion-omnibox-row:selected .orion-omnibox-badge {
   background-color: rgba(255, 255, 255, 0.10);
 }
 
-/* Buttons nested inside floating glass capsules & sidebar topbar (uniform 30x30 + 16px SF Symbols) */
+/* Buttons nested inside floating glass capsules & sidebar topbar */
 #main-window.orion-sidebar-layout #header-bar-box .toolbar-button,
 #main-window.orion-sidebar-layout #header-bar-box .toolbar-button > button {
-  min-width: 30px;
-  min-height: 30px;
+  min-width: var(--cirrus-pill-btn);
+  min-height: var(--cirrus-pill-btn);
   padding: 0;
   margin: 0;
   border-radius: 9999px;
@@ -2864,13 +2888,13 @@ list.orion-omnibox-list > row.orion-omnibox-row:selected .orion-omnibox-badge {
   border: none;
   box-shadow: none;
   color: rgba(20, 20, 24, 0.86);
-  -gtk-icon-size: 16px;
+  -gtk-icon-size: var(--cirrus-icon-md);
   transition: background-color 90ms ease-out, color 90ms ease-out;
 }
 
 #main-window.orion-sidebar-layout .orion-chrome-icon-button {
-  min-width: 34px;
-  min-height: 34px;
+  min-width: var(--cirrus-pill-h);
+  min-height: var(--cirrus-pill-h);
   padding: 0;
   margin: 0;
   border-radius: 9999px;
@@ -2878,7 +2902,7 @@ list.orion-omnibox-list > row.orion-omnibox-row:selected .orion-omnibox-badge {
   border: none;
   box-shadow: none;
   color: rgba(20, 20, 24, 0.86);
-  -gtk-icon-size: 16px;
+  -gtk-icon-size: var(--cirrus-icon-md);
   transition: background-color 90ms ease-out, color 90ms ease-out;
 }
 
@@ -2891,7 +2915,7 @@ list.orion-omnibox-list > row.orion-omnibox-row:selected .orion-omnibox-badge {
 #main-window.orion-sidebar-layout #header-bar-box .toolbar-button image,
 #main-window.orion-sidebar-layout #header-bar-box .toolbar-button > button image,
 #main-window.orion-sidebar-layout .orion-sidebar-topbar .orion-chrome-icon-button image {
-  -gtk-icon-size: 16px;
+  -gtk-icon-size: var(--cirrus-icon-md);
 }
 
 #main-window.orion-sidebar-layout #header-bar-box .toolbar-button:hover,
@@ -2953,15 +2977,15 @@ list.orion-omnibox-list > row.orion-omnibox-row:selected .orion-omnibox-badge {
   margin-right: 14px;
 }
 
-/* Center Safari Tahoe Liquid Glass Smart URL Capsule (exact 34px uniform height) */
+/* Center Safari Tahoe Liquid Glass Smart URL Capsule */
 #main-window #header-bar-box #address-entry,
 #main-window #header-bar-box #address-entry.mini-toolbar-entry {
-  min-height: 34px;
+  min-height: var(--cirrus-pill-h);
   margin-top: 0;
   margin-bottom: 0;
-  padding: 0 38px;
+  padding: 0 var(--cirrus-addr-pad-x);
   border-radius: 9999px;
-  font-size: 13.5px;
+  font-size: 13px;
   font-weight: 500;
   background-color: transparent;
   background-image: none;
@@ -3025,15 +3049,15 @@ list.orion-omnibox-list > row.orion-omnibox-row:selected .orion-omnibox-badge {
 
 #main-window #header-bar-box .orion-url-inline-button,
 #main-window #header-bar-box .orion-url-start-overlay button {
-  min-width: 28px;
-  min-height: 28px;
+  min-width: var(--cirrus-url-inline-btn);
+  min-height: var(--cirrus-url-inline-btn);
   padding: 0;
   margin: 0;
   border-radius: 9999px;
   background: none;
   border: none;
   box-shadow: none;
-  -gtk-icon-size: 14px;
+  -gtk-icon-size: var(--cirrus-icon-sm);
   color: rgba(20, 20, 24, 0.72);
   transition: background-color 85ms ease-out, color 85ms ease-out;
 }
@@ -3999,9 +4023,9 @@ popover.menu > contents .view,
 }
 
 #main-window popover.orion-main-menu-popover modelbutton {
-  min-height: 25px;
-  padding: 1px 10px;
-  font-size: 13px;
+  min-height: var(--cirrus-menu-row-h);
+  padding: 1px 9px;
+  font-size: 12.5px;
   border-radius: 8px;
 }
 
@@ -4255,42 +4279,42 @@ popover.menu > contents > stack > box,
 popover.menu > contents > scrolledwindow > viewport > stack > box,
 #main-window popover.menu > contents > stack > box,
 #main-window popover.menu > contents > scrolledwindow > viewport > stack > box {
-  padding: 5px;
+  padding: var(--cirrus-menu-pad);
 }
 
 #main-window popover.orion-autofill-popover > contents {
-  padding: 5px;
+  padding: var(--cirrus-menu-pad);
 }
 
 popover.menu modelbutton,
 #main-window popover.menu modelbutton,
 #main-window popover.orion-autofill-popover modelbutton {
-  min-height: 24px;
-  padding: 1px 10px;
-  font-size: 13px;
+  min-height: var(--cirrus-menu-row-h);
+  padding: 1px 9px;
+  font-size: 12.5px;
   border-radius: 8px;
   transition: background-color 85ms ease-out;
 }
 
 popover.menu modelbutton arrow,
 #main-window popover.menu modelbutton arrow {
-  min-width: 12px;
-  min-height: 12px;
-  -gtk-icon-size: 12px;
+  min-width: var(--cirrus-icon-sm);
+  min-height: var(--cirrus-icon-sm);
+  -gtk-icon-size: var(--cirrus-icon-sm);
 }
 
 popover.menu accelerator,
 #main-window popover.menu accelerator {
-  font-size: 11.5px;
+  font-size: 11px;
 }
 
 popover.menu list > row,
 popover.menu listview > row,
 #main-window popover.menu list > row,
 #main-window popover.menu listview > row {
-  min-height: 25px;
-  padding: 2px 10px;
-  font-size: 13px;
+  min-height: var(--cirrus-menu-row-h);
+  padding: 2px 9px;
+  font-size: 12.5px;
   border-radius: 8px;
 }
 
@@ -4711,10 +4735,11 @@ popover.menu separator,
 
 /* Default (classic vertical tabs) inner pill styling */
 #tabs-list-view.orion-animated-tab-list > row .orion-tab-row-inner {
-  min-height: 36px;
-  margin: 2px 6px;
-  padding: 0 8px;
-  border-radius: 8px;
+  min-height: var(--cirrus-tab-row-h);
+  margin: 1px 5px;
+  padding: 0 7px;
+  border-radius: 7px;
+  font-size: 13px;
   transition: background-color 90ms ease-out, color 90ms ease-out, box-shadow 90ms ease-out;
 }
 
@@ -4729,15 +4754,15 @@ popover.menu separator,
 /* Liquid Glass sidebar layout inner pill styling */
 #main-window.orion-sidebar-layout #sidebar #tabs-list-view.orion-animated-tab-list > row .orion-tab-row-inner,
 #main-window.orion-sidebar-layout #sidebar .orion-pinned-grid > child .orion-pinned-tab-inner {
-  min-height: 36px;
+  min-height: var(--cirrus-tab-row-h);
   margin: 1px 0;
-  padding: 0 7px 0 9px;
-  border-radius: 9px;
+  padding: 0 6px 0 8px;
+  border-radius: 8px;
   border: none;
   outline: none;
   background: none;
   box-shadow: none;
-  font-size: 14px;
+  font-size: 13px;
   color: var(--orion-text-secondary);
   transition: background-color 90ms ease-out, color 90ms ease-out, box-shadow 90ms ease-out;
 }
@@ -4958,6 +4983,8 @@ dialog.cirrus-sheet-host.bottom-sheet bottom-sheet > sheet {
 
 .cirrus-settings-dialog headerbar,
 .cirrus-library-dialog headerbar {
+  min-height: var(--cirrus-sidebar-topbar-h);
+  padding: 0 6px;
   background-color: transparent;
   background-image: none;
   box-shadow: none;
@@ -4987,8 +5014,8 @@ dialog.cirrus-sheet-host.bottom-sheet bottom-sheet > sheet {
 }
 
 .cirrus-settings-rail-title {
-  padding: 20px 18px 10px 18px;
-  font-size: 12px;
+  padding: var(--cirrus-settings-rail-pad-t) var(--cirrus-settings-rail-pad-x) 6px var(--cirrus-settings-rail-pad-x);
+  font-size: 11px;
   font-weight: 700;
   letter-spacing: 0.4px;
   text-transform: uppercase;
@@ -5002,14 +5029,14 @@ dialog.cirrus-sheet-host.bottom-sheet bottom-sheet > sheet {
 
 .cirrus-settings-nav-list {
   background-color: transparent;
-  padding: 4px 10px 14px 10px;
+  padding: 3px 8px 10px 8px;
 }
 
 .cirrus-settings-nav-list > row.cirrus-settings-nav-row {
-  min-height: 36px;
-  padding: 0 12px;
-  margin-bottom: 3px;
-  border-radius: 9px;
+  min-height: var(--cirrus-settings-nav-h);
+  padding: 0 10px;
+  margin-bottom: 2px;
+  border-radius: 8px;
   background-color: transparent;
   background-image: none;
   box-shadow: none;
@@ -5070,7 +5097,7 @@ dialog.cirrus-sheet-host.bottom-sheet bottom-sheet > sheet {
 }
 
 .cirrus-settings-nav-label {
-  font-size: 13.5px;
+  font-size: 13px;
 }
 
 /* Right detail pane & header */
@@ -5079,7 +5106,7 @@ dialog.cirrus-sheet-host.bottom-sheet bottom-sheet > sheet {
 }
 
 .cirrus-settings-detail-header {
-  padding: 16px 18px 14px 28px;
+  padding: var(--cirrus-settings-hdr-pad-y) 14px var(--cirrus-settings-hdr-pad-y) var(--cirrus-settings-hdr-pad-x);
   border-bottom: 1px solid rgba(0, 0, 0, 0.065);
 }
 
@@ -5089,9 +5116,9 @@ dialog.cirrus-sheet-host.bottom-sheet bottom-sheet > sheet {
 }
 
 .cirrus-settings-detail-title {
-  font-size: 18px;
+  font-size: 15.5px;
   font-weight: 700;
-  letter-spacing: -0.35px;
+  letter-spacing: -0.3px;
   color: #141418;
 }
 
@@ -5101,7 +5128,7 @@ dialog.cirrus-sheet-host.bottom-sheet bottom-sheet > sheet {
 }
 
 .cirrus-settings-stack > scrolledwindow {
-  padding: 4px 20px 18px 20px;
+  padding: 2px 16px 12px 16px;
 }
 
 .cirrus-settings-stack grid > box > label {
@@ -5127,12 +5154,12 @@ dialog.cirrus-sheet-host.bottom-sheet bottom-sheet > sheet {
 }
 
 .cirrus-settings-stack preferencesgroup list.boxed-list > row {
-  padding: 8px 14px;
-  min-height: 54px;
+  padding: 5px 12px;
+  min-height: var(--cirrus-settings-row-h);
 }
 
 .cirrus-settings-stack preferencesgroup > box > box.header {
-  margin-bottom: 10px;
+  margin-bottom: 6px;
 }
 
 /* Tahoe switches (emerald green active, clean glass off) */
@@ -5269,14 +5296,19 @@ dialog.cirrus-sheet-host.bottom-sheet bottom-sheet > sheet {
 
 .cirrus-settings-dialog entry,
 .cirrus-library-dialog entry,
+dialog.cirrus-sheet-host entry,
 .cirrus-settings-dialog dropdown > button,
 .cirrus-library-dialog dropdown > button,
+dialog.cirrus-sheet-host dropdown > button,
 .cirrus-settings-dialog combobox button,
 .cirrus-library-dialog combobox button,
+dialog.cirrus-sheet-host combobox button,
 .cirrus-settings-dialog button:not(.circular):not(.flat):not(.image-button):not(.orion-pill-button),
-.cirrus-library-dialog button:not(.circular):not(.flat):not(.image-button):not(.orion-pill-button) {
-  border-radius: 8px;
-  min-height: 32px;
+.cirrus-library-dialog button:not(.circular):not(.flat):not(.image-button):not(.orion-pill-button),
+dialog.cirrus-sheet-host button:not(.circular):not(.flat):not(.image-button):not(.orion-pill-button) {
+  border-radius: 7px;
+  min-height: var(--cirrus-ctrl-h);
+  padding: var(--cirrus-ctrl-pad-y) var(--cirrus-ctrl-pad-x);
   border: 1px solid rgba(0, 0, 0, 0.11);
   background-color: rgba(255, 255, 255, 0.90);
   background-image: none;
@@ -5285,30 +5317,46 @@ dialog.cirrus-sheet-host.bottom-sheet bottom-sheet > sheet {
   transition: background-color 110ms ease-out, border-color 110ms ease-out;
 }
 
+.cirrus-settings-dialog entry,
+.cirrus-library-dialog entry,
+dialog.cirrus-sheet-host entry {
+  padding: 0 var(--cirrus-ctrl-pad-x);
+}
+
 .cirrus-settings-dialog button:not(.circular):not(.flat):not(.image-button):not(.orion-pill-button):hover,
 .cirrus-settings-dialog dropdown > button:hover,
 .cirrus-library-dialog button:not(.circular):not(.flat):not(.image-button):not(.orion-pill-button):hover,
-.cirrus-library-dialog dropdown > button:hover {
+.cirrus-library-dialog dropdown > button:hover,
+dialog.cirrus-sheet-host button:not(.circular):not(.flat):not(.image-button):not(.orion-pill-button):hover,
+dialog.cirrus-sheet-host dropdown > button:hover {
   background-color: #ffffff;
   border-color: rgba(0, 0, 0, 0.18);
 }
 
 #main-window.orion-dark .cirrus-settings-dialog entry,
 #main-window.orion-dark .cirrus-library-dialog entry,
+#main-window.orion-dark dialog.cirrus-sheet-host entry,
 #main-window.orion-dark .cirrus-settings-dialog dropdown > button,
 #main-window.orion-dark .cirrus-library-dialog dropdown > button,
+#main-window.orion-dark dialog.cirrus-sheet-host dropdown > button,
 #main-window.orion-dark .cirrus-settings-dialog combobox button,
 #main-window.orion-dark .cirrus-library-dialog combobox button,
+#main-window.orion-dark dialog.cirrus-sheet-host combobox button,
 #main-window.orion-dark .cirrus-settings-dialog button:not(.circular):not(.flat):not(.image-button):not(.orion-pill-button),
 #main-window.orion-dark .cirrus-library-dialog button:not(.circular):not(.flat):not(.image-button):not(.orion-pill-button),
+#main-window.orion-dark dialog.cirrus-sheet-host button:not(.circular):not(.flat):not(.image-button):not(.orion-pill-button),
 .orion-dark .cirrus-settings-dialog entry,
 .orion-dark .cirrus-library-dialog entry,
+.orion-dark dialog.cirrus-sheet-host entry,
 .orion-dark .cirrus-settings-dialog dropdown > button,
 .orion-dark .cirrus-library-dialog dropdown > button,
+.orion-dark dialog.cirrus-sheet-host dropdown > button,
 .orion-dark .cirrus-settings-dialog combobox button,
 .orion-dark .cirrus-library-dialog combobox button,
+.orion-dark dialog.cirrus-sheet-host combobox button,
 .orion-dark .cirrus-settings-dialog button:not(.circular):not(.flat):not(.image-button):not(.orion-pill-button),
-.orion-dark .cirrus-library-dialog button:not(.circular):not(.flat):not(.image-button):not(.orion-pill-button) {
+.orion-dark .cirrus-library-dialog button:not(.circular):not(.flat):not(.image-button):not(.orion-pill-button),
+.orion-dark dialog.cirrus-sheet-host button:not(.circular):not(.flat):not(.image-button):not(.orion-pill-button) {
   border-color: rgba(255, 255, 255, 0.11);
   background-color: rgba(255, 255, 255, 0.075);
   color: #f5f5f7;
@@ -5317,8 +5365,16 @@ dialog.cirrus-sheet-host.bottom-sheet bottom-sheet > sheet {
 
 #main-window.orion-dark .cirrus-settings-dialog button:not(.circular):not(.flat):not(.image-button):not(.orion-pill-button):hover,
 #main-window.orion-dark .cirrus-settings-dialog dropdown > button:hover,
+#main-window.orion-dark .cirrus-library-dialog button:not(.circular):not(.flat):not(.image-button):not(.orion-pill-button):hover,
+#main-window.orion-dark .cirrus-library-dialog dropdown > button:hover,
+#main-window.orion-dark dialog.cirrus-sheet-host button:not(.circular):not(.flat):not(.image-button):not(.orion-pill-button):hover,
+#main-window.orion-dark dialog.cirrus-sheet-host dropdown > button:hover,
 .orion-dark .cirrus-settings-dialog button:not(.circular):not(.flat):not(.image-button):not(.orion-pill-button):hover,
-.orion-dark .cirrus-settings-dialog dropdown > button:hover {
+.orion-dark .cirrus-settings-dialog dropdown > button:hover,
+.orion-dark .cirrus-library-dialog button:not(.circular):not(.flat):not(.image-button):not(.orion-pill-button):hover,
+.orion-dark .cirrus-library-dialog dropdown > button:hover,
+.orion-dark dialog.cirrus-sheet-host button:not(.circular):not(.flat):not(.image-button):not(.orion-pill-button):hover,
+.orion-dark dialog.cirrus-sheet-host dropdown > button:hover {
   background-color: rgba(255, 255, 255, 0.12);
   border-color: rgba(255, 255, 255, 0.17);
 }
@@ -5330,9 +5386,11 @@ dialog.cirrus-sheet-host.bottom-sheet bottom-sheet > sheet {
 }
 
 .cirrus-settings-dialog dropdown popover listview > row,
-.cirrus-library-dialog dropdown popover listview > row {
+.cirrus-library-dialog dropdown popover listview > row,
+dialog.cirrus-sheet-host dropdown popover listview > row {
   border-radius: 7px;
-  min-height: 30px;
+  min-height: var(--cirrus-menu-row-h);
+  padding: 1px 8px;
 }
 
 .cirrus-settings-dialog entry:focus-within,

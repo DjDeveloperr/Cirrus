@@ -1011,6 +1011,8 @@ bookmarks_dialog_init(BookmarksDialog* self)
     std::construct_at(&self->history_entries_observer_ids);
 
 	gtk_widget_init_template(GTK_WIDGET(self));
+	adw_dialog_set_content_width(ADW_DIALOG(self), cirruskit::ui_scale_px(840));
+	adw_dialog_set_content_height(ADW_DIALOG(self), cirruskit::ui_scale_px(580));
 	//orion::gtk::bookmarks_dialog::register_actions(win); //TODO: find out if this is completely unnecessary
 
 	g_signal_connect_object(self->sidebar_list_box, "row-selected", G_CALLBACK(change_tab), self->content_stack, G_CONNECT_DEFAULT);

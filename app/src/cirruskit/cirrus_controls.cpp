@@ -405,20 +405,21 @@ cirrus_button_measure(
 {
     auto* self = CIRRUS_BUTTON(widget);
     if (self->style == CK_BUTTON_ICON_CIRCLE) {
-        *minimum = 28;
-        *natural = 28;
+        const int sz = ui_scale_px(26);
+        *minimum = sz;
+        *natural = sz;
     } else {
         float tw = 0.0f, th = 0.0f;
         if (self->label && !self->label->empty()) {
-            measure_pango_text(widget, self->label->c_str(), 12.5f, PANGO_WEIGHT_MEDIUM, &tw, &th);
+            measure_pango_text(widget, self->label->c_str(), 12.0f, PANGO_WEIGHT_MEDIUM, &tw, &th);
         }
-        const int icon_extra = (self->icon_image != nullptr) ? (self->label && !self->label->empty() ? 22 : 16) : 0;
+        const int icon_extra = (self->icon_image != nullptr) ? (self->label && !self->label->empty() ? ui_scale_px(20) : ui_scale_px(15)) : 0;
         if (orientation == GTK_ORIENTATION_HORIZONTAL) {
-            const int w = std::max(32, static_cast<int>(std::ceil(tw)) + icon_extra + 26);
+            const int w = std::max(ui_scale_px(28), static_cast<int>(std::ceil(tw)) + icon_extra + ui_scale_px(22));
             *minimum = w;
             *natural = w;
         } else {
-            const int h = std::max(32, static_cast<int>(std::ceil(th)) + 14);
+            const int h = std::max(ui_scale_px(28), static_cast<int>(std::ceil(th)) + ui_scale_px(10));
             *minimum = h;
             *natural = h;
         }
@@ -813,11 +814,13 @@ cirrus_switch_measure(
     int* minimum, int* natural, int* minimum_baseline, int* natural_baseline)
 {
     if (orientation == GTK_ORIENTATION_HORIZONTAL) {
-        *minimum = 44;
-        *natural = 44;
+        const int w = ui_scale_px(38);
+        *minimum = w;
+        *natural = w;
     } else {
-        *minimum = 24;
-        *natural = 24;
+        const int h = ui_scale_px(21);
+        *minimum = h;
+        *natural = h;
     }
     if (minimum_baseline) *minimum_baseline = -1;
     if (natural_baseline) *natural_baseline = -1;
@@ -2103,9 +2106,10 @@ cirrus_sheet_chrome_new(
     int content_width,
     AdwDialog* host_dialog)
 {
-    GtkWidget* card = cirrus_glass_card_new(CK_CARD_SHEET, 18.0f);
+    GtkWidget* card = cirrus_glass_card_new(CK_CARD_SHEET, 16.0f);
     if (content_width > 0) {
-        gtk_widget_set_size_request(card, content_width, -1);
+        const int scaled_w = std::min(ui_scale_px(content_width), ui_scale_px(880));
+        gtk_widget_set_size_request(card, scaled_w, -1);
     }
 
     GtkWidget* root_box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
@@ -2113,10 +2117,10 @@ cirrus_sheet_chrome_new(
 
     // Sleek Apple Tahoe sheet header with centered title + circular glass close button
     GtkWidget* header = gtk_center_box_new();
-    gtk_widget_set_margin_start(header, 16);
-    gtk_widget_set_margin_end(header, 12);
-    gtk_widget_set_margin_top(header, 12);
-    gtk_widget_set_margin_bottom(header, 10);
+    gtk_widget_set_margin_start(header, ui_scale_px(14));
+    gtk_widget_set_margin_end(header, ui_scale_px(10));
+    gtk_widget_set_margin_top(header, ui_scale_px(9));
+    gtk_widget_set_margin_bottom(header, ui_scale_px(8));
 
     GtkWidget* title_lbl = gtk_label_new(title ? title : "");
     gtk_widget_add_css_class(title_lbl, "cirrus-sheet-title");

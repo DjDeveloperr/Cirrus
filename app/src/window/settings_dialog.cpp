@@ -47,6 +47,7 @@ struct _SettingsDialog
 
     GtkWidget* chrome_card;
     GtkBox* sheet_body;
+    GtkBox* settings_sidebar;
     GtkListBox* nav_sidebar_list;
     GtkLabel* detail_title_label;
     GtkBox* detail_close_host;
@@ -170,6 +171,25 @@ settings_dialog_select_page_clamped(SettingsDialog* dialog, int64_t page)
 }
 }
 
+static void
+settings_dialog_size_for_parent(SettingsDialog* dialog, MainWindow* parent_window)
+{
+    int target_w = cirruskit::ui_scale_px(820);
+    int target_h = cirruskit::ui_scale_px(590);
+    if (parent_window) {
+        const int pw = gtk_widget_get_width(GTK_WIDGET(parent_window));
+        const int ph = gtk_widget_get_height(GTK_WIDGET(parent_window));
+        if (pw > 0) {
+            target_w = std::min(target_w, std::max(540, pw - 64));
+        }
+        if (ph > 0) {
+            target_h = std::min(target_h, std::max(420, ph - 56));
+        }
+    }
+    adw_dialog_set_content_width(ADW_DIALOG(dialog), target_w);
+    adw_dialog_set_content_height(ADW_DIALOG(dialog), target_h);
+}
+
 void
 settings_dialog_present_from_last_selected(MainWindow* parent_window)
 {
@@ -193,6 +213,7 @@ settings_dialog_present_from_last_selected(MainWindow* parent_window)
             if(win)
             {
                 SettingsDialog* dialog = SETTINGS_DIALOG(g_object_new(SETTINGS_DIALOG_TYPE, NULL));
+                settings_dialog_size_for_parent(dialog, win);
                 settings_dialog_select_page_clamped(dialog, reply.value);
 
                 // mark settings dialog as open on the main window so title binding can reflect it
@@ -227,6 +248,7 @@ settings_dialog_present_with_page_selected(MainWindow* parent_window, int page)
 {
     orion::log_debug("settings_dialog_present_with_page_selected: parent=%p page=%d", parent_window, page);
     SettingsDialog* dialog = SETTINGS_DIALOG(g_object_new(SETTINGS_DIALOG_TYPE, NULL));
+    settings_dialog_size_for_parent(dialog, parent_window);
     settings_dialog_select_page_clamped(dialog, page);
     
     // mark settings dialog as open on the main window so title binding can reflect it
@@ -1811,13 +1833,17 @@ settings_dialog_init(SettingsDialog* win)
     adw_dialog_set_can_close(ADW_DIALOG(win), TRUE);
 
     // Populate clean macOS Tahoe left navigation rail
+    if (win->settings_sidebar) {
+        gtk_widget_set_size_request(GTK_WIDGET(win->settings_sidebar), cirruskit::ui_scale_px(184), -1);
+    }
     if (win->nav_sidebar_list) {
+        const int nav_icon_sz = cirruskit::ui_scale_px(15);
         for (size_t i = 0; i < G_N_ELEMENTS(kSettingsNavItems); ++i) {
-            GtkWidget* row_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
+            GtkWidget* row_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, cirruskit::ui_scale_px(8));
             gtk_widget_set_valign(row_box, GTK_ALIGN_CENTER);
 
             GtkWidget* icon = gtk_image_new_from_icon_name(kSettingsNavItems[i].icon_name);
-            gtk_image_set_pixel_size(GTK_IMAGE(icon), 16);
+            gtk_image_set_pixel_size(GTK_IMAGE(icon), nav_icon_sz);
             gtk_widget_add_css_class(icon, "cirrus-settings-nav-icon");
 
             GtkWidget* label = gtk_label_new(_(kSettingsNavItems[i].title));
@@ -1850,9 +1876,8 @@ settings_dialog_init(SettingsDialog* win)
     gtk_widget_add_css_class(body, "cirrus-settings-dialog");
     g_object_ref(body);
     adw_dialog_set_child(ADW_DIALOG(win), nullptr);
-    win->chrome_card = cirrus_glass_card_new(CK_CARD_SHEET, 20.0f);
+    win->chrome_card = cirrus_glass_card_new(CK_CARD_SHEET, 18.0f);
     gtk_widget_add_css_class(win->chrome_card, "cirrus-settings-dialog");
-    gtk_widget_set_size_request(win->chrome_card, 940, 700);
     gtk_widget_set_hexpand(win->chrome_card, TRUE);
     gtk_widget_set_vexpand(win->chrome_card, TRUE);
     cirrus_glass_card_set_child(CIRRUS_GLASS_CARD(win->chrome_card), body);
@@ -1917,6 +1942,7 @@ settings_dialog_class_init(SettingsDialogClass* klass)
     G_OBJECT_CLASS(klass)->finalize = settings_dialog_finalize;
 
     gtk_widget_class_bind_template_child(widget_class, SettingsDialog, sheet_body);
+    gtk_widget_class_bind_template_child(widget_class, SettingsDialog, settings_sidebar);
     gtk_widget_class_bind_template_child(widget_class, SettingsDialog, nav_sidebar_list);
     gtk_widget_class_bind_template_child(widget_class, SettingsDialog, detail_title_label);
     gtk_widget_class_bind_template_child(widget_class, SettingsDialog, detail_close_host);

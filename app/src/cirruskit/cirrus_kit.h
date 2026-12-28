@@ -111,4 +111,18 @@ void measure_pango_text(
     float* out_w,
     float* out_h);
 
+// Computes a proportional UI scale factor from GTK's active text-scaling-factor
+// (GtkSettings::gtk-xft-dpi) and system font size (GtkSettings::gtk-font-name),
+// so widget chrome scales smoothly alongside system typography on compact / HiDPI
+// displays (e.g. 1204x753 logical @ 0.90 text-scaling-factor) instead of leaving
+// oversized boxes around smaller text. Returns ~1.0 on 11pt @ 96dpi desktops.
+double ui_scale_factor();
+
+// Scales a baseline logical pixel dimension by ui_scale_factor(), clamped >= 1.
+int ui_scale_px(int baseline_px);
+
+// Installs a display-wide CSS provider supplying scaled --cirrus-* size tokens
+// and updates them live whenever gtk-xft-dpi or gtk-font-name changes.
+void install_ui_scale_css_provider();
+
 } // namespace cirruskit

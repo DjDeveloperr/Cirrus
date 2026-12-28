@@ -473,4 +473,187 @@ measure_pango_text(
     g_object_unref(layout);
 }
 
+double
+ui_scale_factor()
+{
+    GtkSettings* settings = gtk_settings_get_default();
+    if (!settings) {
+        return 1.0;
+    }
+
+    gint xft_dpi = 0;
+    gchar* font_name = nullptr;
+    g_object_get(
+        settings,
+        "gtk-xft-dpi", &xft_dpi,
+        "gtk-font-name", &font_name,
+        nullptr
+    );
+
+    double dpi_scale = 1.0;
+    if (xft_dpi > 0) {
+        dpi_scale = static_cast<double>(xft_dpi) / (96.0 * 1024.0);
+    }
+
+    double font_pt_ratio = 1.0;
+    if (font_name && *font_name) {
+        if (PangoFontDescription* desc = pango_font_description_from_string(font_name)) {
+            const int sz = pango_font_description_get_size(desc);
+            if (sz > 0) {
+                const bool is_abs = pango_font_description_get_size_is_absolute(desc);
+                const double pt = is_abs
+                    ? (static_cast<double>(sz) / static_cast<double>(PANGO_SCALE)) * 0.75
+                    : (static_cast<double>(sz) / static_cast<double>(PANGO_SCALE));
+                font_pt_ratio = std::clamp(pt / 11.0, 0.82, 1.18);
+            }
+            pango_font_description_free(desc);
+        }
+    }
+    g_free(font_name);
+
+    return std::clamp(dpi_scale * std::sqrt(font_pt_ratio), 0.78, 1.30);
+}
+
+int
+ui_scale_px(int baseline_px)
+{
+    if (baseline_px <= 0) {
+        return 0;
+    }
+    return std::max(1, static_cast<int>(std::lround(static_cast<double>(baseline_px) * ui_scale_factor())));
+}
+
+namespace {
+
+GtkCssProvider* g_ui_scale_provider = nullptr;
+
+void
+refresh_ui_scale_css_provider()
+{
+    if (!g_ui_scale_provider) {
+        return;
+    }
+
+    const int ctrl_h = ui_scale_px(28);
+    const int ctrl_pad_y = std::max(1, ui_scale_px(2));
+    const int ctrl_pad_x = ui_scale_px(10);
+    const int pill_h = ui_scale_px(32);
+    const int pill_btn = ui_scale_px(28);
+    const int url_inline_btn = ui_scale_px(24);
+    const int bar_pad_y = ui_scale_px(7);
+    const int bar_pad_x = ui_scale_px(10);
+    const int sidebar_topbar_h = pill_h + bar_pad_y * 2;
+    const int tab_row_h = ui_scale_px(31);
+    const int icon_md = ui_scale_px(15);
+    const int icon_sm = ui_scale_px(13);
+    const int settings_nav_h = ui_scale_px(30);
+    const int settings_row_h = ui_scale_px(42);
+    const int settings_hdr_pad_y = ui_scale_px(10);
+    const int settings_hdr_pad_x = ui_scale_px(20);
+    const int settings_rail_pad_t = ui_scale_px(14);
+    const int settings_rail_pad_x = ui_scale_px(14);
+    const int menu_row_h = ui_scale_px(24);
+    const int menu_pad = std::max(3, ui_scale_px(5));
+    const int omnibox_row_h = ui_scale_px(32);
+    const int cmd_input_h = ui_scale_px(46);
+    const int cmd_row_h = ui_scale_px(34);
+    const int addr_min_w = ui_scale_px(260);
+    const int addr_pad_x = url_inline_btn + 10;
+
+    char css[1536];
+    g_snprintf(
+        css,
+        sizeof(css),
+        "* {\n"
+        "  --address-entry-min-width: %dpx;\n"
+        "  --cirrus-ctrl-h: %dpx;\n"
+        "  --cirrus-ctrl-pad-y: %dpx;\n"
+        "  --cirrus-ctrl-pad-x: %dpx;\n"
+        "  --cirrus-pill-h: %dpx;\n"
+        "  --cirrus-pill-btn: %dpx;\n"
+        "  --cirrus-url-inline-btn: %dpx;\n"
+        "  --cirrus-addr-pad-x: %dpx;\n"
+        "  --cirrus-bar-pad-y: %dpx;\n"
+        "  --cirrus-bar-pad-x: %dpx;\n"
+        "  --cirrus-sidebar-topbar-h: %dpx;\n"
+        "  --cirrus-tab-row-h: %dpx;\n"
+        "  --cirrus-icon-md: %dpx;\n"
+        "  --cirrus-icon-sm: %dpx;\n"
+        "  --cirrus-settings-nav-h: %dpx;\n"
+        "  --cirrus-settings-row-h: %dpx;\n"
+        "  --cirrus-settings-hdr-pad-y: %dpx;\n"
+        "  --cirrus-settings-hdr-pad-x: %dpx;\n"
+        "  --cirrus-settings-rail-pad-t: %dpx;\n"
+        "  --cirrus-settings-rail-pad-x: %dpx;\n"
+        "  --cirrus-menu-row-h: %dpx;\n"
+        "  --cirrus-menu-pad: %dpx;\n"
+        "  --cirrus-omnibox-row-h: %dpx;\n"
+        "  --cirrus-cmd-input-h: %dpx;\n"
+        "  --cirrus-cmd-row-h: %dpx;\n"
+        "}\n",
+        addr_min_w,
+        ctrl_h,
+        ctrl_pad_y,
+        ctrl_pad_x,
+        pill_h,
+        pill_btn,
+        url_inline_btn,
+        addr_pad_x,
+        bar_pad_y,
+        bar_pad_x,
+        sidebar_topbar_h,
+        tab_row_h,
+        icon_md,
+        icon_sm,
+        settings_nav_h,
+        settings_row_h,
+        settings_hdr_pad_y,
+        settings_hdr_pad_x,
+        settings_rail_pad_t,
+        settings_rail_pad_x,
+        menu_row_h,
+        menu_pad,
+        omnibox_row_h,
+        cmd_input_h,
+        cmd_row_h
+    );
+
+    gtk_css_provider_load_from_string(g_ui_scale_provider, css);
+}
+
+void
+on_gtk_settings_scale_changed(GObject*, GParamSpec*, gpointer)
+{
+    refresh_ui_scale_css_provider();
+}
+
+} // namespace
+
+void
+install_ui_scale_css_provider()
+{
+    if (g_ui_scale_provider) {
+        refresh_ui_scale_css_provider();
+        return;
+    }
+
+    GdkDisplay* display = gdk_display_get_default();
+    if (!display) {
+        return;
+    }
+
+    g_ui_scale_provider = gtk_css_provider_new();
+    gtk_style_context_add_provider_for_display(
+        display,
+        GTK_STYLE_PROVIDER(g_ui_scale_provider),
+        GTK_STYLE_PROVIDER_PRIORITY_USER + 2
+    );
+    refresh_ui_scale_css_provider();
+
+    if (GtkSettings* settings = gtk_settings_get_default()) {
+        g_signal_connect(settings, "notify::gtk-xft-dpi", G_CALLBACK(on_gtk_settings_scale_changed), nullptr);
+        g_signal_connect(settings, "notify::gtk-font-name", G_CALLBACK(on_gtk_settings_scale_changed), nullptr);
+    }
+}
+
 } // namespace cirruskit
