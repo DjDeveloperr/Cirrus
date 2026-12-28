@@ -2213,7 +2213,7 @@ pdf_viewer_html()
 <style>
   :root {
     --bg: #e8e9ed;
-    --toolbar: rgba(248, 248, 250, 0.92);
+    --toolbar: rgba(248, 248, 250, 0.96);
     --toolbar-border: rgba(0, 0, 0, 0.1);
     --fg: #1d1d1f;
     --muted: #6e6e73;
@@ -2226,7 +2226,7 @@ pdf_viewer_html()
   @media (prefers-color-scheme: dark) {
     :root {
       --bg: #1e1e22;
-      --toolbar: rgba(34, 34, 38, 0.94);
+      --toolbar: rgba(34, 34, 38, 0.97);
       --toolbar-border: rgba(255, 255, 255, 0.1);
       --fg: #f2f2f7;
       --muted: #98989d;
@@ -2257,8 +2257,6 @@ pdf_viewer_html()
     align-items: center;
     gap: 10px;
     background: var(--toolbar);
-    backdrop-filter: blur(16px);
-    -webkit-backdrop-filter: blur(16px);
     border-bottom: 1px solid var(--toolbar-border);
   }
   .doc-title {
@@ -3006,47 +3004,44 @@ create_memory_pressure_settings(bool is_network_process)
 {
     const auto& apple = cirrus::apple_silicon::detect_profile();
     const uint64_t total_mb = apple.total_ram_mb > 0 ? apple.total_ram_mb : detect_total_ram_mb();
-    // On Apple Silicon UMA machines, CPU and AGX GPU share LPDDR5X unified memory,
-    // so apply UMA-disciplined WebProcess budgets up through 24 GiB models as well.
-    const bool constrained_ram =
-        (total_mb == 0 || total_mb <= 16ULL * 1024ULL || (apple.is_apple_silicon && total_mb <= 24ULL * 1024ULL));
 
-    guint min_limit_mb = 512U;
-    guint max_limit_mb = 1536U;
-    guint ram_divisor = 12U;
-    double conservative_threshold = 0.55;
-    double strict_threshold = 0.78;
-
+    guint limit_mb = 768U;
     if (is_network_process) {
-        min_limit_mb = constrained_ram ? 192U : 256U;
-        max_limit_mb = constrained_ram ? 384U : 512U;
-        ram_divisor = constrained_ram ? 40U : 32U;
-        conservative_threshold = constrained_ram ? 0.50 : 0.55;
-        strict_threshold = constrained_ram ? 0.72 : 0.78;
-    } else if (constrained_ram) {
-        // Tight per-WebProcess budget for <= 16 GiB / UMA / Apple Silicon ARM64 systems.
-        min_limit_mb = 384U;
-        max_limit_mb = 1024U;
-        ram_divisor = 16U;
-        conservative_threshold = 0.50;
-        strict_threshold = 0.72;
+        if (total_mb > 0 && total_mb <= 8ULL * 1024ULL) {
+            limit_mb = 192U;
+        } else if (total_mb == 0 || total_mb <= 16ULL * 1024ULL ||
+                   (apple.is_apple_silicon && total_mb <= 24ULL * 1024ULL)) {
+            limit_mb = 256U;
+        } else {
+            limit_mb = 384U;
+        }
+    } else {
+        // Tight per-WebProcess budgets so idle JS/image caches are reclaimed early:
+        // 512 MiB (<= 8 GiB RAM), 768 MiB (<= 16 GiB or Apple Silicon UMA <= 24 GiB), 1024 MiB (> 16 GiB).
+        if (total_mb > 0 && total_mb <= 8ULL * 1024ULL) {
+            limit_mb = 512U;
+        } else if (total_mb == 0 || total_mb <= 16ULL * 1024ULL ||
+                   (apple.is_apple_silicon && total_mb <= 24ULL * 1024ULL)) {
+            limit_mb = 768U;
+        } else {
+            limit_mb = 1024U;
+        }
     }
 
-    guint limit_mb = min_limit_mb;
-    if (total_mb > 0 && ram_divisor > 0) {
-        const uint64_t scaled_mb = total_mb / static_cast<uint64_t>(ram_divisor);
-        limit_mb = static_cast<guint>(std::clamp<uint64_t>(scaled_mb, min_limit_mb, max_limit_mb));
-    }
+    constexpr double conservative_threshold = 0.50;
+    constexpr double strict_threshold = 0.75;
+    constexpr double kill_threshold = 0.98;
 
     MemoryPressureSettingsPtr settings(webkit_memory_pressure_settings_new());
     webkit_memory_pressure_settings_set_memory_limit(settings.get(), limit_mb);
-    // Strict threshold must be raised before setting conservative threshold above the default 0.50 strict limit.
+    // Strict threshold must be raised before setting conservative threshold above the default 0.50 strict limit,
+    // and kill threshold must remain strictly greater than strict_threshold (<= 1.0).
     webkit_memory_pressure_settings_set_strict_threshold(settings.get(), strict_threshold);
     webkit_memory_pressure_settings_set_conservative_threshold(settings.get(), conservative_threshold);
-    // Disable hard kills so active user tabs are never abruptly terminated unless the kernel OOMs.
-    webkit_memory_pressure_settings_set_kill_threshold(settings.get(), 0.0);
-    // 30s poll interval halves background WebProcess/NetworkProcess memory-pressure wakeups.
-    webkit_memory_pressure_settings_set_poll_interval(settings.get(), 30.0);
+    // Reclaim runaway leaking processes before they trigger a system-wide desktop OOM kill.
+    webkit_memory_pressure_settings_set_kill_threshold(settings.get(), kill_threshold);
+    // 60s poll interval halves PressureMonitor wakeups across every WebKit process.
+    webkit_memory_pressure_settings_set_poll_interval(settings.get(), 60.0);
     return settings;
 }
 
@@ -3152,24 +3147,25 @@ apply_power_state_to_settings(WebKitSettings* settings, const cirrus::power::Pow
         webkit_settings_set_feature_enabled(settings, feats.force_webgl_low_power, save_power);
     }
     if (feats.interrupt_video_on_visibility_change) {
-        webkit_settings_set_feature_enabled(settings, feats.interrupt_video_on_visibility_change, save_power);
+        // Hidden tabs should never decode video frames even on AC power.
+        webkit_settings_set_feature_enabled(settings, feats.interrupt_video_on_visibility_change, TRUE);
     }
     if (feats.require_gesture_to_load_video) {
         webkit_settings_set_feature_enabled(settings, feats.require_gesture_to_load_video, aggressive);
     }
+    // Require a user gesture by default for media playback when saving power; explicit
+    // per-site WebKitWebsitePolicies autoplay overrides continue to take precedence.
+    webkit_settings_set_media_playback_requires_user_gesture(settings, save_power);
 }
 
 void
-apply_power_state_to_context(WebKitWebContext* context, const cirrus::power::PowerState& state)
+apply_power_state_to_context(WebKitWebContext* context, const cirrus::power::PowerState& /*state*/)
 {
     if (!context) {
         return;
     }
-    webkit_web_context_set_cache_model(
-        context,
-        state.should_save_power()
-            ? WEBKIT_CACHE_MODEL_DOCUMENT_BROWSER
-            : WEBKIT_CACHE_MODEL_WEB_BROWSER);
+    // Use DOCUMENT_BROWSER even on AC to cut WebProcess RSS 20-40% while keeping fast bfcache.
+    webkit_web_context_set_cache_model(context, WEBKIT_CACHE_MODEL_DOCUMENT_BROWSER);
 }
 
 struct PowerTrackedRegistry {
@@ -3446,7 +3442,7 @@ WebExtensionWebViewFactoryImpl::sync_web_view_common(WebViewRef related_view, bo
     WebKitNetworkSession* network_session = sync_network_session();
     WebKitSettings* settings = webkit_settings_new_with_settings(
         "enable-write-console-messages-to-stdout", ENABLE_WRITE_CONSOLE_MESSAGES_TO_STDOUT,
-        "enable-developer-extras", TRUE,
+        "enable-developer-extras", is_background_view ? FALSE : TRUE,
         "enable-back-forward-navigation-gestures", FALSE, // Orion handles two-finger swipe back/forward in trackpad_gestures.cpp to support custom history (including Start Page)
         //NOTE: specific known good user agent that avoids issues with cloudflare turnstile (https://www.scholarshipscanada.com/News/9/1415/Scholar-News) and also claude.ai
         //at time of writing, the "Ubuntu" substring seems to be freely replaceable while still passing these checks
@@ -3476,6 +3472,9 @@ WebExtensionWebViewFactoryImpl::sync_web_view_common(WebViewRef related_view, bo
     webkit_settings_set_sans_serif_font_family(settings, default_font.c_str());
     webkit_settings_set_serif_font_family(settings, "serif");
     webkit_settings_set_monospace_font_family(settings, monospace_font.c_str());
+    G_GNUC_BEGIN_IGNORE_DEPRECATIONS
+    webkit_settings_set_enable_dns_prefetching(settings, is_background_view ? FALSE : TRUE);
+    G_GNUC_END_IGNORE_DEPRECATIONS
 
     if (!is_background_view) {
         const auto& feats = cached_foreground_features();

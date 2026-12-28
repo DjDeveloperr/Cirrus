@@ -1,10 +1,12 @@
 #define ENABLE_VERBOSE_LOGS 0
 
 #include <gtk/gtk.h>
+#include <gio/gio.h>
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <ctime>
+#include <limits>
 #include <list>
 #include <vector>
 
@@ -179,11 +181,6 @@ static bool
 is_page_eligible_for_background_sleep(AdwTabView* tab_view, AdwTabPage* page, OrionWebviewTabContent** out_content)
 {
     if (!tab_view || !page) return false;
-    // Only exempt the selected tab when its tab view is actively visible and mapped;
-    // hidden Spaces should sleep their selected tab too instead of pinning WebKitWebProcesses awake.
-    const bool tab_view_shown = gtk_widget_get_visible(GTK_WIDGET(tab_view)) &&
-        gtk_widget_get_mapped(GTK_WIDGET(tab_view));
-    if (tab_view_shown && adw_tab_view_get_selected_page(tab_view) == page) return false;
     if (adw_tab_page_get_pinned(page)) return false;
 
     GtkWidget* child = adw_tab_page_get_child(page);
@@ -191,9 +188,19 @@ is_page_eligible_for_background_sleep(AdwTabView* tab_view, AdwTabPage* page, Or
     OrionWebviewTabContent* content = orion_webview_tab_container_get_content(ORION_WEBVIEW_TAB_CONTAINER(child));
     if (!content) return false;
     if (orion_webview_tab_content_get_is_suspended(content)) return false;
-    if (orion_webview_tab_content_is_on_custom_widget(content)) return false;
+
+    const bool on_custom_widget = orion_webview_tab_content_is_on_custom_widget(content) != FALSE;
+    // Only exempt the selected tab when its tab view is actively visible and mapped
+    // AND the tab is showing its live WebView; hidden Spaces should sleep their selected tab too,
+    // and tabs showing Start Page (is_on_custom_widget == true) with a hidden live content_webview
+    // behind it are eligible to suspend that hidden WebKitWebView without disturbing Start Page.
+    const bool tab_view_shown = gtk_widget_get_visible(GTK_WIDGET(tab_view)) &&
+        gtk_widget_get_mapped(GTK_WIDGET(tab_view));
+    if (!on_custom_widget && tab_view_shown && adw_tab_view_get_selected_page(tab_view) == page) return false;
 #if defined(ENABLE_WEBKIT) && ENABLE_WEBKIT
     if (!orion_webview_tab_content_get_webview(content)) return false;
+#else
+    if (on_custom_widget) return false;
 #endif
     if (orion_webview_tab_content_get_is_playing_audio(content) && !orion_webview_tab_content_get_is_muted(content))
         return false;
@@ -206,6 +213,8 @@ is_page_eligible_for_background_sleep(AdwTabView* tab_view, AdwTabPage* page, Or
     if (out_content) *out_content = content;
     return true;
 }
+
+static void reschedule_idle_tab_sweep();
 
 bool
 orion_webview_tab_view_has_sleepable_inactive_tabs(OrionWebviewTabView* view)
@@ -241,6 +250,10 @@ orion_webview_tab_view_sleep_inactive_tabs(OrionWebviewTabView* view)
         orion_webview_tab_content_suspend_webview(content);
         ++suspended_count;
     }
+    if (suspended_count > 0)
+    {
+        reschedule_idle_tab_sweep();
+    }
     return suspended_count;
 }
 
@@ -252,15 +265,19 @@ registered_idle_sweep_views()
 }
 
 static guint g_idle_sweep_timer_id = 0;
+static cirrus::power::ListenerId g_idle_sweep_power_listener_id = 0;
+static cirrus::power::ListenerId g_idle_sweep_resume_listener_id = 0;
+static GMemoryMonitor* g_idle_sweep_memory_monitor = nullptr;
+static gulong g_idle_sweep_memory_signal_id = 0;
 
-static gboolean
-on_coalesced_idle_discard_sweep_timer(gpointer /*user_data*/)
+static void
+run_idle_tab_discard_sweep(bool force_high_pressure)
 {
     auto& views = registered_idle_sweep_views();
     if (views.empty())
     {
-        g_idle_sweep_timer_id = 0;
-        return G_SOURCE_REMOVE;
+        reschedule_idle_tab_sweep();
+        return;
     }
 
     bool any_sleepable = false;
@@ -274,11 +291,12 @@ on_coalesced_idle_discard_sweep_timer(gpointer /*user_data*/)
     }
     if (!any_sleepable)
     {
-        return G_SOURCE_CONTINUE;
+        reschedule_idle_tab_sweep();
+        return;
     }
 
-    // Read /proc/meminfo and power state ONCE per process-wide sweep tick across all Spaces.
-    const bool high_pressure = is_system_memory_pressure_high();
+    // Read /proc/meminfo and power state ONCE per process-wide sweep across all Spaces.
+    const bool high_pressure = force_high_pressure || is_system_memory_pressure_high();
     const cirrus::power::PowerState power_state = cirrus::power::current_state();
     const gint64 now_us = boottime_us();
 
@@ -312,11 +330,100 @@ on_coalesced_idle_discard_sweep_timer(gpointer /*user_data*/)
     if (total_discarded > 0)
     {
         orion::log_debug(
-            "on_coalesced_idle_discard_sweep_timer: discarded %d idle background tab(s) (high_pressure=%d)",
-            total_discarded, high_pressure ? 1 : 0);
+            "run_idle_tab_discard_sweep: discarded %d idle background tab(s) (high_pressure=%d, forced=%d)",
+            total_discarded, high_pressure ? 1 : 0, force_high_pressure ? 1 : 0);
     }
 
-    return G_SOURCE_CONTINUE;
+    reschedule_idle_tab_sweep();
+}
+
+static gboolean
+on_coalesced_idle_sweep_tick(gpointer /*user_data*/)
+{
+    g_idle_sweep_timer_id = 0;
+    run_idle_tab_discard_sweep(/*force_high_pressure=*/false);
+    return G_SOURCE_REMOVE;
+}
+
+static void
+on_idle_sweep_low_memory_warning(
+    GMemoryMonitor* /*monitor*/,
+    GMemoryMonitorWarningLevel /*level*/,
+    gpointer /*user_data*/)
+{
+    run_idle_tab_discard_sweep(/*force_high_pressure=*/true);
+}
+
+static void
+reschedule_idle_tab_sweep()
+{
+    if (g_idle_sweep_timer_id != 0)
+    {
+        g_source_remove(g_idle_sweep_timer_id);
+        g_idle_sweep_timer_id = 0;
+    }
+
+    auto& views = registered_idle_sweep_views();
+    if (views.empty())
+    {
+        return;
+    }
+
+    bool has_eligible = false;
+    bool checked_mem_pressure = false;
+    bool high_pressure = false;
+    const cirrus::power::PowerState power_state = cirrus::power::current_state();
+    const gint64 now_us = boottime_us();
+    gint64 min_remaining_us = std::numeric_limits<gint64>::max();
+
+    for (OrionWebviewTabView* view : views)
+    {
+        if (!view || view->disposing || !view->tab_view) continue;
+
+        const bool hidden_space = !gtk_widget_get_visible(GTK_WIDGET(view));
+        const int n_pages = adw_tab_view_get_n_pages(view->tab_view);
+        for (int i = 0; i < n_pages; ++i)
+        {
+            AdwTabPage* page = adw_tab_view_get_nth_page(view->tab_view, i);
+            OrionWebviewTabContent* content = nullptr;
+            if (!is_page_eligible_for_background_sleep(view->tab_view, page, &content)) continue;
+
+            if (!checked_mem_pressure)
+            {
+                high_pressure = is_system_memory_pressure_high();
+                checked_mem_pressure = true;
+            }
+            const int threshold_min = cirrus::power::compute_idle_tab_discard_minutes(
+                power_state, high_pressure, hidden_space);
+            const gint64 threshold_us = static_cast<gint64>(threshold_min) * 60LL * G_USEC_PER_SEC;
+            const gint64 last_active_us = orion_webview_tab_content_get_last_active_monotonic_us(content);
+            gint64 remaining_us = threshold_us;
+            if (last_active_us > 0)
+            {
+                const gint64 elapsed_us = std::max<gint64>(0, now_us - last_active_us);
+                remaining_us = std::max<gint64>(0, threshold_us - elapsed_us);
+            }
+            min_remaining_us = std::min(min_remaining_us, remaining_us);
+            has_eligible = true;
+        }
+    }
+
+    // Zero eligible background tabs across all windows -> leave timer disarmed (0.0 wakeups/sec).
+    if (!has_eligible)
+    {
+        return;
+    }
+
+    const gint64 remaining_sec = (min_remaining_us + G_USEC_PER_SEC - 1) / G_USEC_PER_SEC;
+    const guint next_sec = static_cast<guint>(std::clamp<gint64>(remaining_sec, 15LL, 600LL));
+    g_idle_sweep_timer_id = g_timeout_add_seconds_full(
+        G_PRIORITY_LOW, next_sec, on_coalesced_idle_sweep_tick, nullptr, nullptr);
+}
+
+void
+orion_webview_tab_view_reschedule_idle_sweep()
+{
+    reschedule_idle_tab_sweep();
 }
 
 static void
@@ -327,11 +434,35 @@ register_tab_view_for_idle_sweep(OrionWebviewTabView* view)
     {
         views.push_back(view);
     }
-    if (g_idle_sweep_timer_id == 0)
+
+    if (g_idle_sweep_power_listener_id == 0)
     {
-        g_idle_sweep_timer_id = g_timeout_add_seconds_full(
-            G_PRIORITY_LOW, 60u, on_coalesced_idle_discard_sweep_timer, nullptr, nullptr);
+        g_idle_sweep_power_listener_id = cirrus::power::subscribe(
+            [](const cirrus::power::PowerState& /*state*/) {
+                reschedule_idle_tab_sweep();
+            });
     }
+    if (g_idle_sweep_resume_listener_id == 0)
+    {
+        g_idle_sweep_resume_listener_id = cirrus::power::subscribe_resume(
+            []() {
+                run_idle_tab_discard_sweep(/*force_high_pressure=*/false);
+            });
+    }
+    if (!g_idle_sweep_memory_monitor)
+    {
+        g_idle_sweep_memory_monitor = g_memory_monitor_dup_default();
+        if (g_idle_sweep_memory_monitor)
+        {
+            g_idle_sweep_memory_signal_id = g_signal_connect(
+                g_idle_sweep_memory_monitor,
+                "low-memory-warning",
+                G_CALLBACK(on_idle_sweep_low_memory_warning),
+                nullptr);
+        }
+    }
+
+    reschedule_idle_tab_sweep();
 }
 
 static void
@@ -339,10 +470,36 @@ unregister_tab_view_for_idle_sweep(OrionWebviewTabView* view)
 {
     auto& views = registered_idle_sweep_views();
     std::erase(views, view);
-    if (views.empty() && g_idle_sweep_timer_id != 0)
+    if (views.empty())
     {
-        g_source_remove(g_idle_sweep_timer_id);
-        g_idle_sweep_timer_id = 0;
+        if (g_idle_sweep_timer_id != 0)
+        {
+            g_source_remove(g_idle_sweep_timer_id);
+            g_idle_sweep_timer_id = 0;
+        }
+        if (g_idle_sweep_power_listener_id != 0)
+        {
+            cirrus::power::unsubscribe(g_idle_sweep_power_listener_id);
+            g_idle_sweep_power_listener_id = 0;
+        }
+        if (g_idle_sweep_resume_listener_id != 0)
+        {
+            cirrus::power::unsubscribe_resume(g_idle_sweep_resume_listener_id);
+            g_idle_sweep_resume_listener_id = 0;
+        }
+        if (g_idle_sweep_memory_monitor)
+        {
+            if (g_idle_sweep_memory_signal_id != 0)
+            {
+                g_signal_handler_disconnect(g_idle_sweep_memory_monitor, g_idle_sweep_memory_signal_id);
+                g_idle_sweep_memory_signal_id = 0;
+            }
+            g_clear_object(&g_idle_sweep_memory_monitor);
+        }
+    }
+    else
+    {
+        reschedule_idle_tab_sweep();
     }
 }
 
@@ -940,6 +1097,7 @@ on_page_selected(AdwTabView* self, GParamSpec* pspec, gpointer user_data)
             }
         }
     }
+    reschedule_idle_tab_sweep();
 }
 
 static void
@@ -977,6 +1135,7 @@ on_audio_aggregate_container_notify(OrionWebviewTabContainer* container, GParamS
     if(view)
     {
         recompute_audio_aggregate(view);
+        reschedule_idle_tab_sweep();
     }
 }
 
@@ -992,6 +1151,7 @@ on_audio_aggregate_page_attached(AdwTabView* self, AdwTabPage* page, gint positi
     g_signal_connect_object(container, "notify::is-playing-audio", G_CALLBACK(on_audio_aggregate_container_notify), self, G_CONNECT_DEFAULT);
     g_signal_connect_object(container, "notify::is-muted", G_CALLBACK(on_audio_aggregate_container_notify), self, G_CONNECT_DEFAULT);
     recompute_audio_aggregate(view);
+    reschedule_idle_tab_sweep();
 }
 
 static void
@@ -1001,6 +1161,7 @@ on_audio_aggregate_page_detached(AdwTabView* self, AdwTabPage* page, gint positi
     OrionWebviewTabContainer* container = ORION_WEBVIEW_TAB_CONTAINER(adw_tab_page_get_child(page));
     g_signal_handlers_disconnect_by_data(container, self);
     recompute_audio_aggregate(view);
+    reschedule_idle_tab_sweep();
 }
 
 static void
@@ -1081,6 +1242,7 @@ flush_selected_page_to_backend(OrionWebviewTabView* orion_view)
             OrionWebviewTabContent* tc = main_window_get_orion_webview_tab_content_by_tab_id(win, tab_id);
             if (tc && orion_webview_tab_content_needs_wake(tc)) {
                 orion_webview_tab_content_wake(tc);
+                reschedule_idle_tab_sweep();
             }
         });
     });
@@ -1585,6 +1747,7 @@ orion_webview_tab_view_insert_page(
                 {
                     orion_webview_tab_content_wake(content);
                 }
+                reschedule_idle_tab_sweep();
             }
             else
             {
@@ -1599,6 +1762,7 @@ orion_webview_tab_view_insert_page(
                 {
                     orion_webview_tab_content_wake(content);
                 }
+                reschedule_idle_tab_sweep();
             }
         });
     }
@@ -2665,6 +2829,7 @@ orion_webview_tab_view_on_unmap_after(GtkWidget* widget, gpointer /*user_data*/)
             }
         }
     }
+    reschedule_idle_tab_sweep();
 }
 
 static void
@@ -2690,6 +2855,7 @@ orion_webview_tab_view_on_map_after(GtkWidget* widget, gpointer /*user_data*/)
             }
         }
     }
+    reschedule_idle_tab_sweep();
 }
 
 OrionWebviewTabView*

@@ -8,7 +8,7 @@
 
 namespace orion {
 
-static constexpr int64_t INITIAL_DELAY_SECS = 5;
+static constexpr int64_t INITIAL_DELAY_SECS = 45;
 static constexpr int64_t PERIOD_SECS = 24 * 60 * 60;
 static constexpr int64_t UPDATE_INTERVAL_SECS = 24 * 60 * 60;
 

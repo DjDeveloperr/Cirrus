@@ -10,8 +10,8 @@
 
 namespace orion {
 
-static constexpr int64_t INITIAL_DELAY_SECS = 5; // 5 seconds
-static constexpr int64_t PERIOD_SECS = 10 * 60; // 10 minutes
+static constexpr int64_t INITIAL_DELAY_SECS = 75; // 75 seconds (staggered past startup)
+static constexpr int64_t PERIOD_SECS = 6 * 3600; // 6 hours (24-hour TTL does not need 10-min pruning)
 static constexpr int64_t DAY_SECS = 24 * 60 * 60; // 1 day
 
 void

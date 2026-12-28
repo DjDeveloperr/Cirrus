@@ -139,7 +139,58 @@ configure_platform_gpu_and_media_defaults()
     }
 
     if (stat("/sys/module/nvidia_drm", &st) == 0) {
-        // On hybrid-GPU machines (e.g. NVIDIA dGPU + AMD/Intel iGPU), pin EGL/Vulkan ICDs to
+        // Check connected DRM outputs: on Optimus hybrid laptops where an Intel/AMD iGPU
+        // drives every connected display and the NVIDIA dGPU is idle, leave native Vulkan,
+        // DMABuf zero-copy, and VA-API HW video decode enabled.
+        bool any_connected = false;
+        bool nvidia_connected = false;
+        std::error_code drm_ec;
+        const std::filesystem::path drm_root("/sys/class/drm");
+        auto read_small_sysfs = [](const std::filesystem::path& path) -> std::string {
+            std::string out;
+            if (FILE* f = std::fopen(path.c_str(), "rb")) {
+                char buf[64];
+                const size_t n = std::fread(buf, 1, sizeof(buf) - 1, f);
+                std::fclose(f);
+                out.assign(buf, n);
+            }
+            return out;
+        };
+
+        for (const auto& entry : std::filesystem::directory_iterator(drm_root, drm_ec)) {
+            if (drm_ec) break;
+            const std::string name = entry.path().filename().string();
+            if (name.rfind("card", 0) != 0) continue;
+            const size_t dash = name.find('-');
+            if (dash == std::string::npos || dash <= 4) continue;
+            bool all_digits = true;
+            for (size_t i = 4; i < dash; ++i) {
+                if (!std::isdigit(static_cast<unsigned char>(name[i]))) {
+                    all_digits = false;
+                    break;
+                }
+            }
+            if (!all_digits) continue;
+
+            const std::string status = read_small_sysfs(entry.path() / "status");
+            if (status.rfind("connected", 0) != 0) {
+                continue;
+            }
+            any_connected = true;
+            const std::string card_name = name.substr(0, dash);
+            const std::string vendor = read_small_sysfs(drm_root / card_name / "device" / "vendor");
+            if (vendor.find("0x10de") != std::string::npos ||
+                vendor.find("0x10DE") != std::string::npos) {
+                nvidia_connected = true;
+                break;
+            }
+        }
+
+        if (any_connected && !nvidia_connected) {
+            return;
+        }
+
+        // NVIDIA drives a connected display (or DRM status unavailable): pin EGL/Vulkan ICDs to
         // NVIDIA so WebKitWebProcess does not cross-load Mesa/Radeon alongside libEGL_nvidia.
         constexpr const char* kNvidiaEglVendor = "/usr/share/glvnd/egl_vendor.d/10_nvidia.json";
         if (stat(kNvidiaEglVendor, &st) == 0) {
@@ -187,6 +238,29 @@ configure_webkit_fontconfig_fallback()
         return;
     }
 
+    const char* data_dir = g_get_user_data_dir();
+    if (!data_dir || data_dir[0] == '\0') {
+        return;
+    }
+    std::filesystem::path dew_dir = std::filesystem::path(data_dir) / APPLICATION_COMMAND;
+    std::filesystem::path out_path = dew_dir / "webkit-fonts.conf";
+
+    // Fast path on warm starts: skip directory scan and XML read when cached wrapper
+    // is at least as new as /etc/fonts/conf.d.
+    {
+        std::error_code mtime_ec;
+        if (std::filesystem::exists(out_path, mtime_ec) && !mtime_ec) {
+            const auto out_mtime = std::filesystem::last_write_time(out_path, mtime_ec);
+            const auto conf_mtime = !mtime_ec
+                ? std::filesystem::last_write_time(conf_d, mtime_ec)
+                : std::filesystem::file_time_type{};
+            if (!mtime_ec && out_mtime >= conf_mtime) {
+                setenv("FONTCONFIG_FILE", out_path.c_str(), 1);
+                return;
+            }
+        }
+    }
+
     std::vector<std::string> conf_files;
     for (const auto& entry : std::filesystem::directory_iterator(conf_d, ec)) {
         if (ec) break;
@@ -201,18 +275,11 @@ configure_webkit_fontconfig_fallback()
     }
     std::sort(conf_files.begin(), conf_files.end());
 
-    const char* data_dir = g_get_user_data_dir();
-    if (!data_dir || data_dir[0] == '\0') {
-        return;
-    }
-    std::filesystem::path dew_dir = std::filesystem::path(data_dir) / APPLICATION_COMMAND;
     std::filesystem::create_directories(dew_dir, ec);
     if (ec) {
         return;
     }
     (void)chmod(dew_dir.c_str(), 0700);
-
-    std::filesystem::path out_path = dew_dir / "webkit-fonts.conf";
     std::string xml =
         "<?xml version=\"1.0\"?>\n"
         "<!DOCTYPE fontconfig SYSTEM \"urn:fontconfig:fonts.dtd\">\n"
@@ -241,6 +308,9 @@ configure_webkit_fontconfig_fallback()
             }
             std::fclose(existing);
             if (cur == xml) {
+                std::error_code touch_ec;
+                std::filesystem::last_write_time(
+                    out_path, std::filesystem::file_time_type::clock::now(), touch_ec);
                 setenv("FONTCONFIG_FILE", out_path.c_str(), 1);
                 return;
             }

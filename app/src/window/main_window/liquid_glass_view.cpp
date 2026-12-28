@@ -1,7 +1,9 @@
 #include "liquid_glass_view.h"
 #include "libglass.h"
+#include "util/image_util.h"
 #include "util/power_efficiency.h"
 
+#include <gdk-pixbuf/gdk-pixbuf.h>
 #include <fcntl.h>
 #include <signal.h>
 #include <sys/mman.h>
@@ -2037,6 +2039,37 @@ release_wallpaper_textures(OrionWallpaperGlass* self)
     self->wallpaper_load_attempted = FALSE;
 }
 
+GdkTexture*
+texture_from_pixbuf(GdkPixbuf* pb)
+{
+    if (!pb) return nullptr;
+    const int w = gdk_pixbuf_get_width(pb);
+    const int h = gdk_pixbuf_get_height(pb);
+    const int n_ch = gdk_pixbuf_get_n_channels(pb);
+    const int bps = gdk_pixbuf_get_bits_per_sample(pb);
+    const int src_stride = gdk_pixbuf_get_rowstride(pb);
+    if (w <= 0 || h <= 0 || bps != 8 || (n_ch != 3 && n_ch != 4) || src_stride < w * n_ch) {
+        return nullptr;
+    }
+    const guchar* src = gdk_pixbuf_read_pixels(pb);
+    if (!src) return nullptr;
+
+    const gsize row_bytes = static_cast<gsize>(w) * static_cast<gsize>(n_ch);
+    const gsize total_bytes = row_bytes * static_cast<gsize>(h);
+    auto* dst = static_cast<guchar*>(g_malloc(total_bytes));
+    for (int y = 0; y < h; ++y) {
+        std::memcpy(
+            dst + static_cast<gsize>(y) * row_bytes,
+            src + static_cast<gsize>(y) * static_cast<gsize>(src_stride),
+            row_bytes);
+    }
+    GBytes* bytes = g_bytes_new_take(dst, total_bytes);
+    const GdkMemoryFormat fmt = (n_ch == 4) ? GDK_MEMORY_R8G8B8A8 : GDK_MEMORY_R8G8B8;
+    GdkTexture* tex = gdk_memory_texture_new(w, h, fmt, bytes, row_bytes);
+    g_bytes_unref(bytes);
+    return tex;
+}
+
 void
 reload_wallpaper_texture(OrionWallpaperGlass* self, bool queue_redraw = true)
 {
@@ -2056,10 +2089,40 @@ reload_wallpaper_texture(OrionWallpaperGlass* self, bool queue_redraw = true)
         return;
     }
 
+    // Decode & downscale in-process via native libwebp / libjpeg / cairo PNG to <= 512px
+    // (sidebar wallpaper is heavily blurred at 0.25x anyway), completely bypassing
+    // glycin-image-rs / bwrap subprocess spawns (~57 MB PSS) and 4K/5K memfds.
     GError* err = nullptr;
-    GdkTexture* tex = gdk_texture_new_from_filename(path.c_str(), &err);
+    GdkTexture* tex = orion::gtk::load_scaled_texture_in_process(path.c_str(), 512, 512);
+    if (!tex) {
+        int orig_w = 0;
+        int orig_h = 0;
+        GdkPixbuf* pb = nullptr;
+        if (gdk_pixbuf_get_file_info(path.c_str(), &orig_w, &orig_h) != nullptr &&
+            orig_w > 0 && orig_h > 0 && orig_w <= 512 && orig_h <= 512) {
+            pb = gdk_pixbuf_new_from_file(path.c_str(), &err);
+        } else {
+            pb = gdk_pixbuf_new_from_file_at_scale(path.c_str(), 512, 512, TRUE, &err);
+        }
+
+        if (pb) {
+            GdkPixbuf* oriented = gdk_pixbuf_apply_embedded_orientation(pb);
+            g_object_unref(pb);
+            if (oriented) {
+                tex = texture_from_pixbuf(oriented);
+                g_object_unref(oriented);
+            }
+        } else {
+            g_clear_error(&err);
+            // Fallback for exotic formats not handled above (e.g. AVIF / HEIF / JXL).
+            tex = gdk_texture_new_from_filename(path.c_str(), &err);
+        }
+    }
+
     if (err) {
         g_clear_error(&err);
+    }
+    if (!tex) {
         return;
     }
 

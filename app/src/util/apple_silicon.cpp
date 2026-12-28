@@ -307,14 +307,15 @@ compute_tuning_plan(const Profile& profile) noexcept
     RuntimeTuningPlan plan{};
 
     // 1. Allocator: keep glibc arenas bounded on all multi-threaded GTK4 hosts,
-    //    and align trim/mmap thresholds cleanly to 16 KiB pages on Apple Silicon Linux.
+    //    and keep mmap threshold capped at 128 KiB so temporary multi-MB buffers return
+    //    via munmap() instead of letting glibc's dynamic threshold climb to 32 MiB.
     plan.malloc_arena_max = 2;
     if (profile.is_16k_pages()) {
         plan.malloc_trim_threshold_bytes = 128 * 1024; // 8 x 16 KiB pages
         plan.malloc_mmap_threshold_bytes = 128 * 1024; // return large buffers via munmap()
     } else {
         plan.malloc_trim_threshold_bytes = 64 * 1024;
-        plan.malloc_mmap_threshold_bytes = 0;
+        plan.malloc_mmap_threshold_bytes = 128 * 1024;
     }
 
     if (profile.is_apple_silicon) {
@@ -350,20 +351,37 @@ compute_tuning_plan(const Profile& profile) noexcept
         } else {
             plan.background_uclamp_max = 384U;
         }
-    }
-#if defined(__aarch64__)
-    else {
-        // Generic non-Apple ARM64 Linux: still prioritize V4L2 HW decoders & Wasm SIMD/FastMem.
+    } else {
+        // Universal x86_64 and non-Apple ARM64 Linux tuning:
+        // Bound Skia painting & JSC compiler/GC thread pools, enable Playbin3 and Wasm SIMD/FastMem,
+        // and apply a conservative uclamp ceiling to background housekeeping threads.
+        plan.skia_gpu_painting_threads = 2;
+        const uint32_t cpu_paint_basis =
+            profile.e_core_count > 0 ? profile.e_core_count : std::max<uint32_t>(2U, profile.total_cpus / 4U);
+        plan.skia_cpu_painting_threads = static_cast<int>(std::clamp<uint32_t>(cpu_paint_basis, 2U, 4U));
+
         plan.enable_playbin3 = true;
+#if defined(__aarch64__)
         plan.gst_plugin_feature_rank = kV4l2HardwareCodecRanks;
+#endif
+
+        const uint32_t p_basis =
+            profile.p_core_count > 0 ? profile.p_core_count : std::max<uint32_t>(4U, profile.total_cpus / 2U);
+        const int compiler_threads = static_cast<int>(std::clamp<uint32_t>(p_basis / 2U, 2U, 4U));
+        plan.jsc_dfg_threads = compiler_threads;
+        plan.jsc_ftl_threads = compiler_threads;
+        plan.jsc_wasm_threads = compiler_threads;
+        plan.jsc_gc_markers = compiler_threads;
         plan.jsc_wasm_fast_memory = true;
         plan.jsc_wasm_simd = true;
         plan.jsc_baseline_jit_code_sharing = true;
+
         if (profile.has_asymmetric_cores() && profile.e_core_max_capacity > 0) {
             plan.background_uclamp_max = std::clamp<uint32_t>(profile.e_core_max_capacity, 256U, 512U);
+        } else {
+            plan.background_uclamp_max = 384U;
         }
     }
-#endif
 
     return plan;
 }

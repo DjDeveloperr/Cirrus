@@ -170,9 +170,20 @@ test_tuning_plan_x86_default()
     const RuntimeTuningPlan plan = compute_tuning_plan(p);
     assert(plan.malloc_arena_max == 2);
     assert(plan.malloc_trim_threshold_bytes == 64 * 1024);
-    assert(plan.malloc_mmap_threshold_bytes == 0);
+    assert(plan.malloc_mmap_threshold_bytes == 128 * 1024);
     assert(!plan.enable_skia_dynamic_msaa);
-    assert(plan.background_uclamp_max == 0);
+    assert(plan.skia_gpu_painting_threads == 2);
+    assert(plan.skia_cpu_painting_threads == 4);
+    assert(plan.layers_tile_size.empty());
+    assert(plan.enable_playbin3);
+    assert(plan.jsc_dfg_threads == 4);
+    assert(plan.jsc_ftl_threads == 4);
+    assert(plan.jsc_wasm_threads == 4);
+    assert(plan.jsc_gc_markers == 4);
+    assert(plan.jsc_wasm_fast_memory);
+    assert(plan.jsc_wasm_simd);
+    assert(plan.jsc_baseline_jit_code_sharing);
+    assert(plan.background_uclamp_max == 384U);
     assert(format_summary(p).empty());
     assert(format_compact_badge(p).empty());
 }

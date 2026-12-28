@@ -2,6 +2,7 @@
 #include "custom_uri_util.h"
 #include "coro_util.h"
 #include "design_util.h"
+#include "image_util.h"
 #include "ref_util.h"
 
 #include "window/main_window/main_window.h"
@@ -196,6 +197,17 @@ GdkTexture*
 decode_favicon_bytes(const uint8_t* data, size_t size)
 {
     if (!data || size == 0) return nullptr;
+
+    // Fast in-process path for PNG / JPEG / WebP favicons: bypasses out-of-process
+    // glycin-image-rs + bwrap daemons while enforcing the exact k_max_icon_side cap.
+    bool rejected = false;
+    if (GdkTexture* tex = load_scaled_texture_from_bytes_in_process(
+            data, size, k_max_rendered_icon_side, k_max_rendered_icon_side, k_max_icon_side, &rejected)) {
+        return tex;
+    }
+    if (rejected) {
+        return nullptr;
+    }
 
     struct LoaderState {
         bool oversized = false;

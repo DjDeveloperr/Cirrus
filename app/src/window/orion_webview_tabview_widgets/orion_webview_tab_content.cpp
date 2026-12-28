@@ -9,6 +9,11 @@
 #include <cstring>
 #include <cctype>
 #include <ctime>
+#include <functional>
+#include <memory>
+#include <string_view>
+#include <unordered_map>
+#include <unordered_set>
 #include <sys/random.h>
 #if defined(__GLIBC__)
 #include <malloc.h>
@@ -70,7 +75,198 @@
 #define AUTOFILL_WORLD "autofill-world"
 #define CONSOLE_REDIRECT_WORLD "console-redirect-world"
 
+extern void orion_webview_tab_view_reschedule_idle_sweep();
+
 namespace {
+#if defined(ENABLE_WEBKIT) && ENABLE_WEBKIT
+    struct TransparentStringHash {
+        using is_transparent = void;
+        size_t operator()(std::string_view sv) const noexcept {
+            return std::hash<std::string_view>{}(sv);
+        }
+        size_t operator()(const std::string& s) const noexcept {
+            return std::hash<std::string_view>{}(s);
+        }
+    };
+
+    static std::string_view
+    extract_raw_host_from_uri(std::string_view uri) noexcept
+    {
+        const size_t scheme_end = uri.find("://");
+        if (scheme_end == std::string_view::npos) {
+            return {};
+        }
+        const size_t auth_start = scheme_end + 3;
+        if (auth_start >= uri.size()) {
+            return {};
+        }
+        const size_t auth_end = uri.find_first_of("/?#", auth_start);
+        std::string_view auth = (auth_end == std::string_view::npos)
+            ? uri.substr(auth_start)
+            : uri.substr(auth_start, auth_end - auth_start);
+        if (const size_t at = auth.rfind('@'); at != std::string_view::npos) {
+            auth.remove_prefix(at + 1);
+        }
+        if (auth.empty()) {
+            return {};
+        }
+        if (auth.front() == '[') {
+            const size_t close = auth.find(']');
+            return close != std::string_view::npos ? auth.substr(0, close + 1) : auth;
+        }
+        if (const size_t colon = auth.find(':'); colon != std::string_view::npos) {
+            return auth.substr(0, colon);
+        }
+        return auth;
+    }
+
+    // Per-profile in-memory auto-reader settings cache synchronized via CoreApi::settings_change().
+    // Eliminates disk-thread SQLite queries on every navigation when checking readerEpoch.
+    struct ProfileReaderModeEntry {
+        bool ready = false;
+        bool warming = false;
+        orion::settings::ReaderModeWebsiteSetting global_reader_mode =
+            orion::settings::websites::enable_reader_mode_default_setting_for_all_websites.default_value();
+        std::unordered_map<std::string, orion::settings::ReaderModeWebsiteSetting> site_reader_mode;
+        std::vector<std::function<void()>> pending_callbacks;
+    };
+
+    struct ReaderModeCacheRegistry {
+        std::unordered_map<int64_t, std::shared_ptr<ProfileReaderModeEntry>> profiles;
+        orion::ObserverId settings_observer_id{0};
+    };
+
+    static ReaderModeCacheRegistry&
+    reader_mode_cache_registry()
+    {
+        static auto* reg = new ReaderModeCacheRegistry();
+        return *reg;
+    }
+
+    static std::string
+    parse_reader_website_domain_from_key(std::string_view key)
+    {
+        constexpr std::string_view kPrefix = "settings::website::specific::";
+        constexpr std::string_view kSuffix = "::enable_reader_mode";
+        if (!key.starts_with(kPrefix) || !key.ends_with(kSuffix) ||
+            key.size() <= kPrefix.size() + kSuffix.size()) {
+            return {};
+        }
+        return std::string(key.substr(kPrefix.size(), key.size() - kPrefix.size() - kSuffix.size()));
+    }
+
+    static void
+    refresh_site_reader_mode_map(
+        orion::ProfileId profile_id,
+        std::shared_ptr<ProfileReaderModeEntry> entry,
+        std::function<void()> on_done = {})
+    {
+        orion::GetAllValuesForWebsiteSettingQuery q{};
+        q.profile_id = profile_id;
+        q.key_name = orion::settings::website::specific::enable_reader_mode.key_name();
+        global_core_api->get_all_values_for_website_setting(
+            q,
+            [entry = std::move(entry), on_done = std::move(on_done)]
+            (orion::GetAllValuesForWebsiteSettingReply reply) {
+                defer([&on_done] {
+                    if (on_done) on_done();
+                });
+                VERIFY_LOG(reply.err);
+                std::unordered_map<std::string, orion::settings::ReaderModeWebsiteSetting> updated;
+                updated.reserve(reply.settings.size());
+                for (const auto& raw : reply.settings) {
+                    std::string domain = parse_reader_website_domain_from_key(raw.key);
+                    if (domain.empty()) continue;
+                    orion::settings::ReaderModeWebsiteSetting val{};
+                    if (!orion::settings::unmarshal_value(raw.value, &val) &&
+                        val != orion::settings::ReaderModeWebsiteSetting::not_set) {
+                        updated.emplace(std::move(domain), val);
+                    }
+                }
+                entry->site_reader_mode = std::move(updated);
+            });
+    }
+
+    static void
+    ensure_reader_mode_observer_registered()
+    {
+        auto& reg = reader_mode_cache_registry();
+        if (reg.settings_observer_id != orion::ObserverId(0) || !global_core_api) {
+            return;
+        }
+        reg.settings_observer_id = global_core_api->settings_change().add_observer(
+            [](const orion::SettingsChange& change) {
+                auto& r = reader_mode_cache_registry();
+                const std::string global_reader_key =
+                    orion::settings::websites::enable_reader_mode_default_setting_for_all_websites.key();
+
+                for (const auto& sc : change.updated) {
+                    auto it = r.profiles.find(sc.profile_id.value);
+                    if (it == r.profiles.end()) continue;
+                    const auto& entry = it->second;
+
+                    if (sc.key == global_reader_key) {
+                        orion::settings::ReaderModeWebsiteSetting val{};
+                        if (!orion::settings::unmarshal_value(sc.new_value, &val)) {
+                            entry->global_reader_mode = val;
+                        }
+                    } else if (std::string domain = parse_reader_website_domain_from_key(sc.key);
+                               !domain.empty()) {
+                        orion::settings::ReaderModeWebsiteSetting val{};
+                        if (!orion::settings::unmarshal_value(sc.new_value, &val)) {
+                            if (val == orion::settings::ReaderModeWebsiteSetting::not_set) {
+                                entry->site_reader_mode.erase(domain);
+                            } else {
+                                entry->site_reader_mode[domain] = val;
+                            }
+                        }
+                        refresh_site_reader_mode_map(sc.profile_id, entry);
+                    }
+                }
+            });
+    }
+
+    static std::shared_ptr<ProfileReaderModeEntry>
+    get_or_warm_profile_reader_mode_cache(orion::ProfileId profile_id)
+    {
+        ensure_reader_mode_observer_registered();
+        auto& reg = reader_mode_cache_registry();
+        auto& entry = reg.profiles[profile_id.value];
+        if (!entry) {
+            entry = std::make_shared<ProfileReaderModeEntry>();
+        }
+        if (entry->ready || entry->warming || !global_core_api) {
+            return entry;
+        }
+
+        entry->warming = true;
+        auto remaining = std::make_shared<int>(2);
+        auto on_part_done = [entry, remaining]() {
+            if (--(*remaining) == 0) {
+                entry->warming = false;
+                entry->ready = true;
+                auto callbacks = std::move(entry->pending_callbacks);
+                entry->pending_callbacks.clear();
+                for (auto& cb : callbacks) {
+                    cb();
+                }
+            }
+        };
+
+        global_core_api->get_setting(
+            profile_id,
+            orion::settings::websites::enable_reader_mode_default_setting_for_all_websites,
+            [entry, on_part_done](orion::GetSettingReply<orion::settings::ReaderModeWebsiteSetting> reply) {
+                defer([on_part_done] { on_part_done(); });
+                VERIFY_LOG(reply.err);
+                entry->global_reader_mode = reply.value;
+            });
+
+        refresh_site_reader_mode_map(profile_id, entry, on_part_done);
+        return entry;
+    }
+#endif // defined(ENABLE_WEBKIT) && ENABLE_WEBKIT
+
     struct CppWrapper {
         orion::settings::Font prev_font_name;
         //NOTE: logic surrounding epoch: every page load (injection at end), pageShow event produces a UUID epoch message (check reader_epoch_scripts.cpp)
@@ -121,6 +317,7 @@ struct _OrionWebviewTabContent
     gboolean find_suppress_next_result_callback;
     gboolean showing_tls_error_page;
     std::unordered_set<std::string> current_page_resource_domains;
+    std::unordered_set<std::string, TransparentStringHash, std::equal_to<>> current_page_seen_resource_hosts;
 #endif
 
     //logic data
@@ -907,32 +1104,6 @@ orion_webview_tab_content_set_tab_title_internal(OrionWebviewTabContent* self, c
     g_object_notify_by_pspec(G_OBJECT(self), obj_properties[PROP_TAB_TITLE]);
 }
 
-#if defined(ENABLE_WEBKIT) && ENABLE_WEBKIT
-// world_name can be nullptr
-static void
-inject_script(
-    WebKitWebView* webview,
-    WebKitUserScriptInjectionTime injection_time,
-    const std::string& source,
-    const std::string& world_name)
-{
-    if (world_name.empty()) {
-        orion::log_warning("inject_script: world_name is empty, script will be injected into the default world, was this intended?");
-    }
-    WebKitUserContentManager* mgr = webkit_web_view_get_user_content_manager(webview);
-    WebKitUserScript* user_script = webkit_user_script_new_for_world(
-        source.c_str(),
-        WEBKIT_USER_CONTENT_INJECT_TOP_FRAME,
-        injection_time,
-        world_name.c_str(),
-        NULL, // allow list
-        NULL  // block list
-    );
-    webkit_user_content_manager_add_script(mgr, user_script);
-    webkit_user_script_unref(user_script);
-}
-#endif // defined(ENABLE_WEBKIT) && ENABLE_WEBKIT
-
 
 
 static void
@@ -1025,19 +1196,24 @@ suspend_webview_internal(OrionWebviewTabContent* content, bool is_idle_auto_susp
     if(content->content_webview)
     {
         // Preserve the live URI/title before terminating so lazy/suspended queries and wakeups never lose state.
-        if (const char* live_uri = webkit_web_view_get_uri(content->content_webview); live_uri && live_uri[0] != '\0')
+        // Never overwrite Start Page / custom-widget URI with a hidden background webview's old URI.
+        if (!content->is_on_custom_widget)
         {
-            content->uri = orion::Uri::parse_strict(live_uri);
-            if (content->dto)
+            if (const char* live_uri = webkit_web_view_get_uri(content->content_webview); live_uri && live_uri[0] != '\0')
             {
-                content->dto->uri = live_uri;
+                content->uri = orion::Uri::parse_strict(live_uri);
+                if (content->dto)
+                {
+                    content->dto->uri = live_uri;
+                }
             }
         }
         // Flush metadata + WebKitWebViewSessionState (back/forward history) before terminating the web process.
         persist_tab_metadata_and_session_state_now(content);
-        // Skip GPU snapshot readback & PNG encoding during automatic idle background suspend or
-        // when power-saving is active; suspended tabs still retain their title, favicon, and URL.
-        if (!is_idle_auto_suspend && !cirrus::power::should_save_power())
+        // Skip GPU snapshot readback & PNG encoding during automatic idle background suspend,
+        // hidden Start Page webview suspension, or when power-saving is active; suspended tabs
+        // still retain their title, favicon, and URL.
+        if (!is_idle_auto_suspend && !content->is_on_custom_widget && !cirrus::power::should_save_power())
         {
             if (GtkWidget* container_widget = gtk_widget_get_ancestor(GTK_WIDGET(content), ORION_WEBVIEW_TAB_CONTAINER_TYPE);
                 container_widget && ORION_IS_WEBVIEW_TAB_CONTAINER(container_widget))
@@ -1064,6 +1240,7 @@ suspend_webview_internal(OrionWebviewTabContent* content, bool is_idle_auto_susp
         content->reader_mode_is_shown = FALSE;
     }
     content->current_page_resource_domains.clear();
+    content->current_page_seen_resource_hosts.clear();
 #endif
     if (content->is_loading)
     {
@@ -1159,8 +1336,9 @@ orion_webview_tab_content_needs_wake(OrionWebviewTabContent* content)
     g_return_val_if_fail(ORION_IS_WEBVIEW_TAB_CONTENT(content), FALSE);
 #if defined(ENABLE_WEBKIT) && ENABLE_WEBKIT
     if (content->webview_request_in_flight) return FALSE;
+    if (content->is_on_custom_widget) return FALSE;
     if (content->is_lazy_unloaded || content->is_suspended || content->web_process_terminated) return TRUE;
-    if (!content->content_webview && !content->is_on_custom_widget) return TRUE;
+    if (!content->content_webview) return TRUE;
 #endif
     return FALSE;
 }
@@ -1171,6 +1349,12 @@ orion_webview_tab_content_wake(OrionWebviewTabContent* content)
     g_return_if_fail(ORION_IS_WEBVIEW_TAB_CONTENT(content));
     content->last_active_monotonic_us = boottime_us();
 #if defined(ENABLE_WEBKIT) && ENABLE_WEBKIT
+    if (content->is_on_custom_widget)
+    {
+        // Keep any hidden background WebView behind Start Page suspended until the user
+        // navigates forward or loads a URL.
+        return;
+    }
     const bool was_suspended = (content->is_suspended || content->is_lazy_unloaded);
     const bool was_terminated = (content->web_process_terminated != FALSE);
     content->is_lazy_unloaded = FALSE;
@@ -1283,12 +1467,18 @@ orion_webview_tab_content_show_widget(OrionWebviewTabContent* content, GtkWidget
                 "document.querySelectorAll('video,audio').forEach(m=>{try{m.pause();}catch(_){}});",
                 -1, nullptr, nullptr, nullptr, nullptr, nullptr
             );
+            // Start the hidden-webview idle clock from the moment the page moved behind Start Page.
+            content->last_active_monotonic_us = boottime_us();
         }
         gtk_widget_set_visible(GTK_WIDGET(content->content_webview), false);
     }
     orion_webview_tab_content_hide_reader_mode_webview(content);
     
     content->is_on_custom_widget = true;
+    if (content->content_webview && !orion_webview_tab_content_get_is_suspended(content))
+    {
+        orion_webview_tab_view_reschedule_idle_sweep();
+    }
 
     g_object_notify_by_pspec(G_OBJECT(content), obj_properties[PROP_IS_READERABLE]);
     orion_webview_tab_content_save_state(content);
@@ -4713,6 +4903,71 @@ register_form_submit_handler(OrionWebviewTabContent* tab_content)
 }
 
 static void
+apply_reader_mode_setting(
+    OrionWebviewTabContent* content,
+    const std::string& current_epoch,
+    orion::settings::ReaderModeWebsiteSetting setting)
+{
+    if (!content || !content->content_webview) return;
+    if (current_epoch != content->cpp_data.current_reader_epoch) return;
+
+    if (setting == orion::settings::ReaderModeWebsiteSetting::on)
+    {
+        content->reader_mode_enabled = true;
+        content->webview_is_reader_mode_enabled = true;
+        g_object_notify_by_pspec(G_OBJECT(content), obj_properties[PROP_READER_MODE_ENABLED]);
+        std::string& script_string = orion_app_get_script_string(orion::ScriptType::auto_reader);
+
+        orion::str::PlaceholderMap map = {
+            {"READER-EPOCH", current_epoch}
+        };
+
+        std::string parsed_string = orion::str::parse_string_prepend_append_and_replace_placeholders(script_string, "", "", map, false);
+        webkit_web_view_evaluate_javascript(content->content_webview, parsed_string.c_str(), parsed_string.length(),
+            READABILITY_SCRIPT_WORLD, NULL, NULL, NULL, NULL);
+    }
+    else
+    {
+        if (content->reader_mode_enabled)
+        {
+            content->reader_mode_enabled = false;
+            g_object_notify_by_pspec(G_OBJECT(content), obj_properties[PROP_READER_MODE_ENABLED]);
+        }
+        content->last_webview_page_was_readered = false;
+        orion_webview_tab_content_hide_reader_mode_webview(content);
+    }
+}
+
+static void
+resolve_reader_mode_from_cache(
+    const ProfileReaderModeEntry& entry,
+    OrionWebviewTabContent* content,
+    const std::string& current_epoch)
+{
+    // O(1) empty fast-path: zero SQLite queries and zero URI parses when auto-reader is unused.
+    if (entry.global_reader_mode != orion::settings::ReaderModeWebsiteSetting::on &&
+        entry.site_reader_mode.empty())
+    {
+        apply_reader_mode_setting(content, current_epoch, orion::settings::ReaderModeWebsiteSetting::off);
+        return;
+    }
+
+    auto resolved = entry.global_reader_mode;
+    if (!entry.site_reader_mode.empty() && content->content_webview)
+    {
+        if (const char* uri_c_str = webkit_web_view_get_uri(content->content_webview); uri_c_str && uri_c_str[0] != '\0')
+        {
+            orion::Uri uri = orion::Uri::parse_strict(uri_c_str);
+            if (auto it = entry.site_reader_mode.find(uri.authority()); it != entry.site_reader_mode.end())
+            {
+                resolved = it->second;
+            }
+        }
+    }
+    apply_reader_mode_setting(content, current_epoch, resolved);
+}
+
+static void
 orion_webview_tab_content_check_reader_mode(OrionWebviewTabContent* content)
 {
     if (!content->content_webview) return;
@@ -4720,52 +4975,25 @@ orion_webview_tab_content_check_reader_mode(OrionWebviewTabContent* content)
     if(!win) return;
     const char* uri_c_str = webkit_web_view_get_uri(content->content_webview); 
     if(!uri_c_str) return;
-    //this uri can technically instead correspond to a page load that happened after our load, but if that is the case
-    //our epoch safeguard in our script will fail, thus not actually causing any harm
-    orion::Uri uri = orion::Uri::parse_strict(uri_c_str);
+
+    const orion::ProfileId profile_id = main_window_get_current_profile_id(win);
+    auto entry = get_or_warm_profile_reader_mode_cache(profile_id);
+    if (entry->ready)
+    {
+        resolve_reader_mode_from_cache(*entry, content, content->cpp_data.current_reader_epoch);
+        return;
+    }
+
     orion::gtk::WeakRefWrapper content_weak(content);
-
-    guint64 page_id = webkit_web_view_get_page_id(content->content_webview);
-    orion::GetSettingForWebsiteOrDefaultQuery query{};
-    query.profile_id = main_window_get_current_profile_id(win);
-    query.website = uri.authority();
-    query.key_name = orion::settings::website::specific::enable_reader_mode.key_name();
-    global_core_api->get_setting_for_website_or_default(query, 
-        [content_weak, page_id, current_epoch = content->cpp_data.current_reader_epoch](orion::GetSettingForWebsiteOrDefaultReply reply){
-            VERIFY_LOG(reply.err);
-
+    std::string current_epoch = content->cpp_data.current_reader_epoch;
+    entry->pending_callbacks.push_back(
+        [entry, content_weak, current_epoch = std::move(current_epoch)]() {
             auto content_strong = content_weak.lock();
-            if(!content_strong) return;
-            OrionWebviewTabContent* content = ORION_WEBVIEW_TAB_CONTENT(content_strong.get());
-
-            if(current_epoch != content->cpp_data.current_reader_epoch) return;
-
-            orion::settings::ReaderModeWebsiteSetting setting = orion::settings::ReaderModeWebsiteSetting::not_set;
-            orion::settings::unmarshal_value(reply.value, &setting);
-
-            if(setting == orion::settings::ReaderModeWebsiteSetting::on)
-            {
-                content->reader_mode_enabled = true;
-                content->webview_is_reader_mode_enabled = true;
-                g_object_notify_by_pspec(G_OBJECT(content), obj_properties[PROP_READER_MODE_ENABLED]);
-                std::string& script_string = orion_app_get_script_string(orion::ScriptType::auto_reader);
-
-                orion::str::PlaceholderMap map = {
-                    {"READER-EPOCH", current_epoch}
-                };
-
-                std::string parsed_string = orion::str::parse_string_prepend_append_and_replace_placeholders(script_string, "", "", map, false);
-                //we need to ensure that no page changes have happened in the meantime, future me problem
-                webkit_web_view_evaluate_javascript(content->content_webview, parsed_string.c_str(), parsed_string.length(),
-                    READABILITY_SCRIPT_WORLD, NULL, NULL, NULL, NULL);
-            }
-            else
-            {
-                content->reader_mode_enabled = false;
-                g_object_notify_by_pspec(G_OBJECT(content), obj_properties[PROP_READER_MODE_ENABLED]);
-                content->last_webview_page_was_readered = false;
-                orion_webview_tab_content_hide_reader_mode_webview(content);
-            }
+            if (!content_strong) return;
+            resolve_reader_mode_from_cache(
+                *entry,
+                ORION_WEBVIEW_TAB_CONTENT(content_strong.get()),
+                current_epoch);
         });
 }
 
@@ -4775,8 +5003,23 @@ on_webview_resource_load_started(
 {
     OrionWebviewTabContent* content = ORION_WEBVIEW_TAB_CONTENT(user_data);
     const char* uri = webkit_uri_request_get_uri(request);
-    if (!uri)
+    if (!uri || uri[0] == '\0')
         return;
+
+    constexpr size_t kMaxSeenResourceHostsPerNavigation = 256;
+    const std::string_view raw_host = extract_raw_host_from_uri(uri);
+    if (!raw_host.empty())
+    {
+        if (content->current_page_seen_resource_hosts.find(raw_host) !=
+            content->current_page_seen_resource_hosts.end())
+        {
+            return;
+        }
+        if (content->current_page_seen_resource_hosts.size() < kMaxSeenResourceHostsPerNavigation)
+        {
+            content->current_page_seen_resource_hosts.emplace(raw_host);
+        }
+    }
 
     std::string domain = orion::registrable_domain_from_uri(uri);
     if (!domain.empty()
@@ -4799,6 +5042,7 @@ on_webview_load_changed(WebKitWebView* self, WebKitLoadEvent event, gpointer use
             content->showing_tls_error_page = FALSE;
         }
         content->current_page_resource_domains.clear();
+        content->current_page_seen_resource_hosts.clear();
         g_signal_emit(content, obj_signals[SIG_CURRENT_PAGE_RESOURCES_CHANGED], 0);
     }
 
@@ -5231,6 +5475,14 @@ orion_webview_tab_content_load_uri(OrionWebviewTabContent* content, orion::Uri u
         }
         else
         {
+            const bool was_lazy_or_suspended = (content->is_lazy_unloaded || content->is_suspended);
+            content->is_lazy_unloaded = FALSE;
+            content->is_suspended = FALSE;
+            content->web_process_terminated = FALSE;
+            if (was_lazy_or_suspended)
+            {
+                notify_suspended_state_changed(content);
+            }
             webkit_web_view_load_uri(WEBKIT_WEB_VIEW(content->content_webview), uri.uri().c_str());
             if(content->is_on_custom_widget)
             {
@@ -5545,7 +5797,7 @@ orion_webview_tab_content_get_icon(OrionWebviewTabContent* content)
     g_return_val_if_fail(ORION_IS_WEBVIEW_TAB_CONTENT(content), NULL);
 
 
-    if (content->is_suspended) {
+    if (content->is_suspended && !content->is_on_custom_widget) {
         //TODO: FIXME: check memory handling with orion::gtk::convert_icon_to_texture
         GdkTexture* original_texture = content->icon
             ? orion::gtk::convert_icon_to_texture(content->icon, 64)
@@ -5953,10 +6205,56 @@ orion_webview_tab_content_web_view_obtained(OrionWebviewTabContent* self, bool r
     // expose the handler to untrusted pages.
     register_certificate_warning_handler(self);
 
-    inject_script(self->content_webview, WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_END, orion::gtk::get_autofill_script(), AUTOFILL_WORLD);
-    inject_script(self->content_webview, WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_END, orion::gtk::get_input_focus_script(), AUTOFILL_WORLD);
-    inject_script(self->content_webview, WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_END, orion::gtk::get_form_submit_script(), AUTOFILL_WORLD);
-    inject_script(self->content_webview, WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_END, orion::gtk::get_reader_epoch_script("readerEpoch"), READABILITY_SCRIPT_WORLD);
+    WebKitUserContentManager* ucm = webkit_web_view_get_user_content_manager(self->content_webview);
+    static WebKitUserScript* const kAutofillScript = []() -> WebKitUserScript* {
+        const std::string src = orion::gtk::get_autofill_script();
+        return webkit_user_script_new_for_world(
+            src.c_str(),
+            WEBKIT_USER_CONTENT_INJECT_TOP_FRAME,
+            WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_END,
+            AUTOFILL_WORLD,
+            NULL,
+            NULL
+        );
+    }();
+    static WebKitUserScript* const kInputFocusScript = []() -> WebKitUserScript* {
+        const std::string src = orion::gtk::get_input_focus_script();
+        return webkit_user_script_new_for_world(
+            src.c_str(),
+            WEBKIT_USER_CONTENT_INJECT_TOP_FRAME,
+            WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_END,
+            AUTOFILL_WORLD,
+            NULL,
+            NULL
+        );
+    }();
+    static WebKitUserScript* const kFormSubmitScript = []() -> WebKitUserScript* {
+        const std::string src = orion::gtk::get_form_submit_script();
+        return webkit_user_script_new_for_world(
+            src.c_str(),
+            WEBKIT_USER_CONTENT_INJECT_TOP_FRAME,
+            WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_END,
+            AUTOFILL_WORLD,
+            NULL,
+            NULL
+        );
+    }();
+    static WebKitUserScript* const kReaderEpochScript = []() -> WebKitUserScript* {
+        const std::string src = orion::gtk::get_reader_epoch_script("readerEpoch");
+        return webkit_user_script_new_for_world(
+            src.c_str(),
+            WEBKIT_USER_CONTENT_INJECT_TOP_FRAME,
+            WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_END,
+            READABILITY_SCRIPT_WORLD,
+            NULL,
+            NULL
+        );
+    }();
+    webkit_user_content_manager_add_script(ucm, kAutofillScript);
+    webkit_user_content_manager_add_script(ucm, kInputFocusScript);
+    webkit_user_content_manager_add_script(ucm, kFormSubmitScript);
+    webkit_user_content_manager_add_script(ucm, kReaderEpochScript);
+    orion_webview_tab_view_reschedule_idle_sweep();
 
     g_object_bind_property(self, "can-go-back", self->content_webview, "can-go-back", G_BINDING_SYNC_CREATE);
     g_object_bind_property(self, "can-go-forward", self->content_webview, "can-go-forward", G_BINDING_SYNC_CREATE);
@@ -6214,6 +6512,7 @@ orion_webview_tab_content_finalize(GObject* gobject)
     g_clear_pointer(&self->prev_reader_init_script, webkit_user_script_unref);
     g_clear_pointer(&self->prev_reader_template_script, webkit_user_script_unref);
     std::destroy_at(&self->current_page_resource_domains);
+    std::destroy_at(&self->current_page_seen_resource_hosts);
 #endif
 
     std::destroy_at(&self->id);
@@ -6826,6 +7125,7 @@ orion_webview_tab_content_init(OrionWebviewTabContent* self)
 
 #if defined(ENABLE_WEBKIT) && ENABLE_WEBKIT
     std::construct_at(&self->current_page_resource_domains);
+    std::construct_at(&self->current_page_seen_resource_hosts);
 #endif
 
     std::construct_at(&self->cpp_data);

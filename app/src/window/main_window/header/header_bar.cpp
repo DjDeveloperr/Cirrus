@@ -24,6 +24,7 @@
 #include "util/menu_util.h"
 #include "util/ref_util.h"
 #include "util/favicon_util.h"
+#include "util/image_util.h"
 #include "webextensions/webview_factory_host.h"
 #include "downloads_button_content.h"
 #include "data_item/toolbar_item.h"
@@ -1119,8 +1120,12 @@ on_extension_button_clicked(GtkButton* button, ExtensionButton* extension_button
 static bool
 set_button_image(GtkButton* button, const guint8* data, gsize size)
 {
-    UNIQUE_PTR(GBytes, g_bytes_unref) bytes(g_bytes_new(data, size));
-    UNIQUE_PTR(GdkTexture, g_object_unref) texture(gdk_texture_new_from_bytes(bytes.get(), nullptr));
+    UNIQUE_PTR(GdkTexture, g_object_unref) texture(
+        orion::gtk::load_scaled_texture_from_bytes_in_process(data, size, 64, 64, 2048));
+    if (!texture) {
+        UNIQUE_PTR(GBytes, g_bytes_unref) bytes(g_bytes_new(data, size));
+        texture.reset(gdk_texture_new_from_bytes(bytes.get(), nullptr));
+    }
     if (!texture) {
         return false;
     }

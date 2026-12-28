@@ -19,6 +19,7 @@
 #include <cmath>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <format>
 #include <chrono>
 
@@ -5660,9 +5661,19 @@ sidebar_width_config_path()
     return dir + "/sidebar-width";
 }
 
+static std::optional<int> s_cached_sidebar_width;
+
 static double
 load_saved_sidebar_width()
 {
+    if (s_cached_sidebar_width.has_value()) {
+        const double cached = static_cast<double>(*s_cached_sidebar_width);
+        if (cached >= kSidebarWidthMin && cached <= kSidebarWidthMax) {
+            return cached;
+        }
+        return default_sidebar_width();
+    }
+
     std::string path = sidebar_width_config_path();
     gchar* contents = nullptr;
     gsize len = 0;
@@ -5670,15 +5681,21 @@ load_saved_sidebar_width()
         double w = std::round(g_ascii_strtod(contents, nullptr));
         g_free(contents);
         if (w >= kSidebarWidthMin && w <= kSidebarWidthMax) {
+            s_cached_sidebar_width = static_cast<int>(w);
             return w;
         }
     }
+    s_cached_sidebar_width = 0;
     return default_sidebar_width();
 }
 
 static void
 save_sidebar_width(double width)
 {
+    const double rounded = std::round(width);
+    if (rounded >= kSidebarWidthMin && rounded <= kSidebarWidthMax) {
+        s_cached_sidebar_width = static_cast<int>(rounded);
+    }
     std::string path = sidebar_width_config_path();
     gchar* dir = g_path_get_dirname(path.c_str());
     if (dir) {
@@ -5686,7 +5703,7 @@ save_sidebar_width(double width)
         g_free(dir);
     }
     char buf[32];
-    g_snprintf(buf, sizeof(buf), "%.0f\n", std::round(width));
+    g_snprintf(buf, sizeof(buf), "%.0f\n", rounded);
     g_file_set_contents(path.c_str(), buf, -1, nullptr);
 }
 
@@ -5999,13 +6016,6 @@ main_window_constructed(GObject* object)
             main_window_on_profiles_change(self, change);
         }
     );
-
-#if defined(ENABLE_WEBKIT) && ENABLE_WEBKIT
-//TODO: do we want to use the default webkit network session?
-    WebKitNetworkSession* session = webkit_network_session_get_default();
-    WebKitWebsiteDataManager* data_manager = webkit_network_session_get_website_data_manager(session);
-    webkit_website_data_manager_set_favicons_enabled (data_manager, TRUE);
-#endif
 
     self->wrapper.windows_change_observer = global_core_api->windows_change().add_observer(
         [self_weak](const orion::WindowsChange& change){
@@ -6504,9 +6514,16 @@ main_window_snapshot(GtkWidget* widget, GtkSnapshot* snapshot)
         }
     }
 
-    // 1. Render base browser scene (and CommandBar with live GPU Liquid Glass if open)
+    const bool power_save = cirrus::power::should_save_power();
+    if (power_save) {
+        clear_card_blur_cache(self);
+    }
+
+    // 1. Render base browser scene (and CommandBar with live GPU Liquid Glass if open).
+    //    In power-saving mode, matte glass cards do not sample the backdrop node, so skip
+    //    creating throwaway offscreen scene_snap / under_snap render nodes and backdrop hashing.
     GskRenderNode* bg_node = nullptr;
-    GtkSnapshot* scene_snap = has_visible_dialog ? gtk_snapshot_new() : nullptr;
+    GtkSnapshot* scene_snap = (has_visible_dialog && !power_save) ? gtk_snapshot_new() : nullptr;
     GtkSnapshot* base_target = scene_snap ? scene_snap : snapshot;
 
     if (has_cmd_bar) {
@@ -6518,18 +6535,30 @@ main_window_snapshot(GtkWidget* widget, GtkSnapshot* snapshot)
 
         graphene_rect_t card_rect{};
         if (cmd_overlay && scrim && card_clamp && card) {
-            GtkSnapshot* under_snap = gtk_snapshot_new();
-            for (GtkWidget* child = gtk_widget_get_first_child(cmd_overlay);
-                 child != nullptr;
-                 child = gtk_widget_get_next_sibling(child)) {
-                if (child == cmd_widget || !gtk_widget_get_visible(child)) {
-                    continue;
+            GskRenderNode* under_node = nullptr;
+            if (!power_save) {
+                GtkSnapshot* under_snap = gtk_snapshot_new();
+                for (GtkWidget* child = gtk_widget_get_first_child(cmd_overlay);
+                     child != nullptr;
+                     child = gtk_widget_get_next_sibling(child)) {
+                    if (child == cmd_widget || !gtk_widget_get_visible(child)) {
+                        continue;
+                    }
+                    snapshot_child_in_window_space(widget, cmd_overlay, child, under_snap);
                 }
-                snapshot_child_in_window_space(widget, cmd_overlay, child, under_snap);
-            }
-            GskRenderNode* under_node = gtk_snapshot_free_to_node(under_snap);
-            if (under_node) {
-                gtk_snapshot_append_node(base_target, under_node);
+                under_node = gtk_snapshot_free_to_node(under_snap);
+                if (under_node) {
+                    gtk_snapshot_append_node(base_target, under_node);
+                }
+            } else {
+                for (GtkWidget* child = gtk_widget_get_first_child(cmd_overlay);
+                     child != nullptr;
+                     child = gtk_widget_get_next_sibling(child)) {
+                    if (child == cmd_widget || !gtk_widget_get_visible(child)) {
+                        continue;
+                    }
+                    snapshot_child_in_window_space(widget, cmd_overlay, child, base_target);
+                }
             }
 
             const float anim_t = std::clamp(command_bar_get_anim_progress(self->command_bar), 0.0f, 1.05f);
@@ -6572,7 +6601,7 @@ main_window_snapshot(GtkWidget* widget, GtkSnapshot* snapshot)
 
                 // Single unified opacity group for both the GPU frosted backdrop and the card UI:
                 // zero double-blending on Frame 0 and one fewer offscreen FBO per frame.
-                GdkTexture* cmd_blur_tex = (!has_visible_dialog)
+                GdkTexture* cmd_blur_tex = (!power_save && !has_visible_dialog)
                     ? acquire_card_blur_backdrop(self, widget, under_node, w, h, dark)
                     : nullptr;
                 orion_liquid_glass_append_card_with_backdrop(
@@ -6615,7 +6644,9 @@ main_window_snapshot(GtkWidget* widget, GtkSnapshot* snapshot)
     // 2. Render each presented AdwDialog (Touch ID / Passkeys / Keychain / Alerts / Settings)
     //    over a live GPU Liquid Glass card sampling bg_node (reusing cached 0.25x blur).
     if (has_visible_dialog) {
-        GdkTexture* dialog_blur_tex = acquire_card_blur_backdrop(self, widget, bg_node, w, h, dark);
+        GdkTexture* dialog_blur_tex = !power_save
+            ? acquire_card_blur_backdrop(self, widget, bg_node, w, h, dark)
+            : nullptr;
         for (GtkWidget* dlg = gtk_widget_get_next_sibling(base_content);
              dlg != nullptr;
              dlg = gtk_widget_get_next_sibling(dlg)) {

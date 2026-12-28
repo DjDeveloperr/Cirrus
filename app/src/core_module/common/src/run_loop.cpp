@@ -3,6 +3,8 @@
 #include <src/run_loop.h>
 #include <uv.h>
 #include <assert.h>
+#include <array>
+#include <cstdint>
 #include <queue>
 #include <src/defer.h>
 #include <mutex>
@@ -433,11 +435,15 @@ RunLoop::async_cb(uv_async_t* async)
     }
 }
 
+struct ThreadLaunchBarrier {
+    std::mutex mux;
+    std::condition_variable cv;
+    size_t ready_count = 0;
+};
+
 struct ThreadLaunchData {
     ThreadType thread_type;
-    bool ready = false;
-    std::mutex m_launch_mux;
-    std::condition_variable m_launch_cv;
+    ThreadLaunchBarrier* barrier = nullptr;
 };
 
 void
@@ -486,6 +492,33 @@ apply_background_thread_qos(ThreadType thread_type)
     // always gets preferential scheduling during animations, scrolling, and input handling.
     (void)setpriority(PRIO_PROCESS, 0, 10);
 
+#ifdef SYS_sched_setattr
+    // Apply utilization clamp (uclamp_max = 384/1024) so background work prefers
+    // efficiency cores and avoids unnecessary P-core turbo boost on hybrid CPUs.
+    struct LinuxSchedAttr {
+        uint32_t size;
+        uint32_t sched_policy;
+        uint64_t sched_flags;
+        int32_t sched_nice;
+        uint32_t sched_priority;
+        uint64_t sched_runtime;
+        uint64_t sched_deadline;
+        uint64_t sched_period;
+        uint32_t sched_util_min;
+        uint32_t sched_util_max;
+    };
+    constexpr uint64_t k_sched_flag_keep_policy = 0x08ULL;
+    constexpr uint64_t k_sched_flag_keep_params = 0x10ULL;
+    constexpr uint64_t k_sched_flag_keep_all = k_sched_flag_keep_policy | k_sched_flag_keep_params;
+    constexpr uint64_t k_sched_flag_util_clamp_max = 0x40ULL;
+    LinuxSchedAttr attr{};
+    attr.size = static_cast<uint32_t>(sizeof(attr));
+    attr.sched_flags = k_sched_flag_keep_all | k_sched_flag_util_clamp_max;
+    attr.sched_util_max = 384;
+    // Silently ignore ENOSYS/EPERM/EINVAL on older kernels or restricted sandboxes.
+    (void)syscall(SYS_sched_setattr, 0, &attr, 0U);
+#endif
+
 #ifdef SYS_ioprio_set
     if (thread_type == ThreadType::disk) {
         // Best-effort low I/O priority (IOPRIO_WHO_PROCESS=1, IOPRIO_CLASS_BE=2, level=6).
@@ -503,21 +536,23 @@ apply_background_thread_qos(ThreadType thread_type)
 void
 thread_launch(void* arg)
 {
-    ThreadLaunchData& thread_launch_data = *(ThreadLaunchData*)arg;
-    std::unique_lock<std::mutex> lk(thread_launch_data.m_launch_mux);
+    auto* thread_launch_data = static_cast<ThreadLaunchData*>(arg);
+    const auto thread_type = thread_launch_data->thread_type;
+    auto* barrier = thread_launch_data->barrier;
 
-    auto thread_type = thread_launch_data.thread_type;
     auto thread_type_name = to_string(thread_type);
-    uv_thread_setname(to_string(thread_type).c_str());
+    uv_thread_setname(thread_type_name.c_str());
     apply_background_thread_qos(thread_type);
 
     auto run_loop = run_loop_repository().add(uv_thread_self(), thread_type);
     thread_data().run_loop = run_loop.get();
     run_loop->init();
 
-    thread_launch_data.ready = true;
-    thread_launch_data.m_launch_cv.notify_all();
-    lk.unlock();
+    {
+        std::lock_guard<std::mutex> lk(barrier->mux);
+        ++barrier->ready_count;
+        barrier->cv.notify_one();
+    }
 
     run_loop->run();
 
@@ -535,16 +570,24 @@ RunLoop::init_main_loop()
     thread_data().run_loop = run_loop.get();
     run_loop->init();
 
-    // background thread setup
-    for (auto thread_type : g_background_thread_types) {
-        ThreadLaunchData thread_launch_data;
-        thread_launch_data.thread_type = thread_type;
-        std::unique_lock<std::mutex> lk(thread_launch_data.m_launch_mux);
+    // Launch all background threads in parallel and wait for all of them to become ready.
+    constexpr size_t k_bg_thread_count = std::size(g_background_thread_types);
+    ThreadLaunchBarrier barrier;
+    std::array<ThreadLaunchData, k_bg_thread_count> launch_data{};
+    size_t launched_count = 0;
+
+    for (size_t i = 0; i < k_bg_thread_count; ++i) {
+        launch_data[i].thread_type = g_background_thread_types[i];
+        launch_data[i].barrier = &barrier;
         uv_thread_t thread;
-        uv_thread_create(&thread, thread_launch, &thread_launch_data);
-        while(!thread_launch_data.ready) {
-            thread_launch_data.m_launch_cv.wait(lk);
+        if (uv_thread_create(&thread, thread_launch, &launch_data[i]) == 0) {
+            ++launched_count;
         }
+    }
+
+    {
+        std::unique_lock<std::mutex> lk(barrier.mux);
+        barrier.cv.wait(lk, [&]() { return barrier.ready_count >= launched_count; });
     }
 
     return run_loop;

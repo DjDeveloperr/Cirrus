@@ -20,7 +20,7 @@ public:
                     break;
                 }
                 if (m_cv.wait_for(lk, delay) == std::cv_status::timeout) {
-                    lk.release();
+                    lk.unlock();
                     if (!cb()) {
                         break;
                     }

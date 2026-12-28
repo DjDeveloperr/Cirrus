@@ -1,4 +1,5 @@
 #include "url_image.h"
+#include "util/image_util.h"
 #include "util/ref_util.h"
 #include "common/src/memory.h"
 #include <libsoup/soup.h>
@@ -61,8 +62,14 @@ void load_image_from_url(GtkImage* image, const char* url)
             }
             GBytes* bytes = g_byte_array_free_to_bytes(buf);
 
-            // Create texture
-            UNIQUE_PTR(GdkTexture, g_object_unref) tex(gdk_texture_new_from_bytes(bytes, &error));
+            // Create texture (prefer in-process PNG/JPEG/WebP decoder to avoid glycin-image-rs spawns)
+            gsize raw_len = 0;
+            const auto* raw_data = static_cast<const uint8_t*>(g_bytes_get_data(bytes, &raw_len));
+            UNIQUE_PTR(GdkTexture, g_object_unref) tex(
+                orion::gtk::load_scaled_texture_from_bytes_in_process(raw_data, raw_len, 256, 256, 4096));
+            if (!tex) {
+                tex.reset(gdk_texture_new_from_bytes(bytes, &error));
+            }
             g_bytes_unref(bytes);
 
             if (!tex) {

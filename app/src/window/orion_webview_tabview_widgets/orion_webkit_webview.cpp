@@ -3787,23 +3787,15 @@ on_disable_sticky_headers_trigger(GObject* source, GAsyncResult* res, gpointer d
 }
 
 static void
-on_page_tweaks_epoch_received(WebKitUserContentManager* mgr, JSCValue* value, OrionWebkitWebview* self)
+on_page_tweaks_epoch_received(WebKitUserContentManager* /*mgr*/, JSCValue* value, OrionWebkitWebview* self)
 {
     OrionWindow* win = ORION_WINDOW(gtk_widget_get_root(GTK_WIDGET(self)));
     if(!win) return;
 
     ProfileDataHolder* holder = orion_window_get_profile_data_holder(win);
     if(!holder) return;
-    
-    const char* uri_c_str = webkit_web_view_get_uri(WEBKIT_WEB_VIEW(self));
-    if(!uri_c_str) return;
 
-    orion::Uri uri = orion::Uri::parse_strict(uri_c_str);
-    std::string host = uri.authority();
-
-    auto& page_tweaks_disabled_filter = profile_data_holder_get_page_tweaks_disabled_filter(holder);
     auto& sticky_headers_disabled_filter = profile_data_holder_get_page_tweaks_sticky_disabled_filter(holder);
-    
 
     //epoch script emits a UUID epoch upon first document show, then on subsequent pageshow events with the persisted flag (bfcache hit):
     //UUID epoch if still enabled (so our disable_sticky_headers_trigger_script hasn't run yet) 
@@ -3817,6 +3809,18 @@ on_page_tweaks_epoch_received(WebKitUserContentManager* mgr, JSCValue* value, Or
 
         self->cpp_data.page_tweaks_epoch = epoch_c_str;
         self->cpp_data.sticky_headers_disabled_on_page = false;
+
+        // O(1) empty fast-path when this profile has zero sites with disable-sticky enabled.
+        if (!sticky_headers_disabled_filter.has_contents()) {
+            return;
+        }
+
+        const char* uri_c_str = webkit_web_view_get_uri(WEBKIT_WEB_VIEW(self));
+        if(!uri_c_str) return;
+
+        orion::Uri uri = orion::Uri::parse_strict(uri_c_str);
+        std::string host = uri.authority();
+        auto& page_tweaks_disabled_filter = profile_data_holder_get_page_tweaks_disabled_filter(holder);
 
         if (sticky_headers_disabled_filter.is_match_or_subdomain(host) && !page_tweaks_disabled_filter.is_match_or_subdomain(host))
         {
@@ -3837,10 +3841,21 @@ on_page_tweaks_epoch_received(WebKitUserContentManager* mgr, JSCValue* value, Or
     else if(jsc_value_is_null(value))
     {
         orion::log_debug("null received");
-        if (self->cpp_data.sticky_headers_disabled_on_page &&
-            (!self->page_tweaks_disable_sticky_list_watch ||
-             !sticky_headers_disabled_filter.is_match_or_subdomain(host) ||
-             page_tweaks_disabled_filter.is_match_or_subdomain(host)))
+        if (!self->cpp_data.sticky_headers_disabled_on_page) {
+            return;
+        }
+        bool should_reload = !self->page_tweaks_disable_sticky_list_watch ||
+                             !sticky_headers_disabled_filter.has_contents();
+        if (!should_reload) {
+            const char* uri_c_str = webkit_web_view_get_uri(WEBKIT_WEB_VIEW(self));
+            if (!uri_c_str) return;
+            orion::Uri uri = orion::Uri::parse_strict(uri_c_str);
+            std::string host = uri.authority();
+            auto& page_tweaks_disabled_filter = profile_data_holder_get_page_tweaks_disabled_filter(holder);
+            should_reload = !sticky_headers_disabled_filter.is_match_or_subdomain(host) ||
+                            page_tweaks_disabled_filter.is_match_or_subdomain(host);
+        }
+        if (should_reload)
         {
             self->cpp_data.sticky_headers_disabled_on_page = false;
             webkit_web_view_reload(WEBKIT_WEB_VIEW(self));
@@ -4018,20 +4033,19 @@ register_page_tweaks_disable_sticky_handlers(OrionWebkitWebview* self)
     webkit_user_content_manager_register_script_message_handler(mgr, "pageTweaksEpoch", PAGE_TWEAKS_SCRIPT_WORLD);
     g_signal_connect(mgr, "script-message-received::pageTweaksEpoch", G_CALLBACK(on_page_tweaks_epoch_received), self);
 
-    std::string epoch_script = orion::gtk::get_page_tweaks_epoch_script("pageTweaksEpoch");
-    //TODO: this should probably be shared globally
-    WebKitUserScript* script = webkit_user_script_new_for_world(
-        epoch_script.c_str(),
-        WEBKIT_USER_CONTENT_INJECT_TOP_FRAME,
-        WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START,
-        PAGE_TWEAKS_SCRIPT_WORLD,
-        NULL,
-        NULL
-    );
+    static WebKitUserScript* const kCachedEpochScript = []() -> WebKitUserScript* {
+        std::string epoch_script = orion::gtk::get_page_tweaks_epoch_script("pageTweaksEpoch");
+        return webkit_user_script_new_for_world(
+            epoch_script.c_str(),
+            WEBKIT_USER_CONTENT_INJECT_TOP_FRAME,
+            WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START,
+            PAGE_TWEAKS_SCRIPT_WORLD,
+            NULL,
+            NULL
+        );
+    }();
 
-    webkit_user_content_manager_add_script(mgr, script);
-
-    webkit_user_script_unref(script);
+    webkit_user_content_manager_add_script(mgr, kCachedEpochScript);
 }
 
 static void
@@ -4144,6 +4158,7 @@ register_top_bar_color_observer(OrionWebkitWebview* self)
         "let lastTopRgb=null,lastBotRgb=null,lastSideRgb=null;"
         "let cachedYBlocked=0;"
         "let lastAtTop=-1,lastAtBottom=-1;"
+        "let hasDynamicChrome=false;"
         "let raf=0,timer=0,pendingFromMutation=false;"
         "let moUnchanged=0,moBackoffUntil=0;"
         "const clamp=(v,lo,hi)=>v<lo?lo:(v>hi?hi:v);"
@@ -4268,6 +4283,7 @@ register_top_bar_color_observer(OrionWebkitWebview* self)
         "const baseBot=mkBase('bottom');"
         "const baseSide=mkBase('left');"
         "const metaTop=getMetaThemeColor();"
+        "let foundDynamic=false;"
         "const sampleH=(x,y,edge,base,allowMeta)=>{"
         "const els=document.elementsFromPoint(x,y);"
         "const ls=[];"
@@ -4276,6 +4292,7 @@ register_top_bar_color_observer(OrionWebkitWebview* self)
         "const rect=el.getBoundingClientRect();"
         "if(rect.width<vw*0.45||rect.left>4||rect.right<vw-4)continue;"
         "const ecs=getComputedStyle(el);"
+        "if(ecs.position==='fixed'||ecs.position==='sticky')foundDynamic=true;"
         "if(edge==='top'){"
         "if((parseFloat(ecs.borderTopLeftRadius)||0)>0.5||(parseFloat(ecs.borderTopRightRadius)||0)>0.5)continue;"
         "}else{"
@@ -4315,6 +4332,7 @@ register_top_bar_color_observer(OrionWebkitWebview* self)
         "const b2=sampleH(x2,yBot,'bottom',baseBot,false);"
         "const b3=sampleH(x3,yBot,'bottom',baseBot,false);"
         "const botRgb=eq(b1,b3)?b1:(eq(b1,b2)?b1:(eq(b2,b3)?b2:b1));"
+        "hasDynamicChrome=foundDynamic;"
         "const sL=sampleSide(2,'left');"
         "const sR=sampleSide(Math.max(2,vw-2),'right');"
         "const sideRgb=eq(sL,sR)?sL:(eq(sL,baseSide)?sL:(eq(sR,baseSide)?sR:sL));"
@@ -4355,7 +4373,13 @@ register_top_bar_color_observer(OrionWebkitWebview* self)
         "emit(lastTopRgb,lastBotRgb,lastSideRgb,atT,atB,cachedYBlocked);"
         "}"
         "},{passive:true});"
-        "window.addEventListener('scrollend',()=>schedule(220,false),{passive:true,capture:true});"
+        "window.addEventListener('scrollend',()=>{"
+        "if(document.hidden)return;"
+        "const [atT,atB]=readScrollEdges();"
+        "if(hasDynamicChrome||atT||atB||atT!==lastAtTop||atB!==lastAtBottom){"
+        "schedule(220,false);"
+        "}"
+        "},{passive:true,capture:true});"
         "window.addEventListener('resize',()=>schedule(250,false),{passive:true});"
         "window.addEventListener('load',()=>{moUnchanged=0;schedule(120,false);},{passive:true});"
         "window.addEventListener('pageshow',()=>{moUnchanged=0;schedule(60,false);},{passive:true});"
@@ -4380,15 +4404,14 @@ register_top_bar_color_observer(OrionWebkitWebview* self)
         "schedule(120,false);"
         "})();";
 
-    WebKitUserScript* script = webkit_user_script_new_for_world(
+    static WebKitUserScript* const kCachedObserverScript = webkit_user_script_new_for_world(
         kObserverScript,
         WEBKIT_USER_CONTENT_INJECT_TOP_FRAME,
         WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_END,
         kTopBarColorWorld,
         nullptr,
         nullptr);
-    webkit_user_content_manager_add_script(mgr, script);
-    webkit_user_script_unref(script);
+    webkit_user_content_manager_add_script(mgr, kCachedObserverScript);
 }
 
 gboolean
@@ -4515,7 +4538,7 @@ register_selection_observer(OrionWebkitWebview* self)
         "document.addEventListener('contextmenu',()=>send(true),{capture:true,passive:true});"
         "})();";
 
-    WebKitUserScript* script = webkit_user_script_new_for_world(
+    static WebKitUserScript* const kCachedSelectionScript = webkit_user_script_new_for_world(
         kSelectionScript,
         WEBKIT_USER_CONTENT_INJECT_ALL_FRAMES,
         WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_END,
@@ -4523,8 +4546,7 @@ register_selection_observer(OrionWebkitWebview* self)
         nullptr,
         nullptr
     );
-    webkit_user_content_manager_add_script(mgr, script);
-    webkit_user_script_unref(script);
+    webkit_user_content_manager_add_script(mgr, kCachedSelectionScript);
 }
 
 static void
@@ -4905,7 +4927,13 @@ page_tweaks_disable_sticky_expression_notify(gpointer data)
     if(!win) return;
 
     ProfileDataHolder* holder = orion_window_get_profile_data_holder(win);
-    
+    if(!holder) return;
+
+    auto& sticky_headers_disabled_filter = profile_data_holder_get_page_tweaks_sticky_disabled_filter(holder);
+    if (!sticky_headers_disabled_filter.has_contents() && !self->cpp_data.sticky_headers_disabled_on_page) {
+        return;
+    }
+
     const char* uri_c_str = webkit_web_view_get_uri(WEBKIT_WEB_VIEW(self));
     if(!uri_c_str) return;
 
@@ -4913,7 +4941,6 @@ page_tweaks_disable_sticky_expression_notify(gpointer data)
     std::string host = uri.authority();
 
     auto& page_tweaks_disabled_filter = profile_data_holder_get_page_tweaks_disabled_filter(holder);
-    auto& sticky_headers_disabled_filter = profile_data_holder_get_page_tweaks_sticky_disabled_filter(holder);
 
     if (sticky_headers_disabled_filter.is_match_or_subdomain(host) && !page_tweaks_disabled_filter.is_match_or_subdomain(host))
     {

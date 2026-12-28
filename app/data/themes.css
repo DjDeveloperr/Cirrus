@@ -158,8 +158,7 @@ dimming {
 
   transition:
     background-color 200ms,
-    color 200ms,
-    box-shadow 200ms;
+    color 200ms;
 }
 
 .font-size-box button:first-child {
@@ -354,7 +353,7 @@ dimming {
   border-radius: 10px;
   border: 1px solid transparent;
   box-shadow: none;
-  transition: background-color 110ms ease-out, border-color 110ms ease-out, box-shadow 110ms ease-out;
+  transition: background-color 110ms ease-out, border-color 110ms ease-out;
 }
 
 #tab-bar listview.navigation-sidebar > row:hover:not(:selected) {
@@ -478,7 +477,7 @@ dimming {
   color: var(--orion-text-secondary);
   font-size: 12.5px;
   font-weight: 400;
-  transition: background-color 115ms ease-out, box-shadow 115ms ease-out, color 115ms ease-out;
+  transition: background-color 115ms ease-out, color 115ms ease-out;
   outline: 0 solid transparent;
   outline-offset: 2px;
 }
@@ -634,7 +633,7 @@ dimming {
   background-color: #ffffff;
   box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.13), 0 1px 3px rgba(0, 0, 0, 0.06);
   color: #111115;
-  transition: background-color 110ms ease-out, box-shadow 110ms ease-out;
+  transition: background-color 110ms ease-out;
 }
 
 #main-window.orion-compact-layout #header-bar-box .orion-compact-active-tab #address-entry:hover,
@@ -726,7 +725,7 @@ dimming {
   background-color: rgba(0, 0, 0, 0.052);
   box-shadow: none;
   color: rgba(20, 20, 24, 0.80);
-  transition: background-color 110ms ease-out, box-shadow 110ms ease-out, color 110ms ease-out;
+  transition: background-color 110ms ease-out, color 110ms ease-out;
 }
 
 #main-window.orion-dark.orion-compact-layout .orion-compact-tab,
@@ -813,7 +812,7 @@ dimming {
   border-radius: 9999px;
   background-color: rgba(0, 0, 0, 0.045);
   box-shadow: none;
-  transition: background-color 110ms ease-out, box-shadow 110ms ease-out;
+  transition: background-color 110ms ease-out;
 }
 
 #main-window.orion-dark.orion-compact-layout .orion-compact-pinned-tab {
@@ -937,7 +936,7 @@ dimming {
 
 #main-window #header-bar-box .address-entry-container .hidden-button,
 #main-window .orion-address-host .address-entry-container .hidden-button {
-  transition: 300ms ease-out;
+  transition: opacity 300ms ease-out;
   opacity: 0;
 }
 
@@ -4130,7 +4129,7 @@ button.sp-wallpaper-swatch.sp-swatch-selected {
   background-color: rgba(255, 255, 255, 0.82);
   border: 1px solid rgba(0, 0, 0, 0.10);
   box-shadow: 0 4px 18px rgba(0, 0, 0, 0.08), inset 0 1px 0 rgba(255, 255, 255, 0.88);
-  transition: background-color 110ms ease-out, border-color 110ms ease-out, box-shadow 110ms ease-out;
+  transition: background-color 110ms ease-out, border-color 110ms ease-out;
 }
 
 #main-window.orion-dark #search-recommendations .sp-search-bar {
@@ -4243,7 +4242,7 @@ button.sp-wallpaper-swatch.sp-swatch-selected {
   background-image: none;
   border: 1px solid rgba(255, 255, 255, 0.65);
   box-shadow: 0 4px 14px rgba(0, 0, 0, 0.10), inset 0 1px 0 rgba(255, 255, 255, 0.85);
-  transition: transform 130ms ease-out, background-color 120ms ease-out, border-color 120ms ease-out, box-shadow 120ms ease-out;
+  transition: transform 130ms ease-out, background-color 120ms ease-out, border-color 120ms ease-out;
 }
 
 #main-window.orion-dark #search-recommendations .sp-tile-icon-box {

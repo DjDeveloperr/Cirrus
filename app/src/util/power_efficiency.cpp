@@ -107,18 +107,23 @@ read_small_file_trimmed(const std::string& path, char* buf, size_t cap) noexcept
     return len > 0;
 }
 
-bool
-has_system_battery_in_dir(const char* power_supply_dir) noexcept
+void
+probe_power_supply_dir(const char* power_supply_dir, bool& out_has_battery, bool& out_on_battery) noexcept
 {
+    out_has_battery = false;
+    out_on_battery = false;
     if (!power_supply_dir || !power_supply_dir[0]) {
-        return false;
+        return;
     }
     DIR* dir = opendir(power_supply_dir);
     if (!dir) {
-        return false;
+        return;
     }
 
     bool found_system_battery = false;
+    bool any_battery_discharging = false;
+    bool any_mains_online = false;
+
     while (struct dirent* entry = readdir(dir)) {
         const std::string_view name(entry->d_name);
         if (name == "." || name == "..") {
@@ -136,16 +141,34 @@ has_system_battery_in_dir(const char* power_supply_dir) noexcept
                 continue;
             }
         }
-        if (read_small_file_trimmed(base + "/type", buf, sizeof(buf))) {
-            if (equals_ignore_case(buf, "Battery")) {
-                found_system_battery = true;
-                break;
+        if (!read_small_file_trimmed(base + "/type", buf, sizeof(buf))) {
+            continue;
+        }
+
+        if (equals_ignore_case(buf, "Battery")) {
+            found_system_battery = true;
+            if (read_small_file_trimmed(base + "/status", buf, sizeof(buf))) {
+                if (equals_ignore_case(buf, "Discharging")) {
+                    any_battery_discharging = true;
+                }
+            }
+        } else if (equals_ignore_case(buf, "Mains") ||
+                   equals_ignore_case(buf, "USB") ||
+                   equals_ignore_case(buf, "USB_PD") ||
+                   equals_ignore_case(buf, "USB_C") ||
+                   equals_ignore_case(buf, "USB_DCP") ||
+                   equals_ignore_case(buf, "USB_CDP")) {
+            if (read_small_file_trimmed(base + "/online", buf, sizeof(buf))) {
+                if (std::string_view(buf) == "1") {
+                    any_mains_online = true;
+                }
             }
         }
     }
 
     closedir(dir);
-    return found_system_battery;
+    out_has_battery = found_system_battery;
+    out_on_battery = found_system_battery && any_battery_discharging && !any_mains_online;
 }
 
 bool
@@ -164,6 +187,12 @@ struct AsyncInitContext {
     uint64_t generation = 0;
 };
 
+void
+destroy_async_init_context(gpointer data)
+{
+    delete static_cast<AsyncInitContext*>(data);
+}
+
 struct PowerManager {
     std::atomic<uint8_t> state_bits{0};
     std::mutex mutex;
@@ -173,6 +202,7 @@ struct PowerManager {
     bool has_battery = false;
     GPowerProfileMonitor* monitor = nullptr;
     gulong monitor_handler_id = 0;
+    guint monitor_init_idle_id = 0;
     guint battery_poll_source_id = 0;
     GCancellable* dbus_cancellable = nullptr;
     GDBusProxy* upower_proxy = nullptr;
@@ -544,6 +574,60 @@ on_system_bus_ready(GObject* /*source_object*/, GAsyncResult* res, gpointer user
     }
 }
 
+gboolean
+on_deferred_power_profile_monitor_init(gpointer user_data)
+{
+    const auto* ctx = static_cast<const AsyncInitContext*>(user_data);
+    auto& mgr = manager();
+
+    {
+        std::lock_guard<std::mutex> lock(mgr.mutex);
+        if (!mgr.initialized || mgr.init_generation != ctx->generation) {
+            return G_SOURCE_REMOVE;
+        }
+        mgr.monitor_init_idle_id = 0;
+    }
+
+    GPowerProfileMonitor* monitor = g_power_profile_monitor_dup_default();
+    if (!monitor) {
+        return G_SOURCE_REMOVE;
+    }
+
+    const bool os_power_saver = g_power_profile_monitor_get_power_saver_enabled(monitor) != FALSE;
+    const gulong handler_id = g_signal_connect(
+        monitor,
+        "notify::power-saver-enabled",
+        G_CALLBACK(on_power_saver_notify),
+        nullptr);
+
+    bool accepted = false;
+    bool forced = false;
+    {
+        std::lock_guard<std::mutex> lock(mgr.mutex);
+        if (mgr.initialized && mgr.init_generation == ctx->generation) {
+            mgr.monitor = monitor;
+            mgr.monitor_handler_id = handler_id;
+            forced = mgr.force_power_saver;
+            accepted = true;
+        }
+    }
+
+    if (!accepted) {
+        if (handler_id != 0) {
+            g_signal_handler_disconnect(monitor, handler_id);
+        }
+        g_object_unref(monitor);
+        return G_SOURCE_REMOVE;
+    }
+
+    update_state_and_notify(
+        false, false,
+        true, forced || os_power_saver,
+        false, false);
+
+    return G_SOURCE_REMOVE;
+}
+
 } // namespace
 
 void
@@ -565,38 +649,29 @@ init()
         mgr.dbus_cancellable = G_CANCELLABLE(g_object_ref(cancellable));
     }
 
-    GPowerProfileMonitor* monitor = g_power_profile_monitor_dup_default();
-    gulong handler_id = 0;
-    bool os_power_saver = false;
-    if (monitor) {
-        os_power_saver = g_power_profile_monitor_get_power_saver_enabled(monitor) != FALSE;
-        handler_id = g_signal_connect(
-            monitor,
-            "notify::power-saver-enabled",
-            G_CALLBACK(on_power_saver_notify),
-            nullptr);
-    }
-
-    const bool has_battery = has_system_battery_in_dir(kPowerSupplyDir);
-    const bool on_battery = has_battery
-        ? dew::adaptive_refresh::detect_on_battery_in_dir(kPowerSupplyDir)
-        : false;
+    bool has_battery = false;
+    bool on_battery = false;
+    probe_power_supply_dir(kPowerSupplyDir, has_battery, on_battery);
 
     bool forced = false;
     {
         std::lock_guard<std::mutex> lock(mgr.mutex);
-        mgr.monitor = monitor;
-        mgr.monitor_handler_id = handler_id;
         mgr.has_battery = has_battery;
         mgr.battery_poll_source_id = 0;
         forced = mgr.force_power_saver;
+        mgr.monitor_init_idle_id = g_idle_add_full(
+            G_PRIORITY_DEFAULT_IDLE,
+            on_deferred_power_profile_monitor_init,
+            new AsyncInitContext{generation},
+            destroy_async_init_context);
     }
 
-    // Immediately push initial battery + power-saver state (and set adaptive_refresh
+    // Immediately push initial battery + forced power-saver state (and set adaptive_refresh
     // battery override so it never spawns duplicate 30 s sysfs polling).
+    // GPowerProfileMonitor D-Bus proxy init runs on idle so cold launch never stalls before first paint.
     update_state_and_notify(
         true, on_battery,
-        true, forced || os_power_saver,
+        true, forced,
         false, false);
 
     // Connect asynchronously to UPower for event-driven OnBattery updates; only fall
@@ -628,6 +703,7 @@ shutdown()
     auto& mgr = manager();
     GPowerProfileMonitor* monitor = nullptr;
     gulong handler_id = 0;
+    guint monitor_init_idle_id = 0;
     guint poll_source_id = 0;
     GCancellable* cancellable = nullptr;
     GDBusProxy* upower_proxy = nullptr;
@@ -646,6 +722,9 @@ shutdown()
         mgr.monitor = nullptr;
         handler_id = mgr.monitor_handler_id;
         mgr.monitor_handler_id = 0;
+
+        monitor_init_idle_id = mgr.monitor_init_idle_id;
+        mgr.monitor_init_idle_id = 0;
 
         poll_source_id = mgr.battery_poll_source_id;
         mgr.battery_poll_source_id = 0;
@@ -671,6 +750,9 @@ shutdown()
     if (cancellable) {
         g_cancellable_cancel(cancellable);
         g_object_unref(cancellable);
+    }
+    if (monitor_init_idle_id != 0) {
+        g_source_remove(monitor_init_idle_id);
     }
     if (poll_source_id != 0) {
         g_source_remove(poll_source_id);

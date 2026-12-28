@@ -937,8 +937,10 @@ struct AuthSession : std::enable_shared_from_this<AuthSession> {
     AdwDialog* dialog = nullptr;
     GtkWidget* hw_chip_box = nullptr;
     GtkLabel* hw_chip_label = nullptr;
+    GtkSpinner* hw_chip_spinner = nullptr;
     GtkWidget* fp_chip_box = nullptr;
     GtkLabel* fp_chip_label = nullptr;
+    GtkSpinner* fp_chip_spinner = nullptr;
     GtkWidget* password_section = nullptr;
     GtkPasswordEntry* password_entry = nullptr;
     GtkCheckButton* pair_key_checkbox = nullptr;
@@ -1027,6 +1029,26 @@ void cleanup_fprintd_main(AuthSession& s)
     }
 }
 
+void set_hw_chip_visible_main(AuthSession& s, bool visible)
+{
+    if (s.hw_chip_spinner) {
+        gtk_spinner_set_spinning(s.hw_chip_spinner, visible ? TRUE : FALSE);
+    }
+    if (s.hw_chip_box) {
+        gtk_widget_set_visible(s.hw_chip_box, visible ? TRUE : FALSE);
+    }
+}
+
+void set_fp_chip_visible_main(AuthSession& s, bool visible)
+{
+    if (s.fp_chip_spinner) {
+        gtk_spinner_set_spinning(s.fp_chip_spinner, visible ? TRUE : FALSE);
+    }
+    if (s.fp_chip_box) {
+        gtk_widget_set_visible(s.fp_chip_box, visible ? TRUE : FALSE);
+    }
+}
+
 void complete_session_main(AuthSession& s, UserAuthResult result)
 {
     bool expected = false;
@@ -1035,6 +1057,15 @@ void complete_session_main(AuthSession& s, UserAuthResult result)
     }
     s.cancelled.store(true, std::memory_order_relaxed);
     cleanup_fprintd_main(s);
+
+    if (!s.dialog_closed) {
+        if (s.hw_chip_spinner) {
+            gtk_spinner_set_spinning(s.hw_chip_spinner, FALSE);
+        }
+        if (s.fp_chip_spinner) {
+            gtk_spinner_set_spinning(s.fp_chip_spinner, FALSE);
+        }
+    }
 
     if (s.dialog && !s.dialog_closed) {
         s.dialog_closed = true;
@@ -1116,7 +1147,7 @@ void on_fprintd_verify_status(GDBusConnection*,
                 ++session->fprint_retries;
                 fprintd_start_verify(session);
             } else if (!session->dialog_closed && session->fp_chip_box) {
-                gtk_widget_set_visible(session->fp_chip_box, FALSE);
+                set_fp_chip_visible_main(*session, false);
             }
         }
         return;
@@ -1125,7 +1156,7 @@ void on_fprintd_verify_status(GDBusConnection*,
     if (done) {
         session->fprint_verifying = false;
         if (!session->dialog_closed && session->fp_chip_box) {
-            gtk_widget_set_visible(session->fp_chip_box, FALSE);
+            set_fp_chip_visible_main(*session, false);
         }
     }
 }
@@ -1163,7 +1194,7 @@ void fprintd_start_verify(const std::shared_ptr<AuthSession>& session)
                 g_error_free(err);
                 s->fprint_verifying = false;
                 if (!s->dialog_closed && s->fp_chip_box) {
-                    gtk_widget_set_visible(s->fp_chip_box, FALSE);
+                    set_fp_chip_visible_main(*s, false);
                 }
             }
         },
@@ -1311,7 +1342,7 @@ void start_fprintd_probe(const std::shared_ptr<AuthSession>& session)
 
                                     if (s4->fp_chip_box && s4->fp_chip_label) {
                                         gtk_label_set_text(s4->fp_chip_label, "Touch fingerprint sensor to verify…");
-                                        gtk_widget_set_visible(s4->fp_chip_box, TRUE);
+                                        set_fp_chip_visible_main(*s4, true);
                                     }
                                     fprintd_start_verify(s4);
                                 },
@@ -1377,7 +1408,7 @@ void start_hardware_key_auth_worker(const std::shared_ptr<AuthSession>& session)
                         gtk_label_set_text(s.hw_chip_label, text.c_str());
                         gtk_widget_remove_css_class(s.hw_chip_box, "orion-auth-chip-pair");
                         gtk_widget_add_css_class(s.hw_chip_box, "orion-auth-chip-active");
-                        gtk_widget_set_visible(s.hw_chip_box, TRUE);
+                        set_hw_chip_visible_main(s, true);
                     }
                     if (s.pair_key_checkbox) {
                         gtk_widget_set_visible(GTK_WIDGET(s.pair_key_checkbox), FALSE);
@@ -1520,14 +1551,14 @@ void start_hardware_key_pairing_worker(const std::shared_ptr<AuthSession>& sessi
             gtk_widget_set_visible(s.password_section, FALSE);
         }
         if (s.fp_chip_box) {
-            gtk_widget_set_visible(s.fp_chip_box, FALSE);
+            set_fp_chip_visible_main(s, false);
         }
         if (s.hw_chip_box && s.hw_chip_label) {
             std::string text = "Password verified! Touch " + product_name + " now to pair…";
             gtk_label_set_text(s.hw_chip_label, text.c_str());
             gtk_widget_remove_css_class(s.hw_chip_box, "orion-auth-chip-active");
             gtk_widget_add_css_class(s.hw_chip_box, "orion-auth-chip-pair");
-            gtk_widget_set_visible(s.hw_chip_box, TRUE);
+            set_hw_chip_visible_main(s, true);
         }
         if (s.unlock_button) {
             gtk_widget_set_visible(GTK_WIDGET(s.unlock_button), FALSE);
@@ -1850,13 +1881,13 @@ void authenticate_user_async(UserAuthRequest request, UserAuthCallback callback)
     gtk_label_set_wrap(GTK_LABEL(hw_lbl), TRUE);
     gtk_widget_set_hexpand(hw_lbl, TRUE);
     GtkWidget* hw_spin = gtk_spinner_new();
-    gtk_spinner_start(GTK_SPINNER(hw_spin));
     gtk_box_append(GTK_BOX(hw_chip), hw_icon);
     gtk_box_append(GTK_BOX(hw_chip), hw_lbl);
     gtk_box_append(GTK_BOX(hw_chip), hw_spin);
     gtk_box_append(GTK_BOX(root_box), hw_chip);
     session->hw_chip_box = hw_chip;
     session->hw_chip_label = GTK_LABEL(hw_lbl);
+    session->hw_chip_spinner = GTK_SPINNER(hw_spin);
 
     // Fingerprint live chip (shown automatically if fprintd has enrolled fingers)
     GtkWidget* fp_chip = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
@@ -1870,13 +1901,13 @@ void authenticate_user_async(UserAuthRequest request, UserAuthCallback callback)
     gtk_label_set_wrap(GTK_LABEL(fp_lbl), TRUE);
     gtk_widget_set_hexpand(fp_lbl, TRUE);
     GtkWidget* fp_spin = gtk_spinner_new();
-    gtk_spinner_start(GTK_SPINNER(fp_spin));
     gtk_box_append(GTK_BOX(fp_chip), fp_icon);
     gtk_box_append(GTK_BOX(fp_chip), fp_lbl);
     gtk_box_append(GTK_BOX(fp_chip), fp_spin);
     gtk_box_append(GTK_BOX(root_box), fp_chip);
     session->fp_chip_box = fp_chip;
     session->fp_chip_label = GTK_LABEL(fp_lbl);
+    session->fp_chip_spinner = GTK_SPINNER(fp_spin);
 
     // Password input section
     GtkWidget* pw_section = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
@@ -1992,6 +2023,14 @@ void authenticate_user_async(UserAuthRequest request, UserAuthCallback callback)
         "closed",
         G_CALLBACK(+[](AdwDialog*, gpointer user_data) {
             auto& s = *static_cast<std::shared_ptr<AuthSession>*>(user_data);
+            if (!s->dialog_closed) {
+                if (s->hw_chip_spinner) {
+                    gtk_spinner_set_spinning(s->hw_chip_spinner, FALSE);
+                }
+                if (s->fp_chip_spinner) {
+                    gtk_spinner_set_spinning(s->fp_chip_spinner, FALSE);
+                }
+            }
             s->dialog_closed = true;
             s->dialog = nullptr;
             if (s->pairing_mode.load(std::memory_order_relaxed)) {

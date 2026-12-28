@@ -54,6 +54,7 @@ R"(delete from history_entries where profile_id in(
     SUCCEED();    
 }
 
+static constexpr int64_t INITIAL_DELAY_SECS = 90; // 90 seconds (staggered past startup)
 static const int64_t PERIOD_SECS = 24 * 60 * 60; //24 hours
 
 std::shared_ptr<HistoryCleanupService>
@@ -66,7 +67,7 @@ HistoryCleanupService::HistoryCleanupService(orion::CoreApi* api, std::shared_pt
     : m_db(db)
     , m_api(api)
     , scheduled_counter{0}
-    , m_delay{5} {//initial delay 5ms to make sure we'll run at least once during the app lifetime
+    , m_delay{INITIAL_DELAY_SECS} {
 }
 
 void

@@ -6,6 +6,7 @@
 
 #include "app.h"
 #include "window/main_window/main_window.h"
+#include "util/image_util.h"
 #include "util/text_util.h"
 #include "window/orion_webview_tabview_widgets/orion_webview_tab_container.h"
 
@@ -320,14 +321,21 @@ on_tab_preview_picture_map(GtkPicture* picture, GtkListItem* item)
             }
             else
             {
-                GBytes* image_bytes = g_bytes_new_static(image_data.data(), image_data.size());
-                defer([image_bytes]{ g_bytes_unref(image_bytes); });
                 GError* err = NULL;
-                GdkTexture* texture = gdk_texture_new_from_bytes(image_bytes, &err);
-                if(err)
+                GdkTexture* texture = orion::gtk::load_scaled_texture_from_bytes_in_process(
+                    reinterpret_cast<const uint8_t*>(image_data.data()), image_data.size(), 960, 600, 4096);
+                if(!texture)
                 {
-                    orion::log_debug("on_tab_event_controller_motion_enter while attempting to create texture from backend data: %s ", err->message);
-                    g_error_free(err);
+                    GBytes* image_bytes = g_bytes_new_static(image_data.data(), image_data.size());
+                    defer([image_bytes]{ g_bytes_unref(image_bytes); });
+                    texture = gdk_texture_new_from_bytes(image_bytes, &err);
+                }
+                if(err || !texture)
+                {
+                    if (err) {
+                        orion::log_debug("on_tab_event_controller_motion_enter while attempting to create texture from backend data: %s ", err->message);
+                        g_error_free(err);
+                    }
                     return;
                 }
                 defer([texture]{ g_object_unref(texture); });

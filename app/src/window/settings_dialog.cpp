@@ -76,6 +76,7 @@ struct _SettingsDialog
     GtkLabel* content_blocker_active_rules_label;
     GtkLabel* content_blocker_active_lists_label;
     bool content_blocker_update_pending;
+    bool content_blocker_is_syncing;
 
     AdwPreferencesGroup* icloud_keychain_group;
     AdwActionRow* icloud_status_row;
@@ -1244,34 +1245,65 @@ on_content_blocker_progress_timer(gpointer user_data)
 {
     SettingsDialog* self = SETTINGS_DIALOG(user_data);
     GtkProgressBar* bar = self->content_blocker_sync_progress_bar;
-    if (!bar) {
+    if (!bar || !gtk_widget_get_mapped(GTK_WIDGET(bar))) {
         self->content_blocker_progress_tick_id = 0;
         return G_SOURCE_REMOVE;
     }
-    if (gtk_widget_get_mapped(GTK_WIDGET(bar)) && gtk_widget_is_visible(GTK_WIDGET(bar))) {
+    if (gtk_widget_is_visible(GTK_WIDGET(bar))) {
         gtk_progress_bar_pulse(bar);
     }
     return G_SOURCE_CONTINUE;
 }
 
 static void
+on_content_blocker_sync_progress_bar_map(GtkWidget* widget, SettingsDialog* self)
+{
+    bool is_syncing = self->content_blocker_is_syncing;
+    if (!is_syncing) {
+        MainWindow* main_window = orion::gtk::get_root_main_window(GTK_WIDGET(self));
+        if (main_window) {
+            is_syncing = orion::contentblock::filter_lists_are_syncing(
+                &main_window_get_current_webview_factory(main_window));
+            self->content_blocker_is_syncing = is_syncing;
+        }
+    }
+    if (is_syncing
+        && self->content_blocker_progress_tick_id == 0
+        && gtk_widget_get_mapped(widget)) {
+        self->content_blocker_progress_tick_id = g_timeout_add(
+            80,
+            on_content_blocker_progress_timer,
+            self);
+    }
+}
+
+static void
 settings_dialog_set_filter_lists_syncing(SettingsDialog* self, bool is_syncing)
 {
+    self->content_blocker_is_syncing = is_syncing;
     gtk_stack_set_visible_child_name(
         self->content_blocker_status_stack, is_syncing ? "syncing" : "counts");
     gtk_widget_set_sensitive(
         GTK_WIDGET(self->content_blocker_update_now_button),
         !is_syncing && !self->content_blocker_update_pending);
 
-    if (is_syncing && self->content_blocker_progress_tick_id == 0) {
-        self->content_blocker_progress_tick_id = g_timeout_add(
-            80,
-            on_content_blocker_progress_timer,
-            self);
-    } else if (!is_syncing && self->content_blocker_progress_tick_id != 0) {
-        g_source_remove(self->content_blocker_progress_tick_id);
-        self->content_blocker_progress_tick_id = 0;
-        gtk_progress_bar_set_fraction(self->content_blocker_sync_progress_bar, 0.0);
+    if (is_syncing) {
+        if (self->content_blocker_progress_tick_id == 0
+            && self->content_blocker_sync_progress_bar
+            && gtk_widget_get_mapped(GTK_WIDGET(self->content_blocker_sync_progress_bar))) {
+            self->content_blocker_progress_tick_id = g_timeout_add(
+                80,
+                on_content_blocker_progress_timer,
+                self);
+        }
+    } else {
+        if (self->content_blocker_progress_tick_id != 0) {
+            g_source_remove(self->content_blocker_progress_tick_id);
+            self->content_blocker_progress_tick_id = 0;
+        }
+        if (self->content_blocker_sync_progress_bar) {
+            gtk_progress_bar_set_fraction(self->content_blocker_sync_progress_bar, 0.0);
+        }
     }
 }
 
@@ -1966,6 +1998,7 @@ settings_dialog_init(SettingsDialog* win)
     win->passwords_app_row = nullptr;
     win->passwords_app_installed = is_passwords_app_installed();
     win->syncing_nav_sidebar = false;
+    win->content_blocker_is_syncing = false;
 
 	gtk_widget_init_template(GTK_WIDGET(win));
     adw_dialog_set_follows_content_size(ADW_DIALOG(win), FALSE);
@@ -2051,6 +2084,7 @@ settings_dialog_init(SettingsDialog* win)
     g_signal_connect(win, "destroy", G_CALLBACK(on_destroy), NULL);
     g_signal_connect(win->manage_filter_lists_button, "clicked", G_CALLBACK(on_manage_filter_lists_button_clicked), win);
     g_signal_connect(win->content_blocker_update_now_button, "clicked", G_CALLBACK(on_content_blocker_update_now_clicked), win);
+    g_signal_connect(win->content_blocker_sync_progress_bar, "map", G_CALLBACK(on_content_blocker_sync_progress_bar_map), win);
     g_signal_connect(win->content_blocker_last_updated_label, "map", G_CALLBACK(on_content_blocker_information_map), win);
     g_signal_connect(win->configured_websites_list_view, "map", G_CALLBACK(on_configured_websites_list_view_map), win);
     g_signal_connect(win->icloud_keychain_group, "map", G_CALLBACK(on_icloud_keychain_group_map), win);

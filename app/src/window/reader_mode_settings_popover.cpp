@@ -72,6 +72,7 @@ struct _ReaderModeSettingsPopover
     GtkLabel* paper_width_value_label;
     CirrusSegmented* text_justify_segmented;
     CirrusSegmented* border_shadow_segmented;
+    bool font_map_loaded;
 
     size_t last_paper_width_index;
     gboolean syncing_ui;
@@ -463,8 +464,7 @@ reader_mode_settings_popover_init(ReaderModeSettingsPopover* popover)
 
     cirrus_glass_card_set_child(CIRRUS_GLASS_CARD(glass_card), root_box);
     gtk_popover_set_child(GTK_POPOVER(popover), glass_card);
-
-    gtk_widget_set_font_map(GTK_WIDGET(popover), orion_app_get_reader_mode_font_map());
+    popover->font_map_loaded = false;
 }
 
 static void
@@ -480,6 +480,10 @@ reader_mode_settings_popover_map(GtkWidget* widget)
     GTK_WIDGET_CLASS(reader_mode_settings_popover_parent_class)->map(widget);
 
     ReaderModeSettingsPopover* self = APP_READER_MODE_SETTINGS_POPOVER(widget);
+    if (!self->font_map_loaded) {
+        self->font_map_loaded = true;
+        gtk_widget_set_font_map(GTK_WIDGET(self), orion_app_get_reader_mode_font_map());
+    }
     if (self->glass_card) {
         cirrus_glass_card_animate_entrance(self->glass_card);
     }

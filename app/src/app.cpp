@@ -1361,26 +1361,33 @@ void
 orion_app_update_theme(OrionApp* app, orion::ProfileId profile_id)
 {
     orion::gtk::WeakRefWrapper app_weak(app);
+    auto pending = std::make_shared<int>(2);
+    auto finish_one = [app_weak, pending]() {
+        if (--(*pending) > 0) {
+            return;
+        }
+        auto app_strong = app_weak.lock();
+        if (!app_strong) return;
+        orion_app_apply_current_theme(ORION_APP(app_strong.get()));
+    };
 
     global_core_api->get_setting(profile_id, orion::settings::appearance::theme,
-        [app_weak](orion::GetSettingReply<orion::settings::Theme> reply){
+        [app_weak, finish_one](orion::GetSettingReply<orion::settings::Theme> reply){
             VERIFY_LOG(reply.err);
-            auto app_strong = app_weak.lock();
-            if (!app_strong) return;
-            OrionApp* self = ORION_APP(app_strong.get());
-            self->cpp_data.current_theme = reply.value;
-            orion_app_apply_current_theme(self);
+            if (auto app_strong = app_weak.lock()) {
+                ORION_APP(app_strong.get())->cpp_data.current_theme = reply.value;
+            }
+            finish_one();
         }
     );
 
     global_core_api->get_setting(profile_id, orion::settings::appearance::tabs_title_bar_tint,
-        [app_weak](orion::GetSettingReply<std::string> reply){
+        [app_weak, finish_one](orion::GetSettingReply<std::string> reply){
             VERIFY_LOG(reply.err);
-            auto app_strong = app_weak.lock();
-            if (!app_strong) return;
-            OrionApp* self = ORION_APP(app_strong.get());
-            self->cpp_data.current_theme_tint = reply.value;
-            orion_app_apply_current_theme(self);
+            if (auto app_strong = app_weak.lock()) {
+                ORION_APP(app_strong.get())->cpp_data.current_theme_tint = reply.value;
+            }
+            finish_one();
         }
     );
 

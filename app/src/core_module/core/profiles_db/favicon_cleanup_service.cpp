@@ -5,7 +5,8 @@
 
 namespace orion {
 
-static constexpr int64_t PERIOD_SECS = 10 * 60; // 10 minutes (GTK uses 10 seconds, but that's aggressive)
+static constexpr int64_t INITIAL_DELAY_SECS = 60; // 60 seconds (staggered past startup)
+static constexpr int64_t PERIOD_SECS = 12 * 3600; // 12 hours (30-day TTL does not need 10-min pruning)
 static constexpr int64_t NOT_USED_EXPIRATION_SECS = 60 * 60 * 24 * 30; // 30 days
 
 static Error
@@ -37,7 +38,7 @@ FaviconCleanupService::create(std::shared_ptr<Db> db)
 FaviconCleanupService::FaviconCleanupService(std::shared_ptr<Db> db)
     : m_db(db)
     , m_scheduled_counter{0}
-    , m_delay{5} // initial delay 5 seconds
+    , m_delay{INITIAL_DELAY_SECS}
 {
 }
 

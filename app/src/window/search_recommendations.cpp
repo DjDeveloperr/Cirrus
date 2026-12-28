@@ -1,11 +1,14 @@
 #define ENABLE_VERBOSE_LOGS 0
 
 #include <gtk/gtk.h>
+#include <gdk-pixbuf/gdk-pixbuf.h>
 #include <adwaita.h>
 
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <cmath>
+#include <cstring>
 #include <ctime>
 #include <filesystem>
 #include <format>
@@ -29,6 +32,7 @@
 #include "util/design_util.h"
 #include "util/favorites_util.h"
 #include "util/favicon_util.h"
+#include "util/image_util.h"
 #include "util/ref_util.h"
 #include "util/search_engines.h"
 #include "util/variant_util.h"
@@ -81,9 +85,16 @@ struct CppData {
     StartPageState state;
     std::string instance_css_class;
     std::string loaded_bg_image_path;
+    int64_t loaded_bg_blur = -1;
     bool has_favorites = false;
     bool has_top_sites = false;
+    bool needs_refresh = false;
+    bool layout_dirty = false;
+    bool bg_dirty = false;
+    bool favorites_dirty = false;
     bool top_sites_dirty = false;
+    bool reading_list_dirty = false;
+    bool privacy_dirty = false;
 
     orion::ObserverId settings_observer{};
     orion::ObserverId bookmarks_observer{};
@@ -99,33 +110,146 @@ struct CppData {
 std::atomic<uint64_t> g_instance_counter{0};
 std::unordered_map<int64_t, TopSitesCacheEntry> g_top_sites_cache;
 
+struct CustomTexEntry {
+    GdkTexture* texture = nullptr;
+    int64_t mtime_ticks = 0;
+    uint64_t last_used = 0;
+};
+
+struct PreblurredTexEntry {
+    GdkTexture* texture = nullptr;
+    uint64_t last_used = 0;
+};
+
+std::unordered_map<std::string, CustomTexEntry> g_custom_wallpaper_cache;
+uint64_t g_custom_wallpaper_seq = 0;
+std::unordered_map<std::string, GdkTexture*> g_builtin_wallpaper_cache;
+std::unordered_map<std::string, PreblurredTexEntry> g_preblurred_wallpaper_cache;
+uint64_t g_preblurred_wallpaper_seq = 0;
+
+void
+clear_start_page_wallpaper_caches()
+{
+    for (auto& [key, entry] : g_custom_wallpaper_cache) {
+        (void)key;
+        g_clear_object(&entry.texture);
+    }
+    g_custom_wallpaper_cache.clear();
+
+    for (auto& [key, tex] : g_builtin_wallpaper_cache) {
+        (void)key;
+        g_clear_object(&tex);
+    }
+    g_builtin_wallpaper_cache.clear();
+
+    for (auto& [key, entry] : g_preblurred_wallpaper_cache) {
+        (void)key;
+        g_clear_object(&entry.texture);
+    }
+    g_preblurred_wallpaper_cache.clear();
+}
+
+void
+on_low_memory_warning(GMemoryMonitor* /*monitor*/, GMemoryMonitorWarningLevel /*level*/, gpointer /*user_data*/)
+{
+    clear_start_page_wallpaper_caches();
+}
+
+void
+ensure_memory_monitor_connected()
+{
+    static GMemoryMonitor* s_monitor = nullptr;
+    if (s_monitor) {
+        return;
+    }
+    s_monitor = g_memory_monitor_dup_default();
+    if (s_monitor) {
+        g_signal_connect(s_monitor, "low-memory-warning", G_CALLBACK(on_low_memory_warning), nullptr);
+    }
+}
+
 GdkTexture*
-get_cached_custom_wallpaper_texture(const std::string& path)
+texture_from_pixbuf(GdkPixbuf* pb)
+{
+    if (!pb) return nullptr;
+    const int w = gdk_pixbuf_get_width(pb);
+    const int h = gdk_pixbuf_get_height(pb);
+    const int n_ch = gdk_pixbuf_get_n_channels(pb);
+    const int bps = gdk_pixbuf_get_bits_per_sample(pb);
+    const int src_stride = gdk_pixbuf_get_rowstride(pb);
+    if (w <= 0 || h <= 0 || bps != 8 || (n_ch != 3 && n_ch != 4) || src_stride < w * n_ch) {
+        return nullptr;
+    }
+    const guchar* src = gdk_pixbuf_read_pixels(pb);
+    if (!src) return nullptr;
+
+    const gsize row_bytes = static_cast<gsize>(w) * static_cast<gsize>(n_ch);
+    const gsize total_bytes = row_bytes * static_cast<gsize>(h);
+    auto* dst = static_cast<guchar*>(g_malloc(total_bytes));
+    for (int y = 0; y < h; ++y) {
+        std::memcpy(
+            dst + static_cast<gsize>(y) * row_bytes,
+            src + static_cast<gsize>(y) * static_cast<gsize>(src_stride),
+            row_bytes);
+    }
+    GBytes* bytes = g_bytes_new_take(dst, total_bytes);
+    const GdkMemoryFormat fmt = (n_ch == 4) ? GDK_MEMORY_R8G8B8A8 : GDK_MEMORY_R8G8B8;
+    GdkTexture* tex = gdk_memory_texture_new(w, h, fmt, bytes, row_bytes);
+    g_bytes_unref(bytes);
+    return tex;
+}
+
+GdkTexture*
+get_cached_custom_wallpaper_texture(const std::string& path, int64_t* out_mtime_ticks = nullptr)
 {
     if (path.empty()) return nullptr;
 
     std::error_code ec;
     auto mtime = std::filesystem::last_write_time(path, ec);
     const int64_t mtime_ticks = ec ? 0 : static_cast<int64_t>(mtime.time_since_epoch().count());
+    if (out_mtime_ticks) {
+        *out_mtime_ticks = mtime_ticks;
+    }
 
-    struct CustomTexEntry {
-        GdkTexture* texture = nullptr;
-        int64_t mtime_ticks = 0;
-        uint64_t last_used = 0;
-    };
-    static std::unordered_map<std::string, CustomTexEntry> cache;
-    static uint64_t use_seq = 0;
-
-    auto it = cache.find(path);
-    if (it != cache.end() && it->second.mtime_ticks == mtime_ticks && it->second.texture) {
-        it->second.last_used = ++use_seq;
+    auto it = g_custom_wallpaper_cache.find(path);
+    if (it != g_custom_wallpaper_cache.end() && it->second.mtime_ticks == mtime_ticks && it->second.texture) {
+        it->second.last_used = ++g_custom_wallpaper_seq;
         return it->second.texture;
     }
 
-    GFile* file = g_file_new_for_path(path.c_str());
+    // Downscale oversized custom wallpapers to <= 1920x1080 in-process via libwebp/libjpeg/png
+    // to cap RAM and avoid spawning glycin-image-rs + bwrap daemons.
+    constexpr int kMaxWallpaperW = 1920;
+    constexpr int kMaxWallpaperH = 1080;
     GError* err = nullptr;
-    GdkTexture* tex = gdk_texture_new_from_file(file, &err);
-    g_object_unref(file);
+    GdkTexture* tex = orion::gtk::load_scaled_texture_in_process(path.c_str(), kMaxWallpaperW, kMaxWallpaperH);
+    if (!tex) {
+        int orig_w = 0;
+        int orig_h = 0;
+        GdkPixbuf* pb = nullptr;
+        if (gdk_pixbuf_get_file_info(path.c_str(), &orig_w, &orig_h) != nullptr &&
+            orig_w > 0 && orig_h > 0 && orig_w <= kMaxWallpaperW && orig_h <= kMaxWallpaperH) {
+            pb = gdk_pixbuf_new_from_file(path.c_str(), &err);
+        } else {
+            pb = gdk_pixbuf_new_from_file_at_scale(path.c_str(), kMaxWallpaperW, kMaxWallpaperH, TRUE, &err);
+        }
+
+        if (pb) {
+            GdkPixbuf* oriented = gdk_pixbuf_apply_embedded_orientation(pb);
+            g_object_unref(pb);
+            if (oriented) {
+                tex = texture_from_pixbuf(oriented);
+                g_object_unref(oriented);
+            }
+        } else {
+            g_clear_error(&err);
+            // Fallback for formats not supported above (e.g. AVIF / HEIF / JXL).
+            GFile* file = g_file_new_for_path(path.c_str());
+            tex = gdk_texture_new_from_file(file, &err);
+            g_object_unref(file);
+        }
+    }
+
     if (!tex) {
         if (err) {
             orion::log_warning("StartPage: failed to load background image '%s': %s",
@@ -134,28 +258,204 @@ get_cached_custom_wallpaper_texture(const std::string& path)
         }
         return nullptr;
     }
+    if (err) {
+        g_clear_error(&err);
+    }
 
-    if (it != cache.end()) {
+    if (it != g_custom_wallpaper_cache.end()) {
         g_clear_object(&it->second.texture);
         it->second.texture = tex;
         it->second.mtime_ticks = mtime_ticks;
-        it->second.last_used = ++use_seq;
+        it->second.last_used = ++g_custom_wallpaper_seq;
         return tex;
     }
 
-    if (cache.size() >= 4) {
-        auto oldest = cache.begin();
-        for (auto cur = cache.begin(); cur != cache.end(); ++cur) {
+    if (g_custom_wallpaper_cache.size() >= 2) {
+        auto oldest = g_custom_wallpaper_cache.begin();
+        for (auto cur = g_custom_wallpaper_cache.begin(); cur != g_custom_wallpaper_cache.end(); ++cur) {
             if (cur->second.last_used < oldest->second.last_used) {
                 oldest = cur;
             }
         }
         g_clear_object(&oldest->second.texture);
-        cache.erase(oldest);
+        g_custom_wallpaper_cache.erase(oldest);
     }
 
-    cache.emplace(path, CustomTexEntry{tex, mtime_ticks, ++use_seq});
+    g_custom_wallpaper_cache.emplace(path, CustomTexEntry{tex, mtime_ticks, ++g_custom_wallpaper_seq});
     return tex;
+}
+
+void
+separable_box_blur_pass(
+    const guchar* src,
+    guchar* tmp,
+    guchar* dst,
+    int w,
+    int h,
+    int radius)
+{
+    const int win = 2 * radius + 1;
+    const int half_win = win / 2;
+    const int row_stride = w * 4;
+
+    // Horizontal pass (src -> tmp) with edge clamping
+    for (int y = 0; y < h; ++y) {
+        const guchar* srow = src + y * row_stride;
+        guchar* drow = tmp + y * row_stride;
+        int sum[4] = {0, 0, 0, 0};
+        for (int c = 0; c < 4; ++c) {
+            sum[c] = (radius + 1) * static_cast<int>(srow[c]);
+        }
+        for (int k = 1; k <= radius; ++k) {
+            const int idx = std::min(k, w - 1) * 4;
+            for (int c = 0; c < 4; ++c) {
+                sum[c] += static_cast<int>(srow[idx + c]);
+            }
+        }
+        for (int x = 0; x < w; ++x) {
+            const int out_idx = x * 4;
+            for (int c = 0; c < 4; ++c) {
+                drow[out_idx + c] = static_cast<guchar>((sum[c] + half_win) / win);
+            }
+            const int add_idx = std::min(x + radius + 1, w - 1) * 4;
+            const int rem_idx = std::max(x - radius, 0) * 4;
+            for (int c = 0; c < 4; ++c) {
+                sum[c] += static_cast<int>(srow[add_idx + c]) - static_cast<int>(srow[rem_idx + c]);
+            }
+        }
+    }
+
+    // Vertical pass (tmp -> dst) with edge clamping
+    for (int x = 0; x < w; ++x) {
+        const int col = x * 4;
+        int sum[4] = {0, 0, 0, 0};
+        for (int c = 0; c < 4; ++c) {
+            sum[c] = (radius + 1) * static_cast<int>(tmp[col + c]);
+        }
+        for (int k = 1; k <= radius; ++k) {
+            const int row = std::min(k, h - 1) * row_stride + col;
+            for (int c = 0; c < 4; ++c) {
+                sum[c] += static_cast<int>(tmp[row + c]);
+            }
+        }
+        for (int y = 0; y < h; ++y) {
+            const int out_idx = y * row_stride + col;
+            for (int c = 0; c < 4; ++c) {
+                dst[out_idx + c] = static_cast<guchar>((sum[c] + half_win) / win);
+            }
+            const int add_row = std::min(y + radius + 1, h - 1) * row_stride + col;
+            const int rem_row = std::max(y - radius, 0) * row_stride + col;
+            for (int c = 0; c < 4; ++c) {
+                sum[c] += static_cast<int>(tmp[add_row + c]) - static_cast<int>(tmp[rem_row + c]);
+            }
+        }
+    }
+}
+
+GdkTexture*
+get_preblurred_wallpaper_texture(const std::string& source_key, GdkTexture* source_tex, int64_t blur_px)
+{
+    if (!source_tex || blur_px <= 0) {
+        return source_tex;
+    }
+
+    const std::string cache_key = source_key + "#" + std::to_string(blur_px);
+    auto it = g_preblurred_wallpaper_cache.find(cache_key);
+    if (it != g_preblurred_wallpaper_cache.end() && it->second.texture) {
+        it->second.last_used = ++g_preblurred_wallpaper_seq;
+        return it->second.texture;
+    }
+
+    const int src_w = gdk_texture_get_width(source_tex);
+    const int src_h = gdk_texture_get_height(source_tex);
+    if (src_w <= 0 || src_h <= 0) {
+        return source_tex;
+    }
+
+    constexpr int kMaxBlurW = 480;
+    constexpr int kMaxBlurH = 270;
+    int dst_w = src_w;
+    int dst_h = src_h;
+    if (dst_w > kMaxBlurW || dst_h > kMaxBlurH) {
+        const double scale = std::min(
+            static_cast<double>(kMaxBlurW) / static_cast<double>(dst_w),
+            static_cast<double>(kMaxBlurH) / static_cast<double>(dst_h));
+        dst_w = std::max(1, static_cast<int>(std::lround(static_cast<double>(dst_w) * scale)));
+        dst_h = std::max(1, static_cast<int>(std::lround(static_cast<double>(dst_h) * scale)));
+    }
+
+    const gsize src_stride = static_cast<gsize>(src_w) * 4u;
+    std::vector<guchar> src_pixels(src_stride * static_cast<gsize>(src_h));
+    gdk_texture_download(source_tex, src_pixels.data(), src_stride);
+
+    const gsize dst_stride = static_cast<gsize>(dst_w) * 4u;
+    const gsize dst_bytes = dst_stride * static_cast<gsize>(dst_h);
+    std::vector<guchar> buf_a(dst_bytes);
+    if (dst_w == src_w && dst_h == src_h) {
+        std::memcpy(buf_a.data(), src_pixels.data(), dst_bytes);
+    } else {
+        // Bilinear downscale into 480x270 working buffer
+        for (int y = 0; y < dst_h; ++y) {
+            const double fy = (static_cast<double>(y) + 0.5) * static_cast<double>(src_h) / static_cast<double>(dst_h) - 0.5;
+            const int y0 = std::clamp(static_cast<int>(std::floor(fy)), 0, src_h - 1);
+            const int y1 = std::min(y0 + 1, src_h - 1);
+            const double wy = std::clamp(fy - static_cast<double>(y0), 0.0, 1.0);
+            const guchar* row0 = src_pixels.data() + static_cast<gsize>(y0) * src_stride;
+            const guchar* row1 = src_pixels.data() + static_cast<gsize>(y1) * src_stride;
+            guchar* out_row = buf_a.data() + static_cast<gsize>(y) * dst_stride;
+
+            for (int x = 0; x < dst_w; ++x) {
+                const double fx = (static_cast<double>(x) + 0.5) * static_cast<double>(src_w) / static_cast<double>(dst_w) - 0.5;
+                const int x0 = std::clamp(static_cast<int>(std::floor(fx)), 0, src_w - 1);
+                const int x1 = std::min(x0 + 1, src_w - 1);
+                const double wx = std::clamp(fx - static_cast<double>(x0), 0.0, 1.0);
+                const double w00 = (1.0 - wx) * (1.0 - wy);
+                const double w10 = wx * (1.0 - wy);
+                const double w01 = (1.0 - wx) * wy;
+                const double w11 = wx * wy;
+                const int o00 = x0 * 4;
+                const int o10 = x1 * 4;
+                const int oo = x * 4;
+                for (int c = 0; c < 4; ++c) {
+                    const double v =
+                        w00 * static_cast<double>(row0[o00 + c]) +
+                        w10 * static_cast<double>(row0[o10 + c]) +
+                        w01 * static_cast<double>(row1[o00 + c]) +
+                        w11 * static_cast<double>(row1[o10 + c]);
+                    out_row[oo + c] = static_cast<guchar>(std::clamp(static_cast<int>(std::lround(v)), 0, 255));
+                }
+            }
+        }
+    }
+
+    // 2-pass separable box blur on downscaled pixels (<1ms, zero live GPU blur per frame)
+    const int radius = std::clamp(static_cast<int>(std::lround(static_cast<double>(blur_px) * 0.45)), 1, 24);
+    std::vector<guchar> tmp(dst_bytes);
+    auto* out_pixels = static_cast<guchar*>(g_malloc(dst_bytes));
+    separable_box_blur_pass(buf_a.data(), tmp.data(), out_pixels, dst_w, dst_h, radius);
+    separable_box_blur_pass(out_pixels, tmp.data(), buf_a.data(), dst_w, dst_h, radius);
+    std::memcpy(out_pixels, buf_a.data(), dst_bytes);
+
+    GBytes* bytes = g_bytes_new_take(out_pixels, dst_bytes);
+    GdkTexture* blurred = gdk_memory_texture_new(dst_w, dst_h, GDK_MEMORY_DEFAULT, bytes, dst_stride);
+    g_bytes_unref(bytes);
+    if (!blurred) {
+        return source_tex;
+    }
+
+    if (g_preblurred_wallpaper_cache.size() >= 2) {
+        auto oldest = g_preblurred_wallpaper_cache.begin();
+        for (auto cur = g_preblurred_wallpaper_cache.begin(); cur != g_preblurred_wallpaper_cache.end(); ++cur) {
+            if (cur->second.last_used < oldest->second.last_used) {
+                oldest = cur;
+            }
+        }
+        g_clear_object(&oldest->second.texture);
+        g_preblurred_wallpaper_cache.erase(oldest);
+    }
+
+    g_preblurred_wallpaper_cache.emplace(cache_key, PreblurredTexEntry{blurred, ++g_preblurred_wallpaper_seq});
+    return blurred;
 }
 
 bool
@@ -386,15 +686,23 @@ GdkTexture*
 start_page_get_cached_wallpaper_texture(const char* resource_path)
 {
     if (!resource_path || !*resource_path) return nullptr;
-    static std::unordered_map<std::string, GdkTexture*> cache;
     std::string key(resource_path);
-    auto it = cache.find(key);
-    if (it != cache.end()) {
+    auto it = g_builtin_wallpaper_cache.find(key);
+    if (it != g_builtin_wallpaper_cache.end()) {
         return it->second;
     }
-    GdkTexture* tex = gdk_texture_new_from_resource(resource_path);
+    GdkTexture* tex = nullptr;
+    if (GBytes* res_bytes = g_resources_lookup_data(resource_path, G_RESOURCE_LOOKUP_FLAGS_NONE, nullptr)) {
+        gsize len = 0;
+        const auto* raw = static_cast<const uint8_t*>(g_bytes_get_data(res_bytes, &len));
+        tex = orion::gtk::load_scaled_texture_from_bytes_in_process(raw, len, 1920, 1080);
+        g_bytes_unref(res_bytes);
+    }
+    if (!tex) {
+        tex = gdk_texture_new_from_resource(resource_path);
+    }
     if (tex) {
-        cache.emplace(std::move(key), tex);
+        g_builtin_wallpaper_cache.emplace(std::move(key), tex);
     }
     return tex;
 }
@@ -585,28 +893,46 @@ apply_background(SearchRecommendations* self)
             break;
     }
 
+    const int64_t blur = std::clamp<int64_t>(st.background_blur, 0, 24);
+
     if (show_image) {
         if (!resource_path.empty()) {
             const std::string cache_key = "res:" + resource_path;
-            if (self->cpp_data.loaded_bg_image_path != cache_key) {
-                GdkTexture* tex = start_page_get_cached_wallpaper_texture(resource_path.c_str());
-                if (tex) {
-                    gtk_picture_set_paintable(self->sp_bg_picture, GDK_PAINTABLE(tex));
+            if (self->cpp_data.loaded_bg_image_path != cache_key ||
+                self->cpp_data.loaded_bg_blur != blur) {
+                GdkTexture* base_tex = start_page_get_cached_wallpaper_texture(resource_path.c_str());
+                GdkTexture* display_tex = (base_tex && blur > 0)
+                    ? get_preblurred_wallpaper_texture(cache_key, base_tex, blur)
+                    : base_tex;
+                if (display_tex) {
+                    gtk_picture_set_paintable(self->sp_bg_picture, GDK_PAINTABLE(display_tex));
                     self->cpp_data.loaded_bg_image_path = cache_key;
+                    self->cpp_data.loaded_bg_blur = blur;
                 } else {
                     gtk_picture_set_paintable(self->sp_bg_picture, nullptr);
                     self->cpp_data.loaded_bg_image_path.clear();
+                    self->cpp_data.loaded_bg_blur = -1;
                     show_image = false;
                 }
             }
-        } else if (self->cpp_data.loaded_bg_image_path != st.background_image_path) {
-            GdkTexture* tex = get_cached_custom_wallpaper_texture(st.background_image_path);
-            if (tex) {
-                gtk_picture_set_paintable(self->sp_bg_picture, GDK_PAINTABLE(tex));
+        } else if (self->cpp_data.loaded_bg_image_path != st.background_image_path ||
+                   self->cpp_data.loaded_bg_blur != blur) {
+            int64_t mtime_ticks = 0;
+            GdkTexture* base_tex = get_cached_custom_wallpaper_texture(st.background_image_path, &mtime_ticks);
+            GdkTexture* display_tex = base_tex;
+            if (base_tex && blur > 0) {
+                const std::string blur_source_key =
+                    "file:" + st.background_image_path + "@" + std::to_string(mtime_ticks);
+                display_tex = get_preblurred_wallpaper_texture(blur_source_key, base_tex, blur);
+            }
+            if (display_tex) {
+                gtk_picture_set_paintable(self->sp_bg_picture, GDK_PAINTABLE(display_tex));
                 self->cpp_data.loaded_bg_image_path = st.background_image_path;
+                self->cpp_data.loaded_bg_blur = blur;
             } else {
                 gtk_picture_set_paintable(self->sp_bg_picture, nullptr);
                 self->cpp_data.loaded_bg_image_path.clear();
+                self->cpp_data.loaded_bg_blur = -1;
                 show_image = false;
             }
         }
@@ -616,27 +942,13 @@ apply_background(SearchRecommendations* self)
     gtk_widget_set_visible(GTK_WIDGET(self->sp_bg_scrim), show_image);
 
     if (self->bg_css_provider && !self->cpp_data.instance_css_class.empty()) {
-        int64_t blur = std::clamp<int64_t>(st.background_blur, 0, 24);
         int64_t dim = std::clamp<int64_t>(st.background_dim, 0, 85);
         double dim_alpha = static_cast<double>(dim) / 100.0;
         std::string css;
         if (show_image) {
-            std::string picture_rule;
-            if (blur > 0) {
-                // Overscan blurred wallpaper inside overflow:hidden container so CSS blur
-                // never produces washed/translucent halos along the 4 viewport edges.
-                const double overscan_scale = 1.06 + static_cast<double>(blur) * 0.005;
-                picture_rule = std::format(
-                    ".{0} .sp-bg-picture {{ filter: blur({1}px); transform: scale({2:.3f}); }}\n",
-                    self->cpp_data.instance_css_class,
-                    blur,
-                    overscan_scale
-                );
-            }
             if (is_dark) {
                 css = std::format(
-                    "{0}.{1} .sp-bg-scrim {{ background-color: rgba(6, 10, 18, {2:.2f}); }}\n",
-                    picture_rule,
+                    ".{0} .sp-bg-scrim {{ background-color: rgba(6, 10, 18, {1:.2f}); }}\n",
                     self->cpp_data.instance_css_class,
                     std::clamp(dim_alpha, 0.14, 0.85)
                 );
@@ -644,8 +956,7 @@ apply_background(SearchRecommendations* self)
                 // In Light Mode, keep bright landscapes vivid with a very gentle luminous veil
                 const double light_veil = std::clamp(dim_alpha * 0.65, 0.08, 0.55);
                 css = std::format(
-                    "{0}.{1} .sp-bg-scrim {{ background-color: rgba(255, 255, 255, {2:.2f}); }}\n",
-                    picture_rule,
+                    ".{0} .sp-bg-scrim {{ background-color: rgba(255, 255, 255, {1:.2f}); }}\n",
                     self->cpp_data.instance_css_class,
                     light_veil
                 );
@@ -1926,6 +2237,7 @@ attach_observers(SearchRecommendations* self)
             bool bg_changed = false;
             bool layout_changed = false;
             bool privacy_changed = false;
+            bool search_engine_changed = false;
 
             for (const auto& upd : change.updated) {
                 if (upd.profile_id != s->cpp_data.profile_id) continue;
@@ -1941,7 +2253,7 @@ attach_observers(SearchRecommendations* self)
                     auto eng = s->cpp_data.state.search_engine;
                     if (!orion::settings::unmarshal_value(upd.new_value, &eng)) {
                         s->cpp_data.state.search_engine = eng;
-                        gtk_label_set_label(s->search_engine_badge, search_engine_display_name(eng));
+                        search_engine_changed = true;
                     }
                 } else if (upd.key == orion::settings::websites::content_blockers_setting_for_all_websites.key()) {
                     auto cb_val = orion::settings::ContentBlockersWebsiteSetting::on;
@@ -1960,29 +2272,67 @@ attach_observers(SearchRecommendations* self)
                 }
             }
 
+            const auto& cur = s->cpp_data.state;
+            const bool tile_size_changed = (cur.tile_size != prev.tile_size);
+            const bool cols_changed = (cur.favorites_columns != prev.favorites_columns);
+            const bool need_favs =
+                (!prev.show_favorites && cur.show_favorites) || (cur.show_favorites && tile_size_changed);
+            const bool need_top =
+                (!prev.show_frequently_visited && cur.show_frequently_visited) ||
+                (cur.show_frequently_visited && (tile_size_changed || cols_changed));
+            const bool need_rl = (!prev.show_reading_list && cur.show_reading_list);
+            const bool need_priv_load = (!prev.show_privacy_summary && cur.show_privacy_summary);
+            const bool need_priv_refresh =
+                (!need_priv_load && privacy_changed && cur.show_privacy_summary && !s->compact_popover_mode);
+
+            if (!gtk_widget_get_mapped(GTK_WIDGET(s))) {
+                if (layout_changed || search_engine_changed) {
+                    s->cpp_data.layout_dirty = true;
+                    s->cpp_data.needs_refresh = true;
+                } else if (bg_changed) {
+                    s->cpp_data.bg_dirty = true;
+                    s->cpp_data.needs_refresh = true;
+                }
+                if (need_favs) {
+                    s->cpp_data.favorites_dirty = true;
+                    s->cpp_data.needs_refresh = true;
+                }
+                if (need_top) {
+                    s->cpp_data.top_sites_dirty = true;
+                    s->cpp_data.needs_refresh = true;
+                }
+                if (need_rl) {
+                    s->cpp_data.reading_list_dirty = true;
+                    s->cpp_data.needs_refresh = true;
+                }
+                if (need_priv_load || need_priv_refresh) {
+                    s->cpp_data.privacy_dirty = true;
+                    s->cpp_data.needs_refresh = true;
+                }
+                return;
+            }
+
+            if (search_engine_changed && !layout_changed) {
+                gtk_label_set_label(s->search_engine_badge, search_engine_display_name(cur.search_engine));
+            }
             if (layout_changed) {
                 apply_layout_and_visibility(s);
             } else if (bg_changed) {
                 apply_background(s);
             }
 
-            const auto& cur = s->cpp_data.state;
-            const bool tile_size_changed = (cur.tile_size != prev.tile_size);
-            const bool cols_changed = (cur.favorites_columns != prev.favorites_columns);
-
-            if ((!prev.show_favorites && cur.show_favorites) || (cur.show_favorites && tile_size_changed)) {
+            if (need_favs) {
                 refresh_favorites(s);
             }
-            if ((!prev.show_frequently_visited && cur.show_frequently_visited) ||
-                (cur.show_frequently_visited && (tile_size_changed || cols_changed))) {
+            if (need_top) {
                 refresh_top_sites(s, false);
             }
-            if (!prev.show_reading_list && cur.show_reading_list) {
+            if (need_rl) {
                 refresh_reading_list(s);
             }
-            if (!prev.show_privacy_summary && cur.show_privacy_summary) {
+            if (need_priv_load) {
                 load_privacy_settings_and_refresh(s);
-            } else if (privacy_changed && cur.show_privacy_summary && !s->compact_popover_mode) {
+            } else if (need_priv_refresh) {
                 refresh_privacy_report(s);
             }
         }
@@ -1993,8 +2343,12 @@ attach_observers(SearchRecommendations* self)
             auto strong = weak.lock();
             if (!strong) return;
             SearchRecommendations* s = SEARCH_RECOMMENDATIONS(strong.get());
-            if (s->cpp_data.state.show_favorites) {
+            if (!s->cpp_data.state.show_favorites) return;
+            if (gtk_widget_get_mapped(GTK_WIDGET(s))) {
                 refresh_favorites(s);
+            } else {
+                s->cpp_data.favorites_dirty = true;
+                s->cpp_data.needs_refresh = true;
             }
         }
     );
@@ -2010,6 +2364,7 @@ attach_observers(SearchRecommendations* self)
                 refresh_top_sites(s, true);
             } else {
                 s->cpp_data.top_sites_dirty = true;
+                s->cpp_data.needs_refresh = true;
             }
         }
     );
@@ -2019,8 +2374,12 @@ attach_observers(SearchRecommendations* self)
             auto strong = weak.lock();
             if (!strong) return;
             SearchRecommendations* s = SEARCH_RECOMMENDATIONS(strong.get());
-            if (!s->compact_popover_mode && s->cpp_data.state.show_reading_list) {
+            if (s->compact_popover_mode || !s->cpp_data.state.show_reading_list) return;
+            if (gtk_widget_get_mapped(GTK_WIDGET(s))) {
                 refresh_reading_list(s);
+            } else {
+                s->cpp_data.reading_list_dirty = true;
+                s->cpp_data.needs_refresh = true;
             }
         }
     );
@@ -2296,7 +2655,7 @@ search_recommendations_init(SearchRecommendations* self)
     g_signal_connect(bg_click, "pressed", G_CALLBACK(on_start_page_capture_pressed), self);
     gtk_widget_add_controller(GTK_WIDGET(self), GTK_EVENT_CONTROLLER(bg_click));
 
-    apply_layout_and_visibility(self);
+    ensure_memory_monitor_connected();
     update_clock_display(self);
 }
 
@@ -2340,8 +2699,40 @@ search_recommendations_map(GtkWidget* widget)
     SearchRecommendations* self = SEARCH_RECOMMENDATIONS(widget);
     update_clock_display(self);
     schedule_next_clock_tick(self);
-    if (self->cpp_data.top_sites_dirty && self->cpp_data.state.show_frequently_visited) {
-        refresh_top_sites(self, false);
+
+    if (self->cpp_data.needs_refresh || self->cpp_data.top_sites_dirty) {
+        const bool do_layout = self->cpp_data.layout_dirty;
+        const bool do_bg = self->cpp_data.bg_dirty;
+        const bool do_favs = self->cpp_data.favorites_dirty;
+        const bool do_top = self->cpp_data.top_sites_dirty;
+        const bool do_rl = self->cpp_data.reading_list_dirty;
+        const bool do_priv = self->cpp_data.privacy_dirty;
+
+        self->cpp_data.needs_refresh = false;
+        self->cpp_data.layout_dirty = false;
+        self->cpp_data.bg_dirty = false;
+        self->cpp_data.favorites_dirty = false;
+        self->cpp_data.top_sites_dirty = false;
+        self->cpp_data.reading_list_dirty = false;
+        self->cpp_data.privacy_dirty = false;
+
+        if (do_layout) {
+            apply_layout_and_visibility(self);
+        } else if (do_bg) {
+            apply_background(self);
+        }
+        if (do_favs && self->cpp_data.state.show_favorites) {
+            refresh_favorites(self);
+        }
+        if (do_top && self->cpp_data.state.show_frequently_visited) {
+            refresh_top_sites(self, false);
+        }
+        if (do_rl && !self->compact_popover_mode && self->cpp_data.state.show_reading_list) {
+            refresh_reading_list(self);
+        }
+        if (do_priv && !self->compact_popover_mode && self->cpp_data.state.show_privacy_summary) {
+            load_privacy_settings_and_refresh(self);
+        }
     }
 }
 
