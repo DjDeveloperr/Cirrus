@@ -90,6 +90,8 @@ private:
     static gboolean on_swipe_inactivity_timeout(gpointer user_data);
     static gboolean on_zoom_hud_hide_timeout(gpointer user_data);
     static gboolean on_bar_color_retry_timeout(gpointer user_data);
+    static void on_window_active_notify(GObject* obj, GParamSpec* pspec, gpointer user_data);
+    static void on_style_dark_notify(GObject* obj, GParamSpec* pspec, gpointer user_data);
 
 #if defined(ENABLE_WEBKIT) && ENABLE_WEBKIT
     static void on_scroll_edge_probe_finished(GObject* source_object, GAsyncResult* res, gpointer user_data);
@@ -230,6 +232,8 @@ private:
     uint64_t m_bar_color_generation = 0;
     GCancellable* m_bar_color_cancellable = nullptr;
     guint m_bar_color_retry_timer_id = 0;
+    gulong m_window_active_handler_id = 0;
+    gulong m_style_dark_handler_id = 0;
 };
 
 } // namespace orion::gtk

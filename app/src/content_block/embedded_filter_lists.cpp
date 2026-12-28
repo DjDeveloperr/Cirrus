@@ -23,6 +23,8 @@
 #include <sstream>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <unordered_map>
+#include <unordered_set>
 #if defined(__GLIBC__)
 #include <malloc.h>
 #endif
@@ -54,6 +56,40 @@ namespace {
     web_view_factory_for(orion::bridge::ProfileWorld& profile_world)
     {
         return orion_app_get_web_view_factory(profile_world).lock();
+    }
+
+    // Per-profile in-memory cache of compiled WebKitUserContentFilter* objects so new tabs
+    // and navigations attach filters in O(1) without directory scans or store loads.
+    static std::unordered_map<int64_t, std::vector<WebKitUserContentFilter*>> g_saved_filters_cache;
+    // Profiles verified to have zero block_web_fonts filter rows (avoids per-navigation SQLite + disk I/O).
+    static std::unordered_set<int64_t> g_profiles_known_no_block_web_fonts;
+
+    static void
+    invalidate_saved_filters_cache(orion::ProfileId profile_id)
+    {
+        auto it = g_saved_filters_cache.find(profile_id.value);
+        if (it == g_saved_filters_cache.end()) return;
+        for (WebKitUserContentFilter* f : it->second) {
+            if (f) webkit_user_content_filter_unref(f);
+        }
+        g_saved_filters_cache.erase(it);
+    }
+
+    static void
+    store_saved_filters_cache(
+        orion::ProfileId profile_id,
+        const std::vector<WebKitUserContentFilter*>& filters)
+    {
+        invalidate_saved_filters_cache(profile_id);
+        std::vector<WebKitUserContentFilter*> copy;
+        copy.reserve(filters.size());
+        for (WebKitUserContentFilter* f : filters) {
+            if (f) {
+                webkit_user_content_filter_ref(f);
+                copy.push_back(f);
+            }
+        }
+        g_saved_filters_cache.emplace(profile_id.value, std::move(copy));
     }
 
     struct FilterStoreIdsReply {
@@ -225,6 +261,9 @@ fetch_saved_filters_cb(GObject* source_object, GAsyncResult* result, gpointer us
 
     reply_data->filters.push_back(content_filter);
     if (reply_data->callback_counter == reply_data->expected_filter_count) {
+        if (reply_data->filters.size() == reply_data->expected_filter_count) {
+            store_saved_filters_cache(webview_factory->profile_id(), reply_data->filters);
+        }
         reply_data->cb(reply_data->filters);
     }
 }
@@ -233,6 +272,20 @@ fetch_saved_filters_cb(GObject* source_object, GAsyncResult* result, gpointer us
 static void
 fetch_saved_filters(WebViewFactory* webview_factory, orion::Cb<std::vector<WebKitUserContentFilter*>> reply)
 {
+    const orion::ProfileId profile_id = webview_factory->profile_id();
+    if (auto it = g_saved_filters_cache.find(profile_id.value); it != g_saved_filters_cache.end()) {
+        std::vector<WebKitUserContentFilter*> cached;
+        cached.reserve(it->second.size());
+        for (WebKitUserContentFilter* f : it->second) {
+            if (f) {
+                webkit_user_content_filter_ref(f);
+                cached.push_back(f);
+            }
+        }
+        reply(std::move(cached));
+        return;
+    }
+
     auto profile_world = webview_factory->parent_world();
     fetch_saved_filter_ids(webview_factory, [profile_world,reply](std::vector<std::string> filter_ids){
         auto world = profile_world.lock();
@@ -240,6 +293,11 @@ fetch_saved_filters(WebViewFactory* webview_factory, orion::Cb<std::vector<WebKi
         auto factory_owner = web_view_factory_for(*world);
         auto* webview_factory = factory_owner.get();
         if(!webview_factory) return;
+        if (filter_ids.empty()) {
+            store_saved_filters_cache(webview_factory->profile_id(), {});
+            reply({});
+            return;
+        }
         FilterStoreFiltersReply* reply_data = new FilterStoreFiltersReply{
             .cb = reply,
             .profile_world = profile_world,
@@ -315,6 +373,7 @@ remove_filter_cb(GObject* source_object, GAsyncResult* result, gpointer user_dat
 
     // A web view may have loaded the saved filter while the asynchronous store
     // removal was in flight. Detach it again after the store no longer exposes it.
+    invalidate_saved_filters_cache(webview_factory->profile_id());
     remove_filter_from_webviews(webview_factory, data->filter_id);
     orion::log_debug(
         "filter_lists: remove_filter_cb: filter removed from webkit store: name='%s'",
@@ -326,6 +385,7 @@ static void
 remove_filter_from_filter_store_in_factory(WebViewFactory* webview_factory, const char* filter_id, orion::Fn cb)
 {
     orion::log_verbose("filter_lists: remove_filter_from_filter_store: filter_id='%s'", filter_id);
+    invalidate_saved_filters_cache(webview_factory->profile_id());
     remove_filter_from_webviews(webview_factory, filter_id);
 
     WebKitUserContentFilterStore* store = get_or_create_filter_store(webview_factory);
@@ -778,6 +838,7 @@ filter_store_save_ready_cb(GObject* source_object, GAsyncResult* result, gpointe
     }
 
     std::string name(id);
+    invalidate_saved_filters_cache(profile_id);
 
     orion::CreateFilterListQuery query{
         .profile_id = profile_id,
@@ -995,6 +1056,8 @@ free_embedded_filter_lists(WebViewFactory* webview_factory)
         webview_factory->profile_id().value, webview_factory
     );
 
+    invalidate_saved_filters_cache(webview_factory->profile_id());
+    g_profiles_known_no_block_web_fonts.erase(webview_factory->profile_id().value);
     orion::contentblock::free_content_filter_store(webview_factory);
     
     orion::ObserverId observer = webview_factory->web_views_observer();
@@ -1176,6 +1239,7 @@ reload_block_web_fonts_webview_filters_using_website_setting(WebViewFactory* web
         std::string filter_id = content_filter_block_web_fonts_id_for_website(website);
 
         if (block_web_fonts) {
+            g_profiles_known_no_block_web_fonts.erase(webview_factory->profile_id().value);
             orion::log_verbose(
                 "filter_lists: reload_block_web_fonts_webview_filters_using_website_setting: added block web fonts filter: website='%s'",
                 website.c_str()
@@ -1199,19 +1263,37 @@ reload_block_web_fonts_webview_filters_using_website_setting(WebViewFactory* web
                 reload_website_webviews_in_profile(world->profile_id(), website);
             });
         } else {
+            // Fast path: 99.99% of navigations have block_web_fonts disabled and no
+            // block_web_fonts filters configured anywhere in the profile.
+            if (g_profiles_known_no_block_web_fonts.contains(webview_factory->profile_id().value)) {
+                return;
+            }
             orion::GetFilterListsQuery query{
                 .profile_id = webview_factory->profile_id(),
             };
             global_core_api->get_filter_lists(query,
             [website,filter_id,profile_world](orion::GetFilterListsReply reply){
-                if (profile_world.expired()) return;
+                auto world_check = profile_world.lock();
+                if (!world_check) return;
 
                 VERIFY_LOG(reply.err);
+                if (reply.err) return;
+
+                bool any_block_web_fonts_in_profile = false;
                 std::vector<orion::FilterListId> to_delete;
                 for (const orion::FilterListDto& dto : reply.filter_lists) {
+                    if (dto.filter_type == orion::FilterListType::block_web_fonts) {
+                        any_block_web_fonts_in_profile = true;
+                    }
                     if (dto.name == filter_id) {
                         to_delete.push_back(dto.id);
                     }
+                }
+                if (!any_block_web_fonts_in_profile) {
+                    g_profiles_known_no_block_web_fonts.insert(world_check->profile_id().value);
+                }
+                if (to_delete.empty()) {
+                    return;
                 }
 
                 global_core_api->delete_filter_lists(to_delete,
@@ -1483,95 +1565,132 @@ filter_list_process_metadata(const ProcessMetadataQuery& query)
             return;
         }
 
-        std::string json;
-        const size_t items_count = reply.items.size();
-        if (metadata.json_data.empty()) {
-            // Can also take some time
-            json = rfl::json::write(reply.items);
-        } else {
-            json = metadata.json_data;
-        }
-        // Release the large parsed AST vector immediately before compiling in WebKit
-        reply.items.clear();
-        reply.items.shrink_to_fit();
+        auto dispatch_save_bytes = [metadata, content_version, content_hash, profile_world, started_at,
+                                    state, parsed_rule_count = reply.parsed_rule_count,
+                                    items_count = reply.items.size()](GBytes* bytes) {
+            defer([bytes]{ if (bytes) g_bytes_unref(bytes); });
 
-        auto load_took_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-            std::chrono::steady_clock::now() - started_at
-        ).count();
+            auto world = profile_world.lock();
+            if (!world) {
+                state->finish_one();
+                return;
+            }
+            auto factory_owner = web_view_factory_for(*world);
+            auto* webview_factory = factory_owner.get();
+            if (!webview_factory || webview_factory->filter_store()->is_cancelling() || !bytes) {
+                state->finish_one();
+                return;
+            }
 
-        orion::log_by_level(
-            metadata.is_website_specific ? orion::LogLevel::verbose : orion::LogLevel::debug,
-            "filter_lists: filter list parsed: name='%s' parsed_rule_count=%d items=%zu json_size=%zu content_version='%s' private=%d took=%lldms",
-            metadata.name.c_str(),
-            reply.parsed_rule_count,
-            items_count,
-            json.size(),
-            content_version.c_str(),
-            webview_factory->private_mode() == orion::PrivateMode::yes,
-            load_took_ms);
+            auto load_took_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - started_at
+            ).count();
 
-        // TEST override:
-        // json = R"([
-        //     {"action":{"type":"block"},"trigger":{"url-filter":"sdn.cz/d_.*jpeg"}},
-        //     {"action":{"type":"block"},"trigger":{"url-filter":"sdn.cz/d_.*png"}}
-        // ])";
+            orion::log_by_level(
+                metadata.is_website_specific ? orion::LogLevel::verbose : orion::LogLevel::debug,
+                "filter_lists: filter list parsed: name='%s' parsed_rule_count=%d items=%zu json_size=%zu content_version='%s' private=%d took=%lldms",
+                metadata.name.c_str(),
+                parsed_rule_count,
+                items_count,
+                g_bytes_get_size(bytes),
+                content_version.c_str(),
+                webview_factory->private_mode() == orion::PrivateMode::yes,
+                load_took_ms);
 
-    #if PRINT_JSON_FILTERS
-        printf("%s\n", json.c_str());
-    #endif
+            WebKitUserContentFilterStore* store = get_or_create_filter_store(webview_factory);
+            if (!store) {
+                orion::log_error(
+                    "filter_lists: failed to get filter store for profile_id=%" PRId64,
+                    webview_factory->profile_id().value
+                );
+                state->finish_one();
+                return;
+            }
 
-        WebKitUserContentFilterStore* store = get_or_create_filter_store(webview_factory);
-        if (!store) {
-            orion::log_error(
-                "filter_lists: failed to get filter store for profile_id=%" PRId64,
-                webview_factory->profile_id().value
+            filter_store_callback_started(webview_factory);
+            std::shared_ptr<orion::StopCancellable> stop_cancellable
+                = get_filter_store_cancellable(webview_factory);
+            GCancellable* cancellable = stop_cancellable->get();
+
+            FilterStoreSaveData* save_data = new FilterStoreSaveData{
+                .version = content_version,
+                .started_at = std::chrono::steady_clock::now(), // measure webkit save separately
+                .profile_world = profile_world,
+                .is_website_specific = metadata.is_website_specific,
+                .is_embedded_resource = !metadata.resource_path.empty() && metadata.json_data.empty(),
+                .position = metadata.position,
+                .url = metadata.url,
+                .display_name = metadata.display_name,
+                .description = metadata.description,
+                .is_enabled = metadata.is_enabled,
+                .active_rules_count = parsed_rule_count,
+                .filter_type = metadata.filter_type,
+                .custom_filter_data = metadata.filter_type == orion::FilterListType::custom
+                    ? metadata.raw_data
+                    : "",
+                .content_hash = content_hash,
+                .completion = [state] { state->finish_one(); },
+            };
+
+            webkit_user_content_filter_store_save(
+                store,
+                metadata.name.c_str(),
+                bytes,
+                cancellable,
+                filter_store_save_ready_cb,
+                save_data
             );
-            state->finish_one();
+        };
+
+        if (!metadata.json_data.empty()) {
+            reply.items.clear();
+            reply.items.shrink_to_fit();
+            dispatch_save_bytes(g_bytes_new(metadata.json_data.c_str(), metadata.json_data.size()));
             return;
         }
 
-        GBytes* bytes = g_bytes_new(json.c_str(), json.size());
-        defer([bytes]{ g_bytes_unref(bytes); });
-        json.clear();
-        json.shrink_to_fit();
-
-        // Cache the parsed JSON to a file for later use to profile cache directory in the future if needed
-        // // The same file is used for main and private worlds
-        // write_parsed_json_file(webview_factory->profile_id(), metadata.name, bytes, cb);
-
-        filter_store_callback_started(webview_factory);
-        std::shared_ptr<orion::StopCancellable> stop_cancellable
-            = get_filter_store_cancellable(webview_factory);
-        GCancellable* cancellable = stop_cancellable->get();
-
-        FilterStoreSaveData* save_data = new FilterStoreSaveData{
-            .version = content_version,
-            .started_at = std::chrono::steady_clock::now(), // measure webkit save separately
-            .profile_world = profile_world,
-            .is_website_specific = metadata.is_website_specific,
-            .is_embedded_resource = !metadata.resource_path.empty() && metadata.json_data.empty(),
-            .position = metadata.position,
-            .url = metadata.url,
-            .display_name = metadata.display_name,
-            .description = metadata.description,
-            .is_enabled = metadata.is_enabled,
-            .active_rules_count = reply.parsed_rule_count,
-            .filter_type = metadata.filter_type,
-            .custom_filter_data = metadata.filter_type == orion::FilterListType::custom
-                ? metadata.raw_data
-                : "",
-            .content_hash = content_hash,
-            .completion = [state] { state->finish_one(); },
+        // Offload expensive rfl::json::write() serialization onto GLib's worker thread pool
+        // so compiling large filter lists never stalls the GTK UI main loop.
+        struct JsonSerializeJob {
+            std::vector<orion::FilterListItem> items;
+            std::weak_ptr<orion::bridge::ProfileWorld> profile_world;
+            std::function<void(GBytes*)> on_done;
         };
-
-        webkit_user_content_filter_store_save(
-            store,
-            metadata.name.c_str(),
-            bytes,
-            cancellable, // cancellable
-            filter_store_save_ready_cb, // ready callback
-            save_data // user_data
-        );
+        auto* job = new JsonSerializeJob{
+            .items = std::move(reply.items),
+            .profile_world = profile_world,
+            .on_done = std::move(dispatch_save_bytes),
+        };
+        filter_store_callback_started(webview_factory);
+        GTask* task = g_task_new(
+            nullptr,
+            nullptr,
+            [](GObject* /*source*/, GAsyncResult* res, gpointer user_data) {
+                auto* completed = static_cast<JsonSerializeJob*>(user_data);
+                GBytes* bytes = static_cast<GBytes*>(g_task_propagate_pointer(G_TASK(res), nullptr));
+                if (auto world = completed->profile_world.lock()) {
+                    if (auto factory = web_view_factory_for(*world)) {
+                        filter_store_callback_finished(factory.get());
+                    }
+                }
+                completed->on_done(bytes);
+                delete completed;
+            },
+            job);
+        g_task_set_task_data(task, job, nullptr);
+        g_task_run_in_thread(
+            task,
+            [](GTask* t, gpointer /*source*/, gpointer task_data, GCancellable* /*cancellable*/) {
+                auto* j = static_cast<JsonSerializeJob*>(task_data);
+                std::string json = rfl::json::write(j->items);
+                j->items.clear();
+                j->items.shrink_to_fit();
+                GBytes* bytes = g_bytes_new(json.c_str(), json.size());
+                json.clear();
+                json.shrink_to_fit();
+                g_task_return_pointer(t, bytes, reinterpret_cast<GDestroyNotify>(g_bytes_unref));
+            });
+        g_object_unref(task);
     });
 }
 
@@ -1911,36 +2030,61 @@ setup_non_embedded_filter_lists(WebViewFactory* webview_factory)
             metadatas.push_back(metadata);
         }
     }
+    if (metadatas.empty()) return;
 
-    for (const FilterListMetadata& metadata : metadatas) {
-        orion::ProfileId profile_id = webview_factory->profile_id();
-        bool is_private = webview_factory->private_mode() == orion::PrivateMode::yes;
+    const orion::ProfileId profile_id = webview_factory->profile_id();
+    orion::GetFilterListsQuery get_query{
+        .profile_id = profile_id,
+    };
+    global_core_api->get_filter_lists(get_query, [profile_id, metadatas = std::move(metadatas)](orion::GetFilterListsReply reply) {
+        VERIFY_LOG(reply.err);
+        if (reply.err) return;
 
-        orion::CreateFilterListQuery query{
-            .profile_id = profile_id,
-            .name = metadata.name,
-            .version = "",
-            .position = metadata.position,
-            .url = metadata.url,
-            .display_name = metadata.display_name,
-            .description = metadata.description,
-            .is_enabled = metadata.is_enabled, // should always be false
-            .updated_at = UnixTimeUtc64(0),
-            .active_rules_count = 0,
-            .filter_type = metadata.filter_type,
-            .custom_filter_data = "",
-            .content_hash = "",
+        std::unordered_map<std::string, orion::FilterListDto> existing;
+        existing.reserve(reply.filter_lists.size());
+        for (const orion::FilterListDto& dto : reply.filter_lists) {
+            existing.emplace(dto.name, dto);
+        }
 
-            .update_is_enabled = false,
-            .update_updated_at = false,
-            .update_active_rules_count = false,
-            .update_version = false,
-            .update_content_hash = false,
-        };
-        global_core_api->create_or_update_filter_list(query, [](orion::CreateFilterListReply reply){
-            VERIFY_LOG(reply.err);
-        });
-    }
+        for (const FilterListMetadata& metadata : metadatas) {
+            if (auto it = existing.find(metadata.name); it != existing.end()) {
+                const orion::FilterListDto& cur = it->second;
+                if (cur.position == metadata.position &&
+                    cur.url == metadata.url &&
+                    cur.display_name == metadata.display_name &&
+                    cur.description == metadata.description &&
+                    cur.filter_type == metadata.filter_type) {
+                    // Unchanged row already present in profiles.db — skip SQLite write transaction.
+                    continue;
+                }
+            }
+
+            orion::CreateFilterListQuery query{
+                .profile_id = profile_id,
+                .name = metadata.name,
+                .version = "",
+                .position = metadata.position,
+                .url = metadata.url,
+                .display_name = metadata.display_name,
+                .description = metadata.description,
+                .is_enabled = metadata.is_enabled, // should always be false
+                .updated_at = UnixTimeUtc64(0),
+                .active_rules_count = 0,
+                .filter_type = metadata.filter_type,
+                .custom_filter_data = "",
+                .content_hash = "",
+
+                .update_is_enabled = false,
+                .update_updated_at = false,
+                .update_active_rules_count = false,
+                .update_version = false,
+                .update_content_hash = false,
+            };
+            global_core_api->create_or_update_filter_list(query, [](orion::CreateFilterListReply create_reply){
+                VERIFY_LOG(create_reply.err);
+            });
+        }
+    });
 }
 
 static void

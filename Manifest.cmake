@@ -13,7 +13,7 @@ set(APPLICATION_NAME "Cirrus")
 
 # Note: When the version string is in the form "0.1.0-dev", GNOME Software will only show "0.1.0" and the description
 # of Release Notes will be displayed as empty.
-set(APPLICATION_VERSION "0.1.1")
+set(APPLICATION_VERSION "0.1.2")
 
 set(APPLICATION_IS_BETA TRUE)
 

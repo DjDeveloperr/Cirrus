@@ -60,5 +60,7 @@ orion::UnixTimeUtc64 orion_webview_tab_container_get_last_active_time(OrionWebvi
 // Live Tab Overview thumbnail capture & rendering
 void orion_webview_tab_container_set_tab_page(OrionWebviewTabContainer* container, AdwTabPage* page);
 void orion_webview_tab_container_capture_thumbnail(OrionWebviewTabContainer* container);
+void orion_webview_tab_container_schedule_thumbnail_capture(OrionWebviewTabContainer* container, guint delay_ms);
+void orion_webview_tab_container_cancel_scheduled_thumbnail_capture(OrionWebviewTabContainer* container);
 void orion_webview_tab_container_set_overview_mode(OrionWebviewTabContainer* container, gboolean active);
 GdkTexture* orion_webview_tab_container_get_overview_thumbnail(OrionWebviewTabContainer* container);

@@ -96,12 +96,17 @@ bool
 is_dark_for_widget(GtkWidget* widget)
 {
     if (widget) {
-        GtkRoot* root = gtk_widget_get_root(widget);
-        if (root && GTK_IS_WIDGET(root)) {
-            if (gtk_widget_has_css_class(GTK_WIDGET(root), "orion-dark")) {
+        GtkWidget* win = gtk_widget_get_ancestor(widget, GTK_TYPE_WINDOW);
+        if (!win) {
+            if (GtkRoot* root = gtk_widget_get_root(widget); root && GTK_IS_WIDGET(root)) {
+                win = GTK_WIDGET(root);
+            }
+        }
+        if (win) {
+            if (gtk_widget_has_css_class(win, "orion-dark")) {
                 return true;
             }
-            if (gtk_widget_has_css_class(GTK_WIDGET(root), "orion-theme-mono-light")) {
+            if (gtk_widget_has_css_class(win, "orion-theme-mono-light")) {
                 return false;
             }
         }

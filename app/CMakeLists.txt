@@ -884,4 +884,19 @@ if(DEW_BUILD_TESTS)
         PkgConfig::LIBDRM
     )
     add_test(NAME cirrus_power_efficiency_tests COMMAND cirrus_power_efficiency_tests)
+
+    add_executable(cirrus_libglass_tests
+        tests/libglass_tests.cpp
+    )
+    target_include_directories(cirrus_libglass_tests PRIVATE src)
+    set_property(TARGET cirrus_libglass_tests PROPERTY CXX_STANDARD 20)
+    target_compile_options(cirrus_libglass_tests PRIVATE
+        -Wall
+        -Wextra
+        -Wpedantic
+        -Werror
+        -Wno-unused-parameter
+        -fno-exceptions
+    )
+    add_test(NAME cirrus_libglass_tests COMMAND cirrus_libglass_tests)
 endif()

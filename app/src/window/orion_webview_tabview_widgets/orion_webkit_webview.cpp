@@ -3996,7 +3996,7 @@ register_top_bar_color_observer(OrionWebkitWebview* self)
         "window.addEventListener('load',()=>schedule(120),{passive:true});"
         "document.addEventListener('visibilitychange',()=>{if(!document.hidden)schedule(60);});"
         "if(typeof MutationObserver!=='undefined'){"
-        "const mo=new MutationObserver(()=>schedule(400));"
+        "const mo=new MutationObserver(()=>schedule(650));"
         "const opts={attributes:true,attributeFilter:['class','style','data-color-mode','data-theme','data-dark-theme','data-light-theme']};"
         "if(document.documentElement)mo.observe(document.documentElement,opts);"
         "if(document.body)mo.observe(document.body,opts);"

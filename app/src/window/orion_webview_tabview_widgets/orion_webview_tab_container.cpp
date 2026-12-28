@@ -41,6 +41,7 @@ struct _OrionWebviewTabContainer
     GdkTexture* preview_texture;
     GdkTexture* overview_thumbnail;
     GCancellable* thumbnail_cancellable;
+    guint thumbnail_prewarm_timer_id;
     GWeakRef tab_page_ref;
     GWeakRef suspended_watched_content_ref;
     gulong suspended_notify_handler_id;
@@ -329,15 +330,20 @@ static void
 notify_overview_thumbnail_changed(OrionWebviewTabContainer* container)
 {
     if (!container) return;
-    if (AdwTabPage* page = ADW_TAB_PAGE(g_weak_ref_get(&container->tab_page_ref))) {
+    AdwTabPage* page = ADW_TAB_PAGE(g_weak_ref_get(&container->tab_page_ref));
+    if (page) {
         adw_tab_page_invalidate_thumbnail(page);
-        g_object_unref(page);
     }
     GtkRoot* root = gtk_widget_get_root(GTK_WIDGET(container));
-    if (root && MAIN_IS_WINDOW(root)) {
-        main_window_refresh_tab_overview_thumbnails(MAIN_WINDOW(root));
+    if (root && MAIN_IS_WINDOW(root) && main_window_is_tab_overview_open(MAIN_WINDOW(root))) {
+        main_window_refresh_tab_overview_thumbnail_for_page(MAIN_WINDOW(root), page);
     }
-    gtk_widget_queue_draw(GTK_WIDGET(container));
+    if (page) {
+        g_object_unref(page);
+    }
+    if (container->overview_mode) {
+        gtk_widget_queue_draw(GTK_WIDGET(container));
+    }
 }
 
 static GdkTexture*
@@ -363,7 +369,7 @@ downscale_overview_texture(GtkWidget* widget, GdkTexture* src)
     const graphene_rect_t bounds = GRAPHENE_RECT_INIT(0.0f, 0.0f, dst_w, dst_h);
 
     GtkSnapshot* snap = gtk_snapshot_new();
-    gtk_snapshot_append_scaled_texture(snap, src, GSK_SCALING_FILTER_TRILINEAR, &bounds);
+    gtk_snapshot_append_scaled_texture(snap, src, GSK_SCALING_FILTER_LINEAR, &bounds);
     GskRenderNode* node = gtk_snapshot_free_to_node(snap);
     if (!node) {
         return g_object_ref(src);
@@ -437,15 +443,52 @@ orion_webview_tab_container_get_overview_thumbnail(OrionWebviewTabContainer* con
 }
 
 void
+orion_webview_tab_container_cancel_scheduled_thumbnail_capture(OrionWebviewTabContainer* container)
+{
+    g_return_if_fail(ORION_IS_WEBVIEW_TAB_CONTAINER(container));
+    if (container->thumbnail_prewarm_timer_id != 0) {
+        g_source_remove(container->thumbnail_prewarm_timer_id);
+        container->thumbnail_prewarm_timer_id = 0;
+    }
+}
+
+void
+orion_webview_tab_container_schedule_thumbnail_capture(OrionWebviewTabContainer* container, guint delay_ms)
+{
+    g_return_if_fail(ORION_IS_WEBVIEW_TAB_CONTAINER(container));
+    orion_webview_tab_container_cancel_scheduled_thumbnail_capture(container);
+    container->thumbnail_prewarm_timer_id = g_timeout_add_full(
+        G_PRIORITY_LOW,
+        std::max<guint>(150, delay_ms),
+        [](gpointer data) -> gboolean {
+            OrionWebviewTabContainer* self = ORION_WEBVIEW_TAB_CONTAINER(data);
+            self->thumbnail_prewarm_timer_id = 0;
+            if (!gtk_widget_get_mapped(GTK_WIDGET(self))) {
+                return G_SOURCE_REMOVE;
+            }
+            GtkRoot* root = gtk_widget_get_root(GTK_WIDGET(self));
+            if (root && MAIN_IS_WINDOW(root) && main_window_is_tab_overview_active_or_closing(MAIN_WINDOW(root))) {
+                return G_SOURCE_REMOVE;
+            }
+            orion_webview_tab_container_capture_thumbnail(self);
+            return G_SOURCE_REMOVE;
+        },
+        container,
+        nullptr);
+}
+
+void
 orion_webview_tab_container_capture_thumbnail(OrionWebviewTabContainer* container)
 {
     g_return_if_fail(ORION_IS_WEBVIEW_TAB_CONTAINER(container));
+    orion_webview_tab_container_cancel_scheduled_thumbnail_capture(container);
     OrionWebviewTabContent* content = orion_webview_tab_container_get_content(container);
     if (!content) return;
     if (orion_webview_tab_content_get_is_suspended(content)) return;
 
     if (orion_webview_tab_content_is_on_custom_widget(content)) {
-        // Pure GTK custom widget (e.g. Start Page) — safe to snapshot directly when mapped
+        // Pure GTK custom widget (e.g. Start Page) — render directly at thumbnail resolution
+        // in a single GPU pass instead of full-resolution render + second downscale pass.
         if (!gtk_widget_get_mapped(GTK_WIDGET(content))) return;
         int w = gtk_widget_get_width(GTK_WIDGET(content));
         int h = gtk_widget_get_height(GTK_WIDGET(content));
@@ -454,14 +497,22 @@ orion_webview_tab_container_capture_thumbnail(OrionWebviewTabContainer* containe
         GskRenderer* renderer = native ? gtk_native_get_renderer(native) : nullptr;
         if (!renderer) return;
 
+        constexpr float kMaxThumbWidth = 480.0f;
+        const float scale = (static_cast<float>(w) > kMaxThumbWidth)
+            ? (kMaxThumbWidth / static_cast<float>(w))
+            : 1.0f;
+        const float dst_w = std::max(1.0f, std::round(static_cast<float>(w) * scale));
+        const float dst_h = std::max(1.0f, std::round(static_cast<float>(h) * scale));
+
         GtkSnapshot* snap = gtk_snapshot_new();
+        if (scale < 0.999f) {
+            gtk_snapshot_scale(snap, scale, scale);
+        }
         gtk_widget_snapshot_child(GTK_WIDGET(container->graphics_offload), GTK_WIDGET(content), snap);
         GskRenderNode* node = gtk_snapshot_free_to_node(snap);
         if (node) {
-            graphene_rect_t vp = GRAPHENE_RECT_INIT(0.0f, 0.0f, static_cast<float>(w), static_cast<float>(h));
-            if (GdkTexture* tex = gsk_renderer_render_texture(renderer, node, &vp)) {
-                GdkTexture* thumb = downscale_overview_texture(GTK_WIDGET(container), tex);
-                g_object_unref(tex);
+            graphene_rect_t vp = GRAPHENE_RECT_INIT(0.0f, 0.0f, dst_w, dst_h);
+            if (GdkTexture* thumb = gsk_renderer_render_texture(renderer, node, &vp)) {
                 g_clear_object(&container->overview_thumbnail);
                 container->overview_thumbnail = thumb;
                 notify_overview_thumbnail_changed(container);
@@ -508,10 +559,23 @@ orion_webview_tab_container_init(OrionWebviewTabContainer* container)
     container->suspended_notify_handler_id = 0;
     container->overview_thumbnail = NULL;
     container->thumbnail_cancellable = NULL;
+    container->thumbnail_prewarm_timer_id = 0;
     container->overview_mode = FALSE;
 
     GtkWidget* graphics_offload = gtk_graphics_offload_new(NULL);
     container->graphics_offload = GTK_GRAPHICS_OFFLOAD(graphics_offload);
+    // On Hyprland, GtkGraphicsOffload promotes WebKit DMABuf surfaces into a child
+    // wl_subsurface positioned below the toolbar. Hyprland applies the window's
+    // decoration:rounding to that subsurface's own top-left/top-right corners (leaving
+    // black corner cutouts below the toolbar) and can show stale subsurface frames when
+    // switching apps. Disable subsurface offload on Hyprland unless explicitly forced.
+    const char* hypr_sig = g_getenv("HYPRLAND_INSTANCE_SIGNATURE");
+    const char* force_offload = g_getenv("CIRRUS_FORCE_GRAPHICS_OFFLOAD");
+    const bool force_on = force_offload &&
+        (g_strcmp0(force_offload, "1") == 0 || g_ascii_strcasecmp(force_offload, "true") == 0);
+    if (hypr_sig && hypr_sig[0] != '\0' && !force_on) {
+        gtk_graphics_offload_set_enabled(container->graphics_offload, GTK_GRAPHICS_OFFLOAD_DISABLED);
+    }
     gtk_widget_set_parent(graphics_offload, GTK_WIDGET(container));
 }
 
@@ -521,6 +585,7 @@ orion_webview_tab_container_dispose(GObject* object)
     OrionWebviewTabContainer* container = ORION_WEBVIEW_TAB_CONTAINER(object);
     disconnect_suspended_content_watcher(container);
     g_weak_ref_clear(&container->suspended_watched_content_ref);
+    orion_webview_tab_container_cancel_scheduled_thumbnail_capture(container);
     if (container->thumbnail_cancellable) {
         g_cancellable_cancel(container->thumbnail_cancellable);
         g_clear_object(&container->thumbnail_cancellable);
@@ -572,7 +637,7 @@ orion_webview_tab_container_snapshot(GtkWidget* widget, GtkSnapshot* snapshot)
             const graphene_rect_t bounds = GRAPHENE_RECT_INIT(draw_x, 0.0f, draw_w, draw_h);
             gtk_snapshot_push_clip(snapshot, &clip);
             gtk_snapshot_append_scaled_texture(
-                snapshot, container->overview_thumbnail, GSK_SCALING_FILTER_TRILINEAR, &bounds);
+                snapshot, container->overview_thumbnail, GSK_SCALING_FILTER_LINEAR, &bounds);
             gtk_snapshot_pop(snapshot);
             return;
         }
@@ -594,7 +659,7 @@ orion_webview_tab_container_snapshot(GtkWidget* widget, GtkSnapshot* snapshot)
 
             graphene_rect_t bounds = {.origin = {.x = 0, .y = 0}, .size = {.width = width, .height = height}};
 
-            gtk_snapshot_append_scaled_texture(snapshot, tex, GSK_SCALING_FILTER_TRILINEAR, &bounds);
+            gtk_snapshot_append_scaled_texture(snapshot, tex, GSK_SCALING_FILTER_LINEAR, &bounds);
         }
     }
 }

@@ -4576,14 +4576,13 @@ popover.menu > contents .view,
 #main-window taboverview tabthumbnail .card {
   border-radius: 12px;
   background-color: #ffffff;
-  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.08);
-  transition: box-shadow 140ms ease-out;
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.08);
 }
 
 #main-window.orion-dark taboverview tabthumbnail .card {
   border-radius: 12px;
   background-color: #101013;
-  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.65);
+  box-shadow: none;
 }
 
 #main-window taboverview tabthumbnail .card picture {
@@ -4629,7 +4628,7 @@ popover.menu > contents .view,
   background-color: rgba(255, 255, 255, 0.12);
   color: #f5f5f7;
   border: 1px solid rgba(255, 255, 255, 0.14);
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.65);
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.35);
 }
 
 #main-window.orion-dark taboverview .new-tab-button:hover {
@@ -5531,10 +5530,22 @@ dialog.cirrus-sheet-host.bottom-sheet bottom-sheet > sheet {
 /* ============================================================================
  * CirrusKit Popover Shell — strip GTK's native popover frame so CirrusGlassCard
  * renders the single crisp Tahoe squircle surface with zero double border.
+ *
+ * Under Hyprland libglass (.orion-compositor-glass), CLibGlassPopupDeco already
+ * renders the 240 Hz optical Liquid Glass slab, hairline rim, and ambient drop
+ * shadow tightly around the xdg_popup surface. Removing CSS box-shadow & margin
+ * here keeps the xdg_popup surface 1:1 tight to the card with zero oversized
+ * frosted outer frame.
  * ============================================================================ */
+popover.cirrus-popover,
+#main-window.orion-compositor-glass popover.cirrus-popover {
+  margin: 0;
+  padding: 0;
+  box-shadow: none;
+}
+
 popover.cirrus-popover > contents,
 #main-window popover.cirrus-popover > contents,
-#main-window.orion-compositor-glass popover.cirrus-popover > contents,
 #main-window:not(.orion-compositor-glass) popover.cirrus-popover > contents {
   background: transparent;
   background-color: transparent;
@@ -5548,14 +5559,31 @@ popover.cirrus-popover > contents,
     0 3px 10px rgba(0, 0, 0, 0.24);
 }
 
-#main-window:not(.orion-dark) popover.cirrus-popover > contents {
+#main-window:not(.orion-dark):not(.orion-compositor-glass) popover.cirrus-popover > contents {
   box-shadow:
     0 14px 34px rgba(0, 0, 0, 0.16),
     0 2px 8px rgba(0, 0, 0, 0.08);
 }
 
+#main-window.orion-compositor-glass popover.cirrus-popover > contents,
+#main-window.orion-dark.orion-compositor-glass popover.cirrus-popover > contents,
+#main-window.orion-compositor-glass:not(.orion-dark) popover.cirrus-popover > contents {
+  background: transparent;
+  background-color: transparent;
+  background-image: none;
+  border: none;
+  outline: none;
+  padding: 0;
+  margin: 0;
+  border-radius: 14px;
+  box-shadow: none;
+}
+
 popover.cirrus-popover > arrow,
 #main-window popover.cirrus-popover > arrow {
+  min-width: 0;
+  min-height: 0;
   background: transparent;
   border: none;
+  box-shadow: none;
 }

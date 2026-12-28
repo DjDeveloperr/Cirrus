@@ -118,8 +118,9 @@ constexpr SocDescriptor kKnownSocs[] = {
     { "apple,t6030", Generation::M3, "M3 Pro" },
     { "apple,t6031", Generation::M3, "M3 Max" },
     { "apple,t6034", Generation::M3, "M3 Max" },
-    // M4 family
+    // M4 / A18 family
     { "apple,t8132", Generation::M4, "M4" },
+    { "apple,t8140", Generation::M4, "A18 Pro" },
     { "apple,t6040", Generation::M4, "M4 Pro" },
     { "apple,t6041", Generation::M4, "M4 Max" },
     // M5 family

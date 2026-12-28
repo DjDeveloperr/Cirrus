@@ -483,7 +483,7 @@ inspect_extension_package(const std::string& path_str)
         result.error_title = "Legacy Safari Extension Format Not Supported";
         result.error_message =
             "Legacy .safariextz packages were discontinued by Apple and do not use the standard WebExtension manifest.json format. "
-            "On Linux, Orion supports Chrome (.crx/.zip), Firefox (.xpi), and modern Safari WebExtensions (folders, .app, .appex, or .zip bundles containing Contents/Resources/manifest.json).";
+            "On Linux, Cirrus supports Chrome (.crx/.zip), Firefox (.xpi), and modern Safari WebExtensions (folders, .app, .appex, or .zip bundles containing Contents/Resources/manifest.json).";
         return result;
     }
 
@@ -543,7 +543,7 @@ inspect_extension_package(const std::string& path_str)
         result.error_title = "Unsupported Manifest Version";
         result.error_message =
             "manifest.json declares manifest_version " + std::to_string(mv)
-            + ". Orion supports WebExtensions with manifest_version 2 or 3.";
+            + ". Cirrus supports WebExtensions with manifest_version 2 or 3.";
         return result;
     }
 

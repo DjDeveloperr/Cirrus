@@ -16,7 +16,7 @@ struct DefaultFavorite {
 inline constexpr std::array<DefaultFavorite, 3> default_favorites{{
     {"Kagi Search", "https://kagi.com/"},
     {"DoublOne", "https://doubl.one/"},
-    {"Orion for Linux", "https://github.com/DoublOne-Studios/orion-linux"},
+    {"Cirrus", "https://github.com/DjDeveloperr/Cirrus"},
 }};
 
 } // namespace orion

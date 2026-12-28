@@ -869,9 +869,9 @@ on_page_selected(AdwTabView* self, GParamSpec* pspec, gpointer user_data)
     property_bindings.emplace_back(g_object_ref(g_object_bind_property(child, "forward-list", view, "forward-list", G_BINDING_SYNC_CREATE)));
 
     GtkRoot* root_for_overview = gtk_widget_get_root(GTK_WIDGET(view));
-    const bool overview_open =
+    const bool overview_active =
         (root_for_overview && MAIN_IS_WINDOW(root_for_overview) &&
-         main_window_is_tab_overview_open(MAIN_WINDOW(root_for_overview)));
+         main_window_is_tab_overview_active_or_closing(MAIN_WINDOW(root_for_overview)));
 
     orion::gtk::GObjectPtr prev_selected_child_strong = view->cpp_data.prev_selected_page_child_weak.lock();
     if(prev_selected_child_strong)
@@ -882,7 +882,7 @@ on_page_selected(AdwTabView* self, GParamSpec* pspec, gpointer user_data)
             if (OrionWebviewTabContent* prev_content = orion_webview_tab_container_get_content(prev_container)) {
                 orion_webview_tab_content_mark_active(prev_content);
             }
-            if (!overview_open) {
+            if (!overview_active) {
                 orion_webview_tab_container_capture_thumbnail(prev_container);
             }
         }
@@ -893,22 +893,34 @@ on_page_selected(AdwTabView* self, GParamSpec* pspec, gpointer user_data)
     g_signal_connect_object(child, "notify::can-go-forward", G_CALLBACK(orion_webview_tab_view_navigation_notify), view, G_CONNECT_SWAPPED);
     view->cpp_data.prev_selected_page_child_weak.reset(child);
 
-    OrionWebviewTabContent* content = ORION_IS_WEBVIEW_TAB_CONTAINER(child)
-        ? orion_webview_tab_container_ensure_content_attached(ORION_WEBVIEW_TAB_CONTAINER(child))
-        : orion_webview_tab_view_get_current_tab_content(view);
-    if (content) {
-        orion_webview_tab_content_mark_active(content);
-        if (orion_webview_tab_content_needs_wake(content)) {
-            orion_webview_tab_content_wake(content);
-        }
-        bool edit_text_on_page = orion_webview_tab_content_get_edit_text_on_page(content);
-        GtkRoot* root = gtk_widget_get_root(GTK_WIDGET(view));
-        if (root && MAIN_IS_WINDOW(root)) {
-            MainWindow* win = MAIN_WINDOW(root);
-            // Reflect the edit_text_on_page state in the action map so that main menu Tools -> Edit Text on Page
-            // is updated accordingly
-            orion::gtk::set_boolean_action_state(G_ACTION_MAP(win), "edit-text-on-page", edit_text_on_page);
-            main_window_sync_trackpad_gestures(win);
+    // When selecting a tab from Tab Overview, defer heavy content attachment, wake, and
+    // async JS top-bar color/inset probes until finish_tab_overview_close() so the zoom-in
+    // spring animation runs completely stutter-free at native display refresh rate.
+    if (!overview_active) {
+        OrionWebviewTabContent* content = ORION_IS_WEBVIEW_TAB_CONTAINER(child)
+            ? orion_webview_tab_container_ensure_content_attached(ORION_WEBVIEW_TAB_CONTAINER(child))
+            : orion_webview_tab_view_get_current_tab_content(view);
+        if (content) {
+            orion_webview_tab_content_mark_active(content);
+            if (orion_webview_tab_content_needs_wake(content)) {
+                orion_webview_tab_content_wake(content);
+            }
+            bool edit_text_on_page = orion_webview_tab_content_get_edit_text_on_page(content);
+            GtkRoot* root = gtk_widget_get_root(GTK_WIDGET(view));
+            if (root && MAIN_IS_WINDOW(root)) {
+                MainWindow* win = MAIN_WINDOW(root);
+                // Reflect the edit_text_on_page state in the action map so that main menu Tools -> Edit Text on Page
+                // is updated accordingly
+                orion::gtk::set_boolean_action_state(G_ACTION_MAP(win), "edit-text-on-page", edit_text_on_page);
+                main_window_sync_trackpad_gestures(win);
+            }
+            // Pre-warm a cached 480px overview thumbnail after the tab settles so opening
+            // Tab Overview later requires zero snapshot IPC on finger touchdown.
+            if (ORION_IS_WEBVIEW_TAB_CONTAINER(child) &&
+                orion_webview_tab_container_get_overview_thumbnail(ORION_WEBVIEW_TAB_CONTAINER(child)) == nullptr &&
+                !orion_webview_tab_container_get_is_loading(ORION_WEBVIEW_TAB_CONTAINER(child))) {
+                orion_webview_tab_container_schedule_thumbnail_capture(ORION_WEBVIEW_TAB_CONTAINER(child), 700);
+            }
         }
     }
     sync_idle_discard_timer(view);
@@ -954,11 +966,20 @@ on_audio_aggregate_container_notify(OrionWebviewTabContainer* container, GParamS
 }
 
 static void
-on_idle_discard_container_notify(OrionWebviewTabContainer* /*container*/, GParamSpec* /*pspec*/, gpointer user_data)
+on_idle_discard_container_notify(OrionWebviewTabContainer* container, GParamSpec* /*pspec*/, gpointer user_data)
 {
     AdwTabView* tab_view = ADW_TAB_VIEW(user_data);
     OrionWebviewTabView* view = ORION_WEBVIEW_TAB_VIEW(gtk_widget_get_ancestor(GTK_WIDGET(tab_view), ORION_WEBVIEW_TAB_VIEW_TYPE));
-    if (view) sync_idle_discard_timer(view);
+    if (view) {
+        sync_idle_discard_timer(view);
+        // Proactively pre-warm the active tab's 480px Tab Overview thumbnail once page load
+        // finishes so pinching into Tab Overview has zero snapshot latency or main-thread stalls.
+        AdwTabPage* sel = adw_tab_view_get_selected_page(tab_view);
+        if (sel && adw_tab_page_get_child(sel) == GTK_WIDGET(container) &&
+            !orion_webview_tab_container_get_is_loading(container)) {
+            orion_webview_tab_container_schedule_thumbnail_capture(container, 850);
+        }
+    }
 }
 
 static void
@@ -1616,7 +1637,9 @@ orion_webview_tab_view_insert_page(
     {
         new_page = adw_tab_view_insert_pinned(ORION_WEBVIEW_TAB_VIEW(view)->tab_view, GTK_WIDGET(container), pos);
     }
-    adw_tab_page_set_live_thumbnail(new_page, TRUE);
+    // Keep live-thumbnail disabled so Libadwaita uses static cached textures instead of
+    // re-snapshotting live WebKitWebViews on every frame of Tab Overview open/close springs.
+    adw_tab_page_set_live_thumbnail(new_page, FALSE);
     orion_webview_tab_container_set_tab_page(container, new_page);
     g_object_bind_property(container, "icon", new_page, "icon", G_BINDING_SYNC_CREATE);
     g_object_bind_property(container, "tab-title", new_page, "title", G_BINDING_SYNC_CREATE);

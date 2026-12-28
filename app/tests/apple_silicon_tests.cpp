@@ -24,6 +24,17 @@ test_parse_compatible_socs()
     }
 
     {
+        // A18 Pro (J700 / t8140)
+        const std::string blob = std::string("apple,j700\0apple,t8140\0apple,arm-platform\0", 41);
+        Profile p{};
+        parse_compatible_blob(blob, p);
+        assert(p.is_apple_silicon);
+        assert(p.generation == Generation::M4);
+        assert(p.soc_compatible == "apple,t8140");
+        assert(p.chip_label == "A18 Pro");
+    }
+
+    {
         // M1 Max (t6001)
         const std::string blob = std::string("apple,j316c\0apple,t6001\0", 24);
         Profile p{};
@@ -60,6 +71,26 @@ test_classify_asymmetric_cores()
         assert(p.p_core_count == 10);
         assert(p.e_core_count == 4);
         assert(p.e_core_max_capacity == 364);
+    }
+
+    // 2 P-cores (1024) + 4 E-cores (426) like Apple A18 Pro (Neo)
+    {
+        std::vector<uint32_t> caps = { 1024, 426, 426, 426, 426, 1024 };
+        Profile p{};
+        p.is_apple_silicon = true;
+        p.generation = Generation::M4;
+        p.soc_compatible = "apple,t8140";
+        p.chip_label = "A18 Pro";
+        p.page_size_bytes = 16384;
+        classify_cpu_capacities(caps, p);
+        assert(p.has_asymmetric_cores());
+        assert(p.p_core_count == 2);
+        assert(p.e_core_count == 4);
+        assert(p.e_core_max_capacity == 426);
+        const RuntimeTuningPlan plan = compute_tuning_plan(p);
+        assert(plan.jsc_dfg_threads == 2);
+        assert(plan.skia_cpu_painting_threads == 4);
+        assert(plan.background_uclamp_max == 426);
     }
 
     // Homogeneous x86_64 or server ARM64

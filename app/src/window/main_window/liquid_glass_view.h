@@ -35,6 +35,10 @@ void orion_liquid_glass_view_set_bar_background(OrionLiquidGlassView* self, cons
 void orion_liquid_glass_view_set_pinch_scale(OrionLiquidGlassView* self, double scale);
 double orion_liquid_glass_view_get_pinch_scale(OrionLiquidGlassView* self);
 
+// Marks an active Tab Overview open/close animation so the underlying view skips
+// expensive offscreen backdrop blur work while AdwTabOverview is zooming on top.
+void orion_liquid_glass_view_set_overview_transition(OrionLiquidGlassView* self, gboolean active);
+
 // Renders a real-time GPU macOS Tahoe Liquid Glass card sampling bg_node at rect.
 void orion_liquid_glass_append_card(
     GtkSnapshot* snapshot,

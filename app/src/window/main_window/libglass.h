@@ -25,6 +25,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -219,15 +220,19 @@ static inline bool libglass_open(LibGlassClient* client) {
     client->fd  = -1;
     client->shm = NULL;
 
+    /* Require an active Hyprland session before touching shared memory so
+     * launching with `env -u HYPRLAND_INSTANCE_SIGNATURE` reliably disables
+     * compositor glass even when /dev/shm/libglass-<euid> already exists. */
+    const char* hypr_sig = getenv("HYPRLAND_INSTANCE_SIGNATURE");
+    if (!hypr_sig || hypr_sig[0] == '\0') {
+        return false;
+    }
+
     char name[64];
     libglass_shm_name(name, sizeof(name));
 
     int fd = shm_open(name, O_RDWR, 0600);
     if (fd < 0) {
-        const char* hypr_sig = getenv("HYPRLAND_INSTANCE_SIGNATURE");
-        if (!hypr_sig || hypr_sig[0] == '\0') {
-            return false;
-        }
         fd = shm_open(name, O_RDWR | O_CREAT, 0600);
         if (fd < 0) return false;
     }
@@ -293,11 +298,14 @@ static inline int libglass_alloc_slot(LibGlassClient* client, uint32_t surface_i
         }
     }
 
-    /* Claim free slot or reap dead PID slot */
+    /* Claim free slot or reap dead PID slot (never steal another live slot of self_pid!) */
     for (uint32_t i = 0; i < LIBGLASS_MAX_REGIONS; ++i) {
         LibGlassRegion* r = &client->shm->regions[i];
         int32_t cur_pid = __atomic_load_n(&r->pid, __ATOMIC_ACQUIRE);
-        if (cur_pid != 0 && cur_pid != self_pid) {
+        if (cur_pid == self_pid) {
+            continue;
+        }
+        if (cur_pid != 0) {
             if (kill((pid_t)cur_pid, 0) == 0 || errno != ESRCH) {
                 continue;
             }

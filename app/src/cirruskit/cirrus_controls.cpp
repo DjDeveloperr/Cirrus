@@ -40,6 +40,19 @@ map_card_style(CirrusCardStyle s)
     return GlassStyle::Sheet;
 }
 
+inline bool
+has_compositor_glass_ancestor(GtkWidget* widget)
+{
+    if (!widget) return false;
+    GtkWidget* win = gtk_widget_get_ancestor(widget, GTK_TYPE_WINDOW);
+    if (!win) {
+        if (GtkRoot* root = gtk_widget_get_root(widget); root && GTK_IS_WIDGET(root)) {
+            win = GTK_WIDGET(root);
+        }
+    }
+    return win && gtk_widget_has_css_class(win, "orion-compositor-glass");
+}
+
 } // namespace
 
 /* =========================================================================
@@ -137,8 +150,14 @@ cirrus_glass_card_snapshot(GtkWidget* widget, GtkSnapshot* snapshot)
     const float h = static_cast<float>(gtk_widget_get_height(widget));
     if (w <= 1.0f || h <= 1.0f) return;
 
+    const bool dark = is_dark_for_widget(widget);
+    const bool compositor_popover_glass =
+        (self->style == CK_CARD_POPOVER) && has_compositor_glass_ancestor(widget);
+
     const float t = std::clamp(self->entrance_spring.value, 0.0f, 1.15f);
-    const bool animating = !self->entrance_spring.is_settled();
+    // CLibGlassPopupDeco already animates scale/fade around the xdg_popup surface;
+    // avoid double-scaling the inner content when compositor glass owns the frame.
+    const bool animating = !compositor_popover_glass && !self->entrance_spring.is_settled();
 
     if (animating) {
         const float scale = lerpf(0.965f, 1.0f, t);
@@ -153,11 +172,22 @@ cirrus_glass_card_snapshot(GtkWidget* widget, GtkSnapshot* snapshot)
     }
 
     const graphene_rect_t rect = GRAPHENE_RECT_INIT(0.0f, 0.0f, w, h);
-    draw_glass_surface(snapshot, &rect, self->corner_radius, map_card_style(self->style), is_dark_for_widget(widget));
+    const float effective_radius = compositor_popover_glass ? 14.0f : self->corner_radius;
+    if (compositor_popover_glass) {
+        // Compositor libglass draws the live optical blur, refraction, hairline rim, and
+        // ambient drop shadow behind this xdg_popup. Paint only a gentle translucent veil
+        // matching CLibGlassPopupDeco's 14px corner radius with zero opaque double frame.
+        const GdkRGBA veil = dark
+            ? GdkRGBA{0.06f, 0.06f, 0.08f, 0.16f}
+            : GdkRGBA{1.00f, 1.00f, 1.00f, 0.18f};
+        draw_squircle_fill(snapshot, &rect, effective_radius, &veil);
+    } else {
+        draw_glass_surface(snapshot, &rect, effective_radius, map_card_style(self->style), dark);
+    }
 
     if (self->child && gtk_widget_should_layout(self->child)) {
         GskRoundedRect clip_rr;
-        const float r = std::clamp(self->corner_radius, 0.0f, 0.5f * std::min(w, h));
+        const float r = std::clamp(effective_radius, 0.0f, 0.5f * std::min(w, h));
         gsk_rounded_rect_init_from_rect(&clip_rr, &rect, r);
         gtk_snapshot_push_rounded_clip(snapshot, &clip_rr);
         gtk_widget_snapshot_child(widget, self->child, snapshot);

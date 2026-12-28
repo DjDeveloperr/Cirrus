@@ -26,6 +26,7 @@ struct _OrionLiquidGlassView {
     double overscroll_x;
     double overscroll_y;
     double pinch_scale;
+    gboolean overview_transition;
     GdkRGBA overscroll_bg;
     gboolean has_overscroll_bg;
 
@@ -721,11 +722,12 @@ orion_liquid_glass_view_snapshot(GtkWidget* widget, GtkSnapshot* snapshot)
     const bool high_contrast =
         (root && GTK_IS_WIDGET(root) && gtk_widget_has_css_class(GTK_WIDGET(root), "orion-hc"));
     const bool save_power = cirrus::power::is_aggressive();
+    const bool fast_transition = is_pinching || self->overview_transition;
 
     // 1. Capture live webpage content cleanly and build backdrop_node for per-control Liquid Glass
     GskRenderNode* backdrop_node = nullptr;
     if (self->content && gtk_widget_get_visible(self->content)) {
-        if (content_overlay && overlay_main_child && (has_overscroll || has_visible_glass_pill)) {
+        if (!fast_transition && content_overlay && overlay_main_child && (has_overscroll || has_visible_glass_pill)) {
             // Prime GTK4's parent render-node cache for self->content before snapshotting overlay children directly
             {
                 GtkSnapshot* prime_snap = gtk_snapshot_new();
@@ -830,9 +832,9 @@ orion_liquid_glass_view_snapshot(GtkWidget* widget, GtkSnapshot* snapshot)
                     gtk_snapshot_restore(snapshot);
                 }
             }
-        } else if (!self->extend_content_to_top_edge || save_power) {
+        } else if (!self->extend_content_to_top_edge || save_power || fast_transition) {
             // Direct scanout fast path: skip intermediate GskRenderNode wrapper so
-            // GtkGraphicsOffload can scan out WebKit DMABuf surfaces directly to Wayland/DCP.
+            // GtkGraphicsOffload / pinch / Tab Overview transitions avoid offscreen blur passes.
             gtk_widget_snapshot_child(widget, self->content, snapshot);
         } else {
             // Fast path: no overscroll and no gesture pills visible
@@ -865,7 +867,7 @@ orion_liquid_glass_view_snapshot(GtkWidget* widget, GtkSnapshot* snapshot)
             if (!high_contrast) {
                 render_toolbar_glass_pills_recursive(
                     self->top_bar, widget, snapshot, backdrop_node, w, h, bar_dark,
-                    /*use_frosted_glass=*/!save_power && backdrop_node != nullptr);
+                    /*use_frosted_glass=*/!save_power && !fast_transition && backdrop_node != nullptr);
             }
         } else {
             const graphene_rect_t bar_rect = GRAPHENE_RECT_INIT(0.0f, 0.0f, w, bar_h);
@@ -1145,6 +1147,18 @@ orion_liquid_glass_view_get_pinch_scale(OrionLiquidGlassView* self)
 }
 
 void
+orion_liquid_glass_view_set_overview_transition(OrionLiquidGlassView* self, gboolean active)
+{
+    g_return_if_fail(ORION_IS_LIQUID_GLASS_VIEW(self));
+    active = !!active;
+    if (self->overview_transition == active) {
+        return;
+    }
+    self->overview_transition = active;
+    gtk_widget_queue_draw(GTK_WIDGET(self));
+}
+
+void
 orion_liquid_glass_view_set_overscroll_background(OrionLiquidGlassView* self, const GdkRGBA* color)
 {
     g_return_if_fail(ORION_IS_LIQUID_GLASS_VIEW(self));
@@ -1313,6 +1327,16 @@ namespace {
 LibGlassClient*
 get_libglass_client()
 {
+    // Allow explicit opt-out via CIRRUS_NO_COMPOSITOR_GLASS=1 or unset HYPRLAND_INSTANCE_SIGNATURE.
+    const char* no_glass = g_getenv("CIRRUS_NO_COMPOSITOR_GLASS");
+    if (no_glass && (g_strcmp0(no_glass, "1") == 0 || g_ascii_strcasecmp(no_glass, "true") == 0)) {
+        return nullptr;
+    }
+    const char* hypr_sig = g_getenv("HYPRLAND_INSTANCE_SIGNATURE");
+    if (!hypr_sig || hypr_sig[0] == '\0') {
+        return nullptr;
+    }
+
     // Inside a Flatpak sandbox, --share=ipc exposes host /dev/shm/libglass-<euid>
     // while PID namespaces isolate getpid() from Hyprland's host pWindow->getPID().
     // Disable compositor SHM glass in Flatpak so the sidebar gracefully uses Cirrus's
@@ -1356,6 +1380,12 @@ struct _OrionWallpaperGlass {
     int blurred_cache_w;
     int blurred_cache_h;
     gboolean last_synced_dark;
+    float last_synced_win_w;
+    float last_synced_win_h;
+    float last_synced_vis_x;
+    float last_synced_vis_y;
+    float last_synced_vis_w;
+    float last_synced_vis_h;
     GFileMonitor* state_monitor;
     GFileMonitor* config_monitor;
     guint reload_timeout_id;
@@ -1539,7 +1569,27 @@ sync_compositor_glass_state(OrionWallpaperGlass* self, bool force_hidden = false
 {
     GtkWidget* widget = GTK_WIDGET(self);
     const bool wants_desktop_glass = (self->material == ORION_SIDEBAR_MATERIAL_DESKTOP_GLASS);
-    const bool alive = wants_desktop_glass && is_compositor_glass_alive();
+    LibGlassClient* client = get_libglass_client();
+    const bool plugin_alive = libglass_plugin_alive(client);
+
+    // Ensure our SHM slot is allocated and still owned by (self_pid, self->surface_id)
+    if (client && client->shm) {
+        const int32_t self_pid = static_cast<int32_t>(getpid());
+        if (self->shm_slot >= 0 && static_cast<uint32_t>(self->shm_slot) < LIBGLASS_MAX_REGIONS) {
+            const LibGlassRegion* cur = &client->shm->regions[self->shm_slot];
+            if (__atomic_load_n(&cur->pid, __ATOMIC_ACQUIRE) != self_pid ||
+                __atomic_load_n(&cur->surface_id, __ATOMIC_ACQUIRE) != self->surface_id) {
+                self->shm_slot = -1;
+            }
+        }
+        if (self->shm_slot < 0) {
+            self->shm_slot = libglass_alloc_slot(client, self->surface_id);
+        }
+    }
+
+    // Only mark the sidebar transparent (.orion-compositor-glass) when the compositor plugin
+    // is alive AND we hold a valid SHM slot so the sidebar can never turn bare-transparent.
+    const bool alive = wants_desktop_glass && plugin_alive && (self->shm_slot >= 0);
 
     GtkRoot* root = gtk_widget_get_root(widget);
     if (root) {
@@ -1563,17 +1613,12 @@ sync_compositor_glass_state(OrionWallpaperGlass* self, bool force_hidden = false
         release_wallpaper_textures(self);
     }
 
-    LibGlassClient* client = get_libglass_client();
-    if (!client) return;
-
-    if (self->shm_slot < 0) {
-        self->shm_slot = libglass_alloc_slot(client, self->surface_id);
-    }
-    if (self->shm_slot < 0) {
+    if (!client || self->shm_slot < 0) {
         return;
     }
 
     const bool dark = is_dark_theme_active(widget);
+    self->last_synced_dark = dark ? TRUE : FALSE;
     LibGlassRegion reg = libglass_region_preset(LIBGLASS_MATERIAL_SIDEBAR, !dark);
     if (!dark) {
         // Luminous airy Light Liquid Glass: high white frost keeps dark text crisp even over dark desktops
@@ -1597,6 +1642,10 @@ sync_compositor_glass_state(OrionWallpaperGlass* self, bool force_hidden = false
         reg.opacity = 0.0f;
         reg.w = 0.0f;
         reg.h = 0.0f;
+        self->last_synced_win_w = 0.0f;
+        self->last_synced_win_h = 0.0f;
+        self->last_synced_vis_w = 0.0f;
+        self->last_synced_vis_h = 0.0f;
         libglass_update_slot(client, self->shm_slot, &reg);
         return;
     }
@@ -1611,6 +1660,10 @@ sync_compositor_glass_state(OrionWallpaperGlass* self, bool force_hidden = false
         reg.opacity = 0.0f;
         reg.w = 0.0f;
         reg.h = 0.0f;
+        self->last_synced_win_w = 0.0f;
+        self->last_synced_win_h = 0.0f;
+        self->last_synced_vis_w = 0.0f;
+        self->last_synced_vis_h = 0.0f;
         libglass_update_slot(client, self->shm_slot, &reg);
         return;
     }
@@ -1635,6 +1688,12 @@ sync_compositor_glass_state(OrionWallpaperGlass* self, bool force_hidden = false
         reg.opacity = 0.0f;
     }
 
+    self->last_synced_win_w = win_w;
+    self->last_synced_win_h = win_h;
+    self->last_synced_vis_x = vis_x;
+    self->last_synced_vis_y = vis_y;
+    self->last_synced_vis_w = vis_w;
+    self->last_synced_vis_h = vis_h;
     libglass_update_slot(client, self->shm_slot, &reg);
 }
 
@@ -1730,6 +1789,9 @@ void
 on_wallpaper_glass_window_state_changed(GObject* /*obj*/, GParamSpec* /*pspec*/, gpointer user_data)
 {
     OrionWallpaperGlass* self = ORION_WALLPAPER_GLASS(user_data);
+    if (gtk_widget_get_mapped(GTK_WIDGET(self))) {
+        sync_compositor_glass_state(self, false);
+    }
     sync_content_refresh_timer(self);
     sync_plugin_poll_timer(self);
 }
@@ -1940,8 +2002,33 @@ orion_wallpaper_glass_snapshot(GtkWidget* widget, GtkSnapshot* snapshot)
     if (w <= 0.0f || h <= 0.0f) return;
 
     const bool dark = is_dark_theme_active(widget);
-    if (self->last_synced_dark != (dark ? TRUE : FALSE)) {
-        self->last_synced_dark = dark ? TRUE : FALSE;
+    bool needs_shm_resync = (self->last_synced_dark != (dark ? TRUE : FALSE));
+    if (!needs_shm_resync && self->material == ORION_SIDEBAR_MATERIAL_DESKTOP_GLASS) {
+        if (self->shm_slot < 0) {
+            needs_shm_resync = true;
+        } else if (GtkRoot* root = gtk_widget_get_root(widget)) {
+            GtkWidget* root_widget = GTK_WIDGET(root);
+            const float win_w = static_cast<float>(gtk_widget_get_width(root_widget));
+            const float win_h = static_cast<float>(gtk_widget_get_height(root_widget));
+            graphene_rect_t bounds{};
+            if (win_w > 0.0f && win_h > 0.0f &&
+                gtk_widget_compute_bounds(widget, root_widget, &bounds)) {
+                const float vis_x = std::max(0.0f, bounds.origin.x);
+                const float vis_y = std::max(0.0f, bounds.origin.y);
+                const float vis_w = std::max(0.0f, std::min(win_w, bounds.origin.x + bounds.size.width) - vis_x);
+                const float vis_h = std::max(0.0f, std::min(win_h, bounds.origin.y + bounds.size.height) - vis_y);
+                if (std::abs(win_w - self->last_synced_win_w) > 0.5f ||
+                    std::abs(win_h - self->last_synced_win_h) > 0.5f ||
+                    std::abs(vis_x - self->last_synced_vis_x) > 0.5f ||
+                    std::abs(vis_y - self->last_synced_vis_y) > 0.5f ||
+                    std::abs(vis_w - self->last_synced_vis_w) > 0.5f ||
+                    std::abs(vis_h - self->last_synced_vis_h) > 0.5f) {
+                    needs_shm_resync = true;
+                }
+            }
+        }
+    }
+    if (needs_shm_resync) {
         sync_compositor_glass_state(self, false);
     }
 
