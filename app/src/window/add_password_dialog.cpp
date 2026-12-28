@@ -10,10 +10,13 @@
 #include <common/src/defer.h>
 
 #include "app.h"
+#include "app_password_storage.h"
 #include "add_password_dialog.h"
 #include "cirruskit/cirrus_controls.h"
 #include "window/main_window/main_window.h"
 #include "util/text_util.h"
+
+#include <thread>
 
 struct _AddPasswordDialog
 {
@@ -195,6 +198,51 @@ on_already_exists_response(AdwAlertDialog*, gchar* response, gpointer user_data)
 
     if (g_strcmp0(response, "yes") == 0) {
         orion::gtk::WeakRefWrapper dialog_weak(data->dialog);
+
+        if (orion::is_icp_password_id(data->password_item_id)) {
+            if (data->dialog && data->dialog->save_password_button) {
+                gtk_widget_set_sensitive(GTK_WIDGET(data->dialog->save_password_button), FALSE);
+            }
+            const orion::PasswordItemId item_id = data->password_item_id;
+            const std::string new_password = data->new_password;
+
+            std::thread([dialog_weak, item_id, new_password]() {
+                orion::IcpWriteOutcome outcome = orion::update_icloud_password(item_id, new_password);
+                struct ResultPack {
+                    orion::gtk::WeakRefWrapper dialog_weak;
+                    orion::IcpWriteOutcome outcome;
+                };
+                auto* pack = new ResultPack{dialog_weak, std::move(outcome)};
+                g_idle_add_full(
+                    G_PRIORITY_DEFAULT_IDLE,
+                    [](gpointer d) -> gboolean {
+                        auto* p = static_cast<ResultPack*>(d);
+                        auto dialog_strong = p->dialog_weak.lock();
+                        if (!dialog_strong) return G_SOURCE_REMOVE;
+                        AddPasswordDialog* dialog = ADD_PASSWORD_DIALOG(dialog_strong.get());
+                        if (p->outcome.ok) {
+                            adw_dialog_close(ADW_DIALOG(dialog));
+                            return G_SOURCE_REMOVE;
+                        }
+                        if (dialog->save_password_button) {
+                            gtk_widget_set_sensitive(GTK_WIDGET(dialog->save_password_button), TRUE);
+                        }
+                        AdwDialog* alert = adw_alert_dialog_new(
+                            _("Could Not Update iCloud Password"),
+                            p->outcome.error.empty()
+                                ? _("An error occurred while updating iCloud Keychain.")
+                                : p->outcome.error.c_str());
+                        adw_alert_dialog_add_response(ADW_ALERT_DIALOG(alert), "ok", _("OK"));
+                        adw_alert_dialog_set_default_response(ADW_ALERT_DIALOG(alert), "ok");
+                        adw_dialog_present(alert, GTK_WIDGET(dialog));
+                        return G_SOURCE_REMOVE;
+                    },
+                    pack,
+                    [](gpointer d) { delete static_cast<ResultPack*>(d); });
+            }).detach();
+            return;
+        }
+
         orion::UpdatePasswordItemQuery query{
             .id = data->password_item_id,
             .password = data->new_password,
@@ -214,6 +262,41 @@ on_already_exists_response(AdwAlertDialog*, gchar* response, gpointer user_data)
 }
 
 static void
+present_already_exists_prompt(
+    AddPasswordDialog* dialog,
+    orion::PasswordItemId existing_id,
+    const std::string& url,
+    const std::string& username,
+    const std::string& password)
+{
+    std::string text = orion::text::translatef(
+        "Do you want to update the password saved in your keychain for “%1$s” on “%2$s”?",
+        username.c_str(), url.c_str()
+    );
+
+    AdwDialog* alert_dialog = adw_alert_dialog_new(
+        _("Username for website already exists."),
+        text.c_str()
+    );
+
+    adw_alert_dialog_add_response(ADW_ALERT_DIALOG(alert_dialog), "no", _("No"));
+    adw_alert_dialog_add_response(ADW_ALERT_DIALOG(alert_dialog), "yes", _("Yes"));
+
+    adw_alert_dialog_set_default_response(ADW_ALERT_DIALOG(alert_dialog), "yes");
+    adw_alert_dialog_set_response_appearance(ADW_ALERT_DIALOG(alert_dialog), "yes", ADW_RESPONSE_SUGGESTED);
+    adw_alert_dialog_set_close_response(ADW_ALERT_DIALOG(alert_dialog), "no");
+
+    AlreadyExistsData* data = new AlreadyExistsData{
+        .dialog = dialog,
+        .password_item_id = existing_id,
+        .new_password = password,
+    };
+
+    g_signal_connect(alert_dialog, "response", G_CALLBACK(on_already_exists_response), data);
+    adw_dialog_present(alert_dialog, GTK_WIDGET(dialog));
+}
+
+static void
 on_save_password_clicked(CirrusButton*, gpointer user_data)
 {
     AddPasswordDialog* dialog = ADD_PASSWORD_DIALOG(user_data);
@@ -228,57 +311,96 @@ on_save_password_clicked(CirrusButton*, gpointer user_data)
         url = "https://" + url;
     }
 
-    orion::CreatePasswordItemQuery query{
-        .profile_id = profile_id,
-        .url = url,
-        .username = username,
-        .password = password,
-        .update_existing = false,
-    };
+    if (dialog->save_password_button) {
+        gtk_widget_set_sensitive(GTK_WIDGET(dialog->save_password_button), FALSE);
+    }
 
     orion::gtk::WeakRefWrapper dialog_weak(dialog);
 
-    global_core_api->create_password_item(query,
-        [dialog_weak, url, username, password](orion::CreatePasswordItemReply reply){
-            VERIFY_LOG(reply.err);
+    std::thread([dialog_weak, profile_id, url, username, password]() {
+        orion::IcpWriteOutcome outcome =
+            orion::save_password_to_icloud(url, username, password, /*update_existing=*/false);
 
-            auto dialog_strong = dialog_weak.lock();
-            if (!dialog_strong) return;
-            AddPasswordDialog* dialog = ADD_PASSWORD_DIALOG(dialog_strong.get());
+        struct ResultPack {
+            orion::gtk::WeakRefWrapper dialog_weak;
+            orion::ProfileId profile_id;
+            std::string url;
+            std::string username;
+            std::string password;
+            orion::IcpWriteOutcome outcome;
+        };
+        auto* pack = new ResultPack{
+            dialog_weak, profile_id, url, username, password, std::move(outcome)
+        };
+        g_idle_add_full(
+            G_PRIORITY_DEFAULT_IDLE,
+            [](gpointer d) -> gboolean {
+                auto* p = static_cast<ResultPack*>(d);
+                auto dialog_strong = p->dialog_weak.lock();
+                if (!dialog_strong) return G_SOURCE_REMOVE;
+                AddPasswordDialog* dialog = ADD_PASSWORD_DIALOG(dialog_strong.get());
 
-            if (!reply.already_exists) {
-                // close the dialog only on success
-                adw_dialog_close(ADW_DIALOG(dialog));
-                return;
-            }
+                if (p->outcome.handled) {
+                    if (p->outcome.ok) {
+                        adw_dialog_close(ADW_DIALOG(dialog));
+                        return G_SOURCE_REMOVE;
+                    }
+                    if (dialog->save_password_button) {
+                        gtk_widget_set_sensitive(GTK_WIDGET(dialog->save_password_button), TRUE);
+                    }
+                    if (p->outcome.already_exists) {
+                        present_already_exists_prompt(
+                            dialog, p->outcome.existing_id, p->url, p->username, p->password);
+                        return G_SOURCE_REMOVE;
+                    }
+                    AdwDialog* alert = adw_alert_dialog_new(
+                        _("Could Not Save to iCloud Keychain"),
+                        p->outcome.error.empty()
+                            ? _("An error occurred while syncing with iCloud Keychain.")
+                            : p->outcome.error.c_str());
+                    adw_alert_dialog_add_response(ADW_ALERT_DIALOG(alert), "ok", _("OK"));
+                    adw_alert_dialog_set_default_response(ADW_ALERT_DIALOG(alert), "ok");
+                    adw_dialog_present(alert, GTK_WIDGET(dialog));
+                    return G_SOURCE_REMOVE;
+                }
 
-            // password item already exists and nothing was changed
-            std::string text = orion::text::translatef(
-                "Do you want to update the password saved in your keychain for “%1$s” on “%2$s”?",
-                username.c_str(), url.c_str()
-            );
+                // iCloud Keychain is not active: fall back to local password storage.
+                orion::CreatePasswordItemQuery query{
+                    .profile_id = p->profile_id,
+                    .url = p->url,
+                    .username = p->username,
+                    .password = p->password,
+                    .update_existing = false,
+                };
+                orion::gtk::WeakRefWrapper dialog_weak_inner = p->dialog_weak;
+                std::string url_copy = p->url;
+                std::string username_copy = p->username;
+                std::string password_copy = p->password;
 
-            AdwDialog* alert_dialog = adw_alert_dialog_new(
-                _("Username for website already exists."),
-                text.c_str()
-            );
+                global_core_api->create_password_item(query,
+                    [dialog_weak_inner, url_copy, username_copy, password_copy](orion::CreatePasswordItemReply reply){
+                        VERIFY_LOG(reply.err);
 
-            adw_alert_dialog_add_response(ADW_ALERT_DIALOG(alert_dialog), "no", _("No"));
-            adw_alert_dialog_add_response(ADW_ALERT_DIALOG(alert_dialog), "yes", _("Yes"));
+                        auto strong = dialog_weak_inner.lock();
+                        if (!strong) return;
+                        AddPasswordDialog* dlg = ADD_PASSWORD_DIALOG(strong.get());
+                        if (dlg->save_password_button) {
+                            gtk_widget_set_sensitive(GTK_WIDGET(dlg->save_password_button), TRUE);
+                        }
 
-            adw_alert_dialog_set_default_response(ADW_ALERT_DIALOG(alert_dialog), "yes");
-            adw_alert_dialog_set_response_appearance(ADW_ALERT_DIALOG(alert_dialog), "yes", ADW_RESPONSE_SUGGESTED);
-            adw_alert_dialog_set_close_response(ADW_ALERT_DIALOG(alert_dialog), "no");
+                        if (!reply.already_exists) {
+                            adw_dialog_close(ADW_DIALOG(dlg));
+                            return;
+                        }
 
-            AlreadyExistsData* data = new AlreadyExistsData{
-                .dialog = dialog,
-                .password_item_id = reply.id,
-                .new_password = password,
-            };
-
-            g_signal_connect(alert_dialog, "response", G_CALLBACK(on_already_exists_response), data);
-            adw_dialog_present(alert_dialog, GTK_WIDGET(dialog));
-        });
+                        present_already_exists_prompt(
+                            dlg, reply.id, url_copy, username_copy, password_copy);
+                    });
+                return G_SOURCE_REMOVE;
+            },
+            pack,
+            [](gpointer d) { delete static_cast<ResultPack*>(d); });
+    }).detach();
 }
 
 // enables Save Password button only if all fields are non-empty

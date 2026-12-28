@@ -12,6 +12,7 @@
 #include "util/jsc_util.h"
 #endif
 
+#include <cctype>
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
@@ -581,6 +582,277 @@ invalidate_icp_password_cache()
     g_legacy_icp_size = 0;
     g_legacy_icp_cached.clear();
 #endif
+}
+
+bool
+is_icp_password_id(PasswordItemId id)
+{
+    return id.value >= kIcpPasswordIdBase;
+}
+
+bool
+is_icp_keychain_write_ready()
+{
+    if (!icp::ensure_daemon_running()) {
+        return false;
+    }
+    const icp::Status st = icp::get_status();
+    return st.connected && st.ok && st.logged_in && st.joined;
+}
+
+std::string
+extract_icp_domain(const std::string& url_or_domain)
+{
+    size_t start = 0;
+    while (start < url_or_domain.size() &&
+           std::isspace(static_cast<unsigned char>(url_or_domain[start]))) {
+        ++start;
+    }
+    size_t end = url_or_domain.size();
+    while (end > start &&
+           std::isspace(static_cast<unsigned char>(url_or_domain[end - 1]))) {
+        --end;
+    }
+    std::string s = url_or_domain.substr(start, end - start);
+    if (s.empty()) {
+        return "";
+    }
+
+    const size_t scheme_pos = s.find("://");
+    if (scheme_pos != std::string::npos) {
+        s = s.substr(scheme_pos + 3);
+    }
+
+    const size_t path_pos = s.find_first_of("/?#");
+    if (path_pos != std::string::npos) {
+        s.resize(path_pos);
+    }
+
+    const size_t at_pos = s.rfind('@');
+    if (at_pos != std::string::npos) {
+        s = s.substr(at_pos + 1);
+    }
+
+    if (!s.empty() && s.front() == '[') {
+        const size_t close_bracket = s.find(']');
+        if (close_bracket != std::string::npos) {
+            s = s.substr(0, close_bracket + 1);
+        }
+    } else {
+        const size_t colon_pos = s.find(':');
+        if (colon_pos != std::string::npos) {
+            s.resize(colon_pos);
+        }
+    }
+
+    for (char& ch : s) {
+        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    }
+    while (!s.empty() && s.back() == '.') {
+        s.pop_back();
+    }
+    return s;
+}
+
+IcpWriteOutcome
+save_password_to_icloud(
+    const std::string& url,
+    const std::string& username,
+    const std::string& password,
+    bool update_existing)
+{
+    if (!is_icp_keychain_write_ready()) {
+        return IcpWriteOutcome{};
+    }
+
+    const std::string domain = extract_icp_domain(url);
+    if (domain.empty() || password.empty()) {
+        return IcpWriteOutcome{
+            .handled = true,
+            .ok = false,
+            .already_exists = false,
+            .existing_id = PasswordItemId(0),
+            .error = "Domain and password are required to save to iCloud Keychain.",
+        };
+    }
+
+    const icp::QueryReply existing_reply = icp::list_all();
+    if (existing_reply.connected && existing_reply.ok) {
+        for (const auto& cred : existing_reply.credentials) {
+            if (!cred.group.empty()) {
+                continue;
+            }
+            const std::string cred_domain =
+                extract_icp_domain(cred.domain.empty() ? cred.url : cred.domain);
+            if (cred_domain == domain && cred.username == username) {
+                const PasswordItemId existing_id = make_icp_item_id(cred.url, cred.username);
+                if (!update_existing) {
+                    return IcpWriteOutcome{
+                        .handled = true,
+                        .ok = false,
+                        .already_exists = true,
+                        .existing_id = existing_id,
+                        .error = "",
+                    };
+                }
+                if (cred.record_uuid.empty()) {
+                    return IcpWriteOutcome{
+                        .handled = true,
+                        .ok = false,
+                        .already_exists = false,
+                        .existing_id = PasswordItemId(0),
+                        .error = "Existing iCloud password is missing its record UUID; sync iCloud Keychain first.",
+                    };
+                }
+                const icp::PasswordWriteReply upd = icp::update_password(
+                    cred.record_uuid,
+                    cred.etag,
+                    cred.domain.empty() ? domain : cred.domain,
+                    cred.username,
+                    password,
+                    cred.title.empty() ? domain : cred.title);
+                if (upd.ok) {
+                    invalidate_icp_password_cache();
+                    log_info("Updated existing iCloud Keychain password for domain=%s", domain.c_str());
+                    return IcpWriteOutcome{
+                        .handled = true,
+                        .ok = true,
+                        .already_exists = false,
+                        .existing_id = PasswordItemId(0),
+                        .error = "",
+                    };
+                }
+                return IcpWriteOutcome{
+                    .handled = true,
+                    .ok = false,
+                    .already_exists = false,
+                    .existing_id = PasswordItemId(0),
+                    .error = upd.error.empty() ? "Failed to update password in iCloud Keychain." : upd.error,
+                };
+            }
+        }
+    }
+
+    const icp::PasswordWriteReply reply = icp::create_password(domain, username, password, domain);
+    if (reply.ok) {
+        invalidate_icp_password_cache();
+        log_info("Saved new password to iCloud Keychain for domain=%s", domain.c_str());
+        return IcpWriteOutcome{
+            .handled = true,
+            .ok = true,
+            .already_exists = false,
+            .existing_id = PasswordItemId(0),
+            .error = "",
+        };
+    }
+    return IcpWriteOutcome{
+        .handled = true,
+        .ok = false,
+        .already_exists = false,
+        .existing_id = PasswordItemId(0),
+        .error = reply.error.empty() ? "Failed to save password to iCloud Keychain." : reply.error,
+    };
+}
+
+IcpWriteOutcome
+update_icloud_password(
+    PasswordItemId id,
+    const std::string& new_password)
+{
+    if (!is_icp_password_id(id)) {
+        return IcpWriteOutcome{};
+    }
+    if (new_password.empty()) {
+        return IcpWriteOutcome{
+            .handled = true,
+            .ok = false,
+            .already_exists = false,
+            .existing_id = PasswordItemId(0),
+            .error = "New password cannot be empty.",
+        };
+    }
+    if (!is_icp_keychain_write_ready()) {
+        return IcpWriteOutcome{
+            .handled = true,
+            .ok = false,
+            .already_exists = false,
+            .existing_id = PasswordItemId(0),
+            .error = "iCloud Keychain is not connected or signed in.",
+        };
+    }
+
+    const icp::QueryReply existing_reply = icp::list_all();
+    if (!existing_reply.connected || !existing_reply.ok) {
+        return IcpWriteOutcome{
+            .handled = true,
+            .ok = false,
+            .already_exists = false,
+            .existing_id = PasswordItemId(0),
+            .error = existing_reply.error.empty()
+                ? "Could not load iCloud Keychain credentials."
+                : existing_reply.error,
+        };
+    }
+
+    for (const auto& cred : existing_reply.credentials) {
+        if (make_icp_item_id(cred.url, cred.username) != id) {
+            continue;
+        }
+        if (!cred.group.empty()) {
+            return IcpWriteOutcome{
+                .handled = true,
+                .ok = false,
+                .already_exists = false,
+                .existing_id = PasswordItemId(0),
+                .error = "Shared group passwords in iCloud Keychain are read-only.",
+            };
+        }
+        if (cred.record_uuid.empty()) {
+            return IcpWriteOutcome{
+                .handled = true,
+                .ok = false,
+                .already_exists = false,
+                .existing_id = PasswordItemId(0),
+                .error = "This iCloud password is missing its record UUID; sync iCloud Keychain first.",
+            };
+        }
+
+        const std::string domain = cred.domain.empty() ? extract_icp_domain(cred.url) : cred.domain;
+        const std::string title = cred.title.empty() ? domain : cred.title;
+        const icp::PasswordWriteReply upd = icp::update_password(
+            cred.record_uuid,
+            cred.etag,
+            domain,
+            cred.username,
+            new_password,
+            title);
+        if (upd.ok) {
+            invalidate_icp_password_cache();
+            log_info("Updated iCloud Keychain password for domain=%s", domain.c_str());
+            return IcpWriteOutcome{
+                .handled = true,
+                .ok = true,
+                .already_exists = false,
+                .existing_id = PasswordItemId(0),
+                .error = "",
+            };
+        }
+        return IcpWriteOutcome{
+            .handled = true,
+            .ok = false,
+            .already_exists = false,
+            .existing_id = PasswordItemId(0),
+            .error = upd.error.empty() ? "Failed to update password in iCloud Keychain." : upd.error,
+        };
+    }
+
+    return IcpWriteOutcome{
+        .handled = true,
+        .ok = false,
+        .already_exists = false,
+        .existing_id = PasswordItemId(0),
+        .error = "Could not find matching credential in iCloud Keychain.",
+    };
 }
 
 } // namespace orion

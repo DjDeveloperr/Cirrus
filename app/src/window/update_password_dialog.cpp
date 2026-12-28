@@ -5,10 +5,13 @@
 #include <webkit/webkit.h>
 
 #include "app.h"
+#include "app_password_storage.h"
 #include "cirruskit/cirrus_controls.h"
 #include "update_password_dialog.h"
 #include "util/text_util.h"
 #include "window/main_window/main_window.h"
+
+#include <thread>
 
 struct _UpdatePasswordDialog
 {
@@ -76,15 +79,65 @@ on_update_password_dialog_close(AdwDialog* dialog, gpointer)
 }
 
 static void
-on_update_password_button_clicked(CirrusButton*, gpointer user_data)
+on_update_password_button_clicked(CirrusButton* update_btn, gpointer user_data)
 {
     orion::log_debug("on_update_password_button_clicked");
     UpdatePasswordDialog* self = UPDATE_PASSWORD_DIALOG(user_data);
     self->request_handled = TRUE;
     g_signal_emit(self, signals[SIGNAL_UPDATE_PASSWORD], 0);
     orion::gtk::WeakRefWrapper self_weak(self);
+    orion::gtk::WeakRefWrapper btn_weak(update_btn);
 
-    // Update the password item in the backend
+    if (orion::is_icp_password_id(self->args.password_item_id)) {
+        if (update_btn) {
+            gtk_widget_set_sensitive(GTK_WIDGET(update_btn), FALSE);
+        }
+        const orion::PasswordItemId item_id = self->args.password_item_id;
+        const std::string new_password = self->args.new_password;
+
+        std::thread([self_weak, btn_weak, item_id, new_password]() {
+            orion::IcpWriteOutcome outcome = orion::update_icloud_password(item_id, new_password);
+            struct ResultPack {
+                orion::gtk::WeakRefWrapper self_weak;
+                orion::gtk::WeakRefWrapper btn_weak;
+                orion::IcpWriteOutcome outcome;
+            };
+            auto* pack = new ResultPack{self_weak, btn_weak, std::move(outcome)};
+            g_idle_add_full(
+                G_PRIORITY_DEFAULT_IDLE,
+                [](gpointer data) -> gboolean {
+                    auto* p = static_cast<ResultPack*>(data);
+                    auto self_strong = p->self_weak.lock();
+                    if (!self_strong) {
+                        return G_SOURCE_REMOVE;
+                    }
+                    UpdatePasswordDialog* self = UPDATE_PASSWORD_DIALOG(self_strong.get());
+                    if (p->outcome.ok) {
+                        adw_dialog_close(ADW_DIALOG(self));
+                        return G_SOURCE_REMOVE;
+                    }
+                    orion::log_warning("Failed to update iCloud Keychain password: %s",
+                        p->outcome.error.c_str());
+                    if (auto btn_strong = p->btn_weak.lock()) {
+                        gtk_widget_set_sensitive(GTK_WIDGET(btn_strong.get()), TRUE);
+                    }
+                    AdwDialog* alert = adw_alert_dialog_new(
+                        _("Could Not Update iCloud Password"),
+                        p->outcome.error.empty()
+                            ? _("An error occurred while updating iCloud Keychain.")
+                            : p->outcome.error.c_str());
+                    adw_alert_dialog_add_response(ADW_ALERT_DIALOG(alert), "ok", _("OK"));
+                    adw_alert_dialog_set_default_response(ADW_ALERT_DIALOG(alert), "ok");
+                    adw_dialog_present(alert, GTK_WIDGET(self));
+                    return G_SOURCE_REMOVE;
+                },
+                pack,
+                [](gpointer data) { delete static_cast<ResultPack*>(data); });
+        }).detach();
+        return;
+    }
+
+    // Update the password item in local backend
     orion::UpdatePasswordItemQuery query{
         .id = self->args.password_item_id,
         .password = self->args.new_password,

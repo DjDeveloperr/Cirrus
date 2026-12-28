@@ -12,6 +12,9 @@ struct Credential {
     std::string username;
     std::string password;
     std::string title;
+    std::string group;
+    std::string record_uuid;
+    std::string etag;
     std::string verification_code;
     int64_t totp_expires = 0;
     int32_t totp_period = 0;
@@ -73,6 +76,31 @@ struct LoginReply {
     std::vector<EscrowBottle> bottles;
 };
 
+struct PasswordWriteReply {
+    bool connected = false;
+    bool ok = false;
+    bool auth_required = false;
+    std::string error;
+    std::string uuid;
+    std::string etag;
+    Credential credential;
+};
+
+struct PasskeyCreateReply {
+    bool connected = false;
+    bool ok = false;
+    bool auth_required = false;
+    std::string error;
+    std::string uuid;
+    std::string etag;
+    std::string credential_id;
+    std::string attestation_object;
+    std::string authenticator_data;
+    std::string public_key;
+    int32_t public_key_algorithm = -7;
+    std::vector<std::string> transports;
+};
+
 // Returns $ICP_ORION_SOCKET if set, else $XDG_RUNTIME_DIR/icp-orion.sock,
 // else /tmp/icp-orion-<uid>.sock.
 std::string default_socket_path();
@@ -107,5 +135,34 @@ LoginReply login_passcode(
 );
 Status login_cancel(const std::string& socket_path = {});
 Status logout(const std::string& socket_path = {});
+
+PasswordWriteReply create_password(
+    const std::string& domain,
+    const std::string& username,
+    const std::string& password,
+    const std::string& title = {},
+    const std::string& socket_path = {}
+);
+PasswordWriteReply update_password(
+    const std::string& uuid,
+    const std::string& expected_etag,
+    const std::string& domain,
+    const std::string& username,
+    const std::string& password,
+    const std::string& title = {},
+    const std::string& socket_path = {}
+);
+PasswordWriteReply delete_password(
+    const std::string& uuid,
+    const std::string& expected_domain,
+    const std::string& socket_path = {}
+);
+PasskeyCreateReply create_passkey(
+    const std::string& rp_id,
+    const std::string& user_handle_b64url,
+    const std::string& user_name,
+    const std::string& display_name,
+    const std::string& socket_path = {}
+);
 
 } // namespace orion::icp

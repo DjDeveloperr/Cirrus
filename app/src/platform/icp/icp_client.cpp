@@ -716,6 +716,9 @@ parse_query_reply(const RpcResult& rpc)
             if (const auto* v = item.get("username")) cred.username = v->as_string();
             if (const auto* v = item.get("password")) cred.password = v->as_string();
             if (const auto* v = item.get("title")) cred.title = v->as_string();
+            if (const auto* v = item.get("group")) cred.group = v->as_string();
+            if (const auto* v = item.get("record_uuid")) cred.record_uuid = v->as_string();
+            if (const auto* v = item.get("etag")) cred.etag = v->as_string();
             if (const auto* v = item.get("verification_code")) cred.verification_code = v->as_string();
             if (const auto* v = item.get("totp_expires")) cred.totp_expires = v->as_int64();
             if (const auto* v = item.get("totp_period")) cred.totp_period = v->as_int32();
@@ -1016,13 +1019,26 @@ ensure_daemon_running(const std::string& socket_path)
         g_managed_daemon_pid = pid;
     }
 
-    // Wait briefly (up to 2s) for the sidecar socket to become ready.
+    // Wait briefly (up to 2s) for the sidecar socket to become ready using
+    // exponential backoff (10ms -> 20ms -> 40ms -> 80ms -> 100ms cap).
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2000);
-    while (std::chrono::steady_clock::now() < deadline) {
+    std::chrono::milliseconds backoff{10};
+    constexpr std::chrono::milliseconds kMaxBackoff{100};
+    while (true) {
         if (is_daemon_available(spawn_socket) || (socket_path.empty() && any_shared_runtime_daemon_available())) {
             return true;
         }
-        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= deadline) {
+            break;
+        }
+        const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now);
+        const auto sleep_for = (backoff < remaining) ? backoff : remaining;
+        if (sleep_for.count() <= 0) {
+            break;
+        }
+        std::this_thread::sleep_for(sleep_for);
+        backoff = (backoff * 2 < kMaxBackoff) ? (backoff * 2) : kMaxBackoff;
     }
     return is_daemon_available(spawn_socket) || (socket_path.empty() && any_shared_runtime_daemon_available());
 }
@@ -1228,6 +1244,161 @@ Status
 logout(const std::string& socket_path)
 {
     return parse_status_reply(rpc_call(R"({"op":"logout"})", socket_path, kFastIoTimeoutMs));
+}
+
+namespace {
+
+PasswordWriteReply
+parse_password_write_reply(const RpcResult& rpc)
+{
+    PasswordWriteReply out;
+    out.connected = rpc.connected;
+    if (!rpc.parsed) {
+        out.error = rpc.connected
+            ? "Invalid response from iCloud Keychain daemon"
+            : "Could not connect to iCloud Keychain daemon";
+        return out;
+    }
+    const auto& r = rpc.root;
+    if (const auto* v = r.get("ok")) out.ok = v->as_bool();
+    if (const auto* v = r.get("auth_required")) out.auth_required = v->as_bool();
+    if (const auto* v = r.get("error")) out.error = v->as_string();
+    if (const auto* v = r.get("uuid")) out.uuid = v->as_string();
+    if (const auto* v = r.get("etag")) out.etag = v->as_string();
+    if (const auto* c = r.get("credential"); c && c->type == JsonValue::Type::Object) {
+        if (const auto* v = c->get("url")) out.credential.url = v->as_string();
+        if (const auto* v = c->get("domain")) out.credential.domain = v->as_string();
+        if (const auto* v = c->get("username")) out.credential.username = v->as_string();
+        if (const auto* v = c->get("password")) out.credential.password = v->as_string();
+        if (const auto* v = c->get("title")) out.credential.title = v->as_string();
+        if (const auto* v = c->get("group")) out.credential.group = v->as_string();
+        if (const auto* v = c->get("record_uuid")) out.credential.record_uuid = v->as_string();
+        if (const auto* v = c->get("etag")) out.credential.etag = v->as_string();
+    }
+    return out;
+}
+
+PasskeyCreateReply
+parse_passkey_create_reply(const RpcResult& rpc)
+{
+    PasskeyCreateReply out;
+    out.connected = rpc.connected;
+    if (!rpc.parsed) {
+        out.error = rpc.connected
+            ? "Invalid response from iCloud Keychain daemon"
+            : "Could not connect to iCloud Keychain daemon";
+        return out;
+    }
+    const auto& r = rpc.root;
+    if (const auto* v = r.get("ok")) out.ok = v->as_bool();
+    if (const auto* v = r.get("auth_required")) out.auth_required = v->as_bool();
+    if (const auto* v = r.get("error")) out.error = v->as_string();
+    if (const auto* v = r.get("uuid")) out.uuid = v->as_string();
+    if (const auto* v = r.get("etag")) out.etag = v->as_string();
+    if (const auto* reg = r.get("registration"); reg && reg->type == JsonValue::Type::Object) {
+        if (const auto* v = reg->get("credentialId")) out.credential_id = v->as_string();
+        if (const auto* v = reg->get("attestationObject")) out.attestation_object = v->as_string();
+        if (const auto* v = reg->get("authenticatorData")) out.authenticator_data = v->as_string();
+        if (const auto* v = reg->get("publicKey")) out.public_key = v->as_string();
+        if (const auto* v = reg->get("publicKeyAlgorithm")) out.public_key_algorithm = v->as_int32(-7);
+        if (const auto* arr = reg->get("transports"); arr && arr->type == JsonValue::Type::Array) {
+            for (const auto& elem : arr->array_val) {
+                std::string t = elem.as_string();
+                if (!t.empty()) {
+                    out.transports.push_back(std::move(t));
+                }
+            }
+        }
+    }
+    return out;
+}
+
+} // namespace
+
+PasswordWriteReply
+create_password(
+    const std::string& domain,
+    const std::string& username,
+    const std::string& password,
+    const std::string& title,
+    const std::string& socket_path)
+{
+    std::string req = R"({"op":"create_password","domain":)";
+    append_json_string(req, domain);
+    req.append(R"(,"username":)");
+    append_json_string(req, username);
+    req.append(R"(,"password":)");
+    append_json_string(req, password);
+    if (!title.empty()) {
+        req.append(R"(,"title":)");
+        append_json_string(req, title);
+    }
+    req.push_back('}');
+    return parse_password_write_reply(rpc_call(req, socket_path, kNetworkIoTimeoutMs));
+}
+
+PasswordWriteReply
+update_password(
+    const std::string& uuid,
+    const std::string& expected_etag,
+    const std::string& domain,
+    const std::string& username,
+    const std::string& password,
+    const std::string& title,
+    const std::string& socket_path)
+{
+    std::string req = R"({"op":"update_password","uuid":)";
+    append_json_string(req, uuid);
+    req.append(R"(,"expected_etag":)");
+    append_json_string(req, expected_etag);
+    if (!domain.empty()) {
+        req.append(R"(,"domain":)");
+        append_json_string(req, domain);
+    }
+    req.append(R"(,"username":)");
+    append_json_string(req, username);
+    req.append(R"(,"password":)");
+    append_json_string(req, password);
+    if (!title.empty()) {
+        req.append(R"(,"title":)");
+        append_json_string(req, title);
+    }
+    req.push_back('}');
+    return parse_password_write_reply(rpc_call(req, socket_path, kNetworkIoTimeoutMs));
+}
+
+PasswordWriteReply
+delete_password(
+    const std::string& uuid,
+    const std::string& expected_domain,
+    const std::string& socket_path)
+{
+    std::string req = R"({"op":"delete_password","uuid":)";
+    append_json_string(req, uuid);
+    req.append(R"(,"expected_domain":)");
+    append_json_string(req, expected_domain);
+    req.push_back('}');
+    return parse_password_write_reply(rpc_call(req, socket_path, kNetworkIoTimeoutMs));
+}
+
+PasskeyCreateReply
+create_passkey(
+    const std::string& rp_id,
+    const std::string& user_handle_b64url,
+    const std::string& user_name,
+    const std::string& display_name,
+    const std::string& socket_path)
+{
+    std::string req = R"({"op":"create_passkey","rp_id":)";
+    append_json_string(req, rp_id);
+    req.append(R"(,"user_handle":)");
+    append_json_string(req, user_handle_b64url);
+    req.append(R"(,"user_name":)");
+    append_json_string(req, user_name);
+    req.append(R"(,"display_name":)");
+    append_json_string(req, display_name);
+    req.push_back('}');
+    return parse_passkey_create_reply(rpc_call(req, socket_path, kNetworkIoTimeoutMs));
 }
 
 } // namespace orion::icp

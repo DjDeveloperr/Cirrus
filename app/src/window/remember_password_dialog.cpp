@@ -5,10 +5,13 @@
 #include <webkit/webkit.h>
 
 #include "app.h"
+#include "app_password_storage.h"
 #include "cirruskit/cirrus_controls.h"
 #include "remember_password_dialog.h"
 #include "util/text_util.h"
 #include "window/main_window/main_window.h"
+
+#include <thread>
 
 // Test page: https://practicetestautomation.com/practice-test-login/
 
@@ -79,31 +82,91 @@ on_remember_password_dialog_close(AdwDialog* dialog, gpointer)
 }
 
 static void
-on_save_password_button_clicked(CirrusButton*, gpointer user_data)
+on_save_password_button_clicked(CirrusButton* save_btn, gpointer user_data)
 {
     orion::log_debug("on_save_password_button_clicked");
     RememberPasswordDialog* self = REMEMBER_PASSWORD_DIALOG(user_data);
     self->request_handled = TRUE;
     g_signal_emit(self, signals[SIGNAL_SAVE_PASSWORD], 0);
     orion::gtk::WeakRefWrapper self_weak(self);
+    orion::gtk::WeakRefWrapper btn_weak(save_btn);
+
+    if (save_btn) {
+        gtk_widget_set_sensitive(GTK_WIDGET(save_btn), FALSE);
+    }
 
     MainWindow* main_window = MAIN_WINDOW(gtk_widget_get_root(GTK_WIDGET(user_data)));
     orion::ProfileId profile_id = main_window_get_current_profile_id(main_window);
+    const std::string url = self->args.url;
+    const std::string username = self->args.username;
+    const std::string password = self->args.password;
 
-    orion::CreatePasswordItemQuery query{
-        .profile_id = profile_id,
-        .url = self->args.url,
-        .username = self->args.username,
-        .password = self->args.password,
-    };
+    std::thread([self_weak, btn_weak, profile_id, url, username, password]() {
+        orion::IcpWriteOutcome outcome =
+            orion::save_password_to_icloud(url, username, password, /*update_existing=*/true);
 
-    global_core_api->create_password_item(query, [self_weak](orion::CreatePasswordItemReply reply){
-        VERIFY_LOG(reply.err);
-        auto self_strong = self_weak.lock();
-        if (!self_strong) return;
-        RememberPasswordDialog* self = REMEMBER_PASSWORD_DIALOG(self_strong.get());
-        adw_dialog_close(ADW_DIALOG(self));
-    });
+        struct ResultPack {
+            orion::gtk::WeakRefWrapper self_weak;
+            orion::gtk::WeakRefWrapper btn_weak;
+            orion::ProfileId profile_id;
+            std::string url;
+            std::string username;
+            std::string password;
+            orion::IcpWriteOutcome outcome;
+        };
+        auto* pack = new ResultPack{
+            self_weak, btn_weak, profile_id, url, username, password, std::move(outcome)
+        };
+        g_idle_add_full(
+            G_PRIORITY_DEFAULT_IDLE,
+            [](gpointer data) -> gboolean {
+                auto* p = static_cast<ResultPack*>(data);
+                auto self_strong = p->self_weak.lock();
+                if (!self_strong) {
+                    return G_SOURCE_REMOVE;
+                }
+                RememberPasswordDialog* self = REMEMBER_PASSWORD_DIALOG(self_strong.get());
+
+                if (p->outcome.handled) {
+                    if (p->outcome.ok) {
+                        adw_dialog_close(ADW_DIALOG(self));
+                        return G_SOURCE_REMOVE;
+                    }
+                    orion::log_warning("Failed to save password to iCloud Keychain: %s",
+                        p->outcome.error.c_str());
+                    if (auto btn_strong = p->btn_weak.lock()) {
+                        gtk_widget_set_sensitive(GTK_WIDGET(btn_strong.get()), TRUE);
+                    }
+                    AdwDialog* alert = adw_alert_dialog_new(
+                        _("Could Not Save to iCloud Keychain"),
+                        p->outcome.error.empty()
+                            ? _("An error occurred while syncing with iCloud Keychain.")
+                            : p->outcome.error.c_str());
+                    adw_alert_dialog_add_response(ADW_ALERT_DIALOG(alert), "ok", _("OK"));
+                    adw_alert_dialog_set_default_response(ADW_ALERT_DIALOG(alert), "ok");
+                    adw_dialog_present(alert, GTK_WIDGET(self));
+                    return G_SOURCE_REMOVE;
+                }
+
+                // iCloud Keychain is not active: fall back to local password storage.
+                orion::CreatePasswordItemQuery query{
+                    .profile_id = p->profile_id,
+                    .url = p->url,
+                    .username = p->username,
+                    .password = p->password,
+                };
+                orion::gtk::WeakRefWrapper self_weak_inner = p->self_weak;
+                global_core_api->create_password_item(query, [self_weak_inner](orion::CreatePasswordItemReply reply) {
+                    VERIFY_LOG(reply.err);
+                    auto strong = self_weak_inner.lock();
+                    if (!strong) return;
+                    adw_dialog_close(ADW_DIALOG(strong.get()));
+                });
+                return G_SOURCE_REMOVE;
+            },
+            pack,
+            [](gpointer data) { delete static_cast<ResultPack*>(data); });
+    }).detach();
 }
 
 static void

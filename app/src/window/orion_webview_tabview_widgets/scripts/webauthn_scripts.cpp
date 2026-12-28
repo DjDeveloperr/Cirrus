@@ -527,6 +527,9 @@ get_webauthn_bridge_script()
     const userVerification = typeof sel.userVerification === 'string'
       ? sel.userVerification
       : 'preferred';
+    const authenticatorAttachment = typeof sel.authenticatorAttachment === 'string'
+      ? sel.authenticatorAttachment
+      : '';
     const attestation = typeof pk.attestation === 'string'
       ? pk.attestation
       : 'none';
@@ -561,6 +564,7 @@ get_webauthn_bridge_script()
           excludeCredentials: excludeCredentials,
           residentKey: residentKey,
           userVerification: userVerification,
+          authenticatorAttachment: authenticatorAttachment,
           attestation: attestation,
           wantCredProps: wantCredProps,
         }))

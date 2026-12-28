@@ -3,6 +3,7 @@
 #include "webauthn_helper.h"
 
 #include "scripts/webauthn_scripts.h"
+#include "platform/icp/icp_client.h"
 #include "platform/user_auth/user_auth.h"
 #include "platform/webauthn_fido2.h"
 #include "util/jsc_util.h"
@@ -1515,6 +1516,7 @@ struct PendingCreateRequest {
     std::vector<std::vector<uint8_t>> exclude_credentials;
     std::string resident_key = "discouraged";
     std::string user_verification = "preferred";
+    std::string authenticator_attachment;
     std::string attestation = "none";
     bool finished = false;
 
@@ -2107,6 +2109,294 @@ present_fido2_create_dialog(std::shared_ptr<PendingCreateRequest> req)
     start_fido2_create_discovery(state);
 }
 
+// ============================================================================
+// iCloud Keychain Passkey Creation (navigator.credentials.create)
+// ============================================================================
+
+void
+create_icloud_passkey_after_uv(std::shared_ptr<PendingCreateRequest> req)
+{
+    auto webview_ref = req->webview_weak.lock();
+    if (!webview_ref) {
+        req->finish_error("NotAllowedError", "Tab closed during passkey creation.");
+        return;
+    }
+
+    if (!webauthn_is_webview_secure_context(ORION_WEBKIT_WEBVIEW(webview_ref.get()))) {
+        req->finish_error("SecurityError", "WebAuthn requires a secure context without TLS errors.");
+        return;
+    }
+    const char* current_uri_cstr = webkit_web_view_get_uri(WEBKIT_WEB_VIEW(webview_ref.get()));
+    const std::string current_uri = current_uri_cstr ? std::string(current_uri_cstr) : "";
+    auto rechecked = webauthn_validate_origin_and_rp_id(current_uri, req->validated.rp_id);
+    if (!rechecked || rechecked->origin != req->validated.origin) {
+        req->finish_error("SecurityError", "Origin changed before passkey creation.");
+        return;
+    }
+
+    const std::string rp_id = req->validated.rp_id;
+    const std::string user_handle_b64 = base64url_encode_bytes(req->user_id);
+    const std::string user_name = req->user_name;
+    const std::string display_name = req->user_display_name.empty() ? req->user_name : req->user_display_name;
+
+    std::thread([req, rp_id, user_handle_b64, user_name, display_name]() {
+        orion::icp::PasskeyCreateReply reply =
+            orion::icp::create_passkey(rp_id, user_handle_b64, user_name, display_name);
+
+        struct CreatePack {
+            std::shared_ptr<PendingCreateRequest> req;
+            orion::icp::PasskeyCreateReply reply;
+        };
+        auto* pack = new CreatePack{req, std::move(reply)};
+        g_idle_add_full(
+            G_PRIORITY_DEFAULT_IDLE,
+            [](gpointer data) -> gboolean {
+                auto* p = static_cast<CreatePack*>(data);
+                auto& req = p->req;
+                const auto& reply = p->reply;
+
+                auto webview_ref = req->webview_weak.lock();
+                if (!webview_ref) {
+                    req->finish_error("NotAllowedError", "Tab closed during passkey creation.");
+                    return G_SOURCE_REMOVE;
+                }
+                if (!webauthn_is_webview_secure_context(ORION_WEBKIT_WEBVIEW(webview_ref.get()))) {
+                    req->finish_error("SecurityError", "WebAuthn requires a secure context without TLS errors.");
+                    return G_SOURCE_REMOVE;
+                }
+                const char* uri_cstr = webkit_web_view_get_uri(WEBKIT_WEB_VIEW(webview_ref.get()));
+                const std::string uri_str = uri_cstr ? std::string(uri_cstr) : "";
+                auto recheck = webauthn_validate_origin_and_rp_id(uri_str, req->validated.rp_id);
+                if (!recheck || recheck->origin != req->validated.origin) {
+                    req->finish_error("SecurityError", "Origin changed before passkey creation completed.");
+                    return G_SOURCE_REMOVE;
+                }
+
+                if (!reply.connected || !reply.ok ||
+                    reply.credential_id.empty() ||
+                    reply.attestation_object.empty() ||
+                    reply.authenticator_data.empty()) {
+                    orion::log_warning("WebAuthn: iCloud passkey creation failed for rpId=%s: %s",
+                                       req->validated.rp_id.c_str(),
+                                       reply.error.c_str());
+                    req->finish_error(
+                        "NotAllowedError",
+                        reply.error.empty()
+                            ? "Failed to save passkey in iCloud Keychain."
+                            : reply.error);
+                    return G_SOURCE_REMOVE;
+                }
+
+                const std::string client_data_json =
+                    webauthn_build_create_client_data_json(req->challenge_b64url, req->validated.origin);
+                const std::string client_data_b64url = webauthn_base64url_encode(client_data_json);
+
+                std::vector<std::string> transports = reply.transports;
+                if (transports.empty()) {
+                    transports = {"internal", "hybrid"};
+                }
+                std::string transports_json = "[";
+                for (size_t i = 0; i < transports.size(); ++i) {
+                    if (i > 0) transports_json.push_back(',');
+                    transports_json += "\"" + json_escape(transports[i]) + "\"";
+                }
+                transports_json.push_back(']');
+
+                const std::string response_json =
+                    std::string("{\"ok\":true") +
+                    ",\"credentialId\":\"" + json_escape(strip_b64_padding(reply.credential_id)) + "\"" +
+                    ",\"clientDataJSON\":\"" + json_escape(client_data_b64url) + "\"" +
+                    ",\"attestationObject\":\"" + json_escape(strip_b64_padding(reply.attestation_object)) + "\"" +
+                    ",\"authenticatorData\":\"" + json_escape(strip_b64_padding(reply.authenticator_data)) + "\"" +
+                    ",\"publicKey\":\"" + json_escape(strip_b64_padding(reply.public_key)) + "\"" +
+                    ",\"publicKeyAlgorithm\":" + std::to_string(reply.public_key_algorithm) +
+                    ",\"transports\":" + transports_json +
+                    ",\"residentKey\":true" +
+                    ",\"authenticatorAttachment\":\"platform\"}";
+                orion::log_info("WebAuthn: created iCloud passkey for rpId=%s origin=%s",
+                                req->validated.rp_id.c_str(),
+                                req->validated.origin.c_str());
+                req->finish_json(response_json);
+                return G_SOURCE_REMOVE;
+            },
+            pack,
+            [](gpointer data) { delete static_cast<CreatePack*>(data); });
+    }).detach();
+}
+
+struct IcloudCreateDialogState {
+    std::shared_ptr<PendingCreateRequest> req;
+    bool handled = false;
+};
+
+void
+present_icloud_create_passkey_dialog(std::shared_ptr<PendingCreateRequest> req)
+{
+    auto webview_ref = req->webview_weak.lock();
+    if (!webview_ref) {
+        req->finish_error("NotAllowedError", "Tab closed.");
+        return;
+    }
+
+    GtkWidget* webview_widget = GTK_WIDGET(webview_ref.get());
+    GtkWidget* parent = gtk_widget_get_ancestor(webview_widget, GTK_TYPE_WINDOW);
+    if (!parent) {
+        parent = webview_widget;
+    }
+
+    const std::string account_label = !req->user_name.empty()
+        ? req->user_name
+        : req->user_display_name;
+
+    AdwDialog* dialog = adw_alert_dialog_new(_("Save Passkey to iCloud Keychain?"), nullptr);
+    if (!account_label.empty()) {
+        adw_alert_dialog_format_body(
+            ADW_ALERT_DIALOG(dialog),
+            _("Create and save a passkey for “%s” (%s) in your iCloud Keychain?"),
+            req->validated.rp_id.c_str(),
+            account_label.c_str());
+    } else {
+        adw_alert_dialog_format_body(
+            ADW_ALERT_DIALOG(dialog),
+            _("Create and save a passkey for “%s” in your iCloud Keychain?"),
+            req->validated.rp_id.c_str());
+    }
+
+    if (req->authenticator_attachment != "platform") {
+        adw_alert_dialog_add_responses(
+            ADW_ALERT_DIALOG(dialog),
+            "cancel", _("Cancel"),
+            "security_key", _("Security Key"),
+            "save", _("Save Passkey"),
+            nullptr);
+    } else {
+        adw_alert_dialog_add_responses(
+            ADW_ALERT_DIALOG(dialog),
+            "cancel", _("Cancel"),
+            "save", _("Save Passkey"),
+            nullptr);
+    }
+    adw_alert_dialog_set_response_appearance(
+        ADW_ALERT_DIALOG(dialog), "save", ADW_RESPONSE_SUGGESTED);
+    adw_alert_dialog_set_default_response(ADW_ALERT_DIALOG(dialog), "save");
+    adw_alert_dialog_set_close_response(ADW_ALERT_DIALOG(dialog), "cancel");
+
+    auto* state = new IcloudCreateDialogState{req, false};
+    g_signal_connect_data(
+        dialog,
+        "response",
+        G_CALLBACK(+[](AdwAlertDialog*, const char* response, gpointer user_data) {
+            auto* st = static_cast<IcloudCreateDialogState*>(user_data);
+            if (st->handled) {
+                return;
+            }
+            st->handled = true;
+
+            if (response && std::string_view(response) == "security_key") {
+                present_fido2_create_dialog(st->req);
+                return;
+            }
+            if (!response || std::string_view(response) != "save") {
+                st->req->finish_error("NotAllowedError", "Passkey creation was cancelled by the user.");
+                return;
+            }
+
+            auto webview_ref_inner = st->req->webview_weak.lock();
+            if (!webview_ref_inner) {
+                st->req->finish_error("NotAllowedError", "Tab closed.");
+                return;
+            }
+            GtkWidget* wv_widget = GTK_WIDGET(webview_ref_inner.get());
+            GtkWidget* parent_win = gtk_widget_get_ancestor(wv_widget, GTK_TYPE_WINDOW);
+            if (!parent_win) {
+                parent_win = wv_widget;
+            }
+
+            std::string subtitle = st->req->validated.rp_id;
+            const std::string acct = !st->req->user_name.empty()
+                ? st->req->user_name
+                : st->req->user_display_name;
+            if (!acct.empty()) {
+                subtitle += " — " + acct;
+            }
+
+            orion::auth::authenticate_user_async(
+                orion::auth::UserAuthRequest{
+                    .parent = parent_win,
+                    .title = _("Save Passkey"),
+                    .subtitle = std::move(subtitle),
+                    .action_label = _("Save Passkey"),
+                },
+                [req = st->req](orion::auth::UserAuthResult auth_result) {
+                    if (!auth_result.verified) {
+                        req->finish_error("NotAllowedError", "User verification was cancelled.");
+                        return;
+                    }
+                    create_icloud_passkey_after_uv(req);
+                });
+        }),
+        state,
+        [](gpointer user_data, GClosure*) {
+            delete static_cast<IcloudCreateDialogState*>(user_data);
+        },
+        G_CONNECT_DEFAULT);
+
+    adw_dialog_present(dialog, parent);
+}
+
+void
+check_exclude_and_present_icloud_create(std::shared_ptr<PendingCreateRequest> req)
+{
+    if (req->exclude_credentials.empty()) {
+        present_icloud_create_passkey_dialog(std::move(req));
+        return;
+    }
+
+    const std::string helper = webauthn_find_helper_path();
+    if (helper.empty() || !is_regular_file(webauthn_passkeys_store_path())) {
+        present_icloud_create_passkey_dialog(std::move(req));
+        return;
+    }
+
+    std::set<std::string> excluded_b64;
+    for (const auto& raw_id : req->exclude_credentials) {
+        std::string b64 = strip_b64_padding(base64url_encode_bytes(raw_id));
+        if (!b64.empty()) {
+            excluded_b64.insert(std::move(b64));
+        }
+    }
+
+    std::vector<std::string> list_args = {
+        helper,
+        "list",
+        "--rp-id",
+        req->validated.rp_id,
+    };
+    run_helper_async(
+        list_args,
+        [req, excluded_b64 = std::move(excluded_b64)](bool ok, int, std::string stdout_text) {
+            if (ok) {
+                std::vector<PasskeyMetadata> existing;
+                if (parse_passkey_list_json(stdout_text, &existing)) {
+                    for (const auto& item : existing) {
+                        if (ascii_lower_trim_strip_dot(item.rp_id) != req->validated.rp_id) {
+                            continue;
+                        }
+                        if (excluded_b64.find(strip_b64_padding(item.credential_id)) != excluded_b64.end()) {
+                            orion::log_info("WebAuthn: create excluded by existing iCloud passkey for rpId=%s",
+                                            req->validated.rp_id.c_str());
+                            req->finish_error(
+                                "InvalidStateError",
+                                "A passkey for this account is already saved in iCloud Keychain.");
+                            return;
+                        }
+                    }
+                }
+            }
+            present_icloud_create_passkey_dialog(req);
+        });
+}
+
 gboolean
 handle_webauthn_create_message(
     JSCValue* value,
@@ -2170,6 +2460,10 @@ handle_webauthn_create_message(
     if (uv == "required" || uv == "preferred" || uv == "discouraged") {
         req->user_verification = uv;
     }
+    const std::string attachment = get_jsc_string_prop(value, "authenticatorAttachment");
+    if (attachment == "platform" || attachment == "cross-platform") {
+        req->authenticator_attachment = attachment;
+    }
     const std::string att = get_jsc_string_prop(value, "attestation");
     if (att == "none" || att == "indirect" || att == "direct" || att == "enterprise") {
         req->attestation = att;
@@ -2224,15 +2518,56 @@ handle_webauthn_create_message(
         }
     }
 
-    orion::log_info("WebAuthn: create request origin=%s rpId=%s user=%s rk=%s uv=%s excl=%zu",
+    orion::log_info("WebAuthn: create request origin=%s rpId=%s user=%s rk=%s uv=%s attach=%s excl=%zu",
                     req->validated.origin.c_str(),
                     req->validated.rp_id.c_str(),
                     req->user_name.c_str(),
                     req->resident_key.c_str(),
                     req->user_verification.c_str(),
+                    req->authenticator_attachment.c_str(),
                     req->exclude_credentials.size());
 
-    present_fido2_create_dialog(std::move(req));
+    const bool es256_allowed =
+        req->pub_key_cred_params.empty() ||
+        std::find(req->pub_key_cred_params.begin(), req->pub_key_cred_params.end(), -7) !=
+            req->pub_key_cred_params.end();
+    const bool icloud_eligible =
+        req->authenticator_attachment != "cross-platform" && es256_allowed;
+
+    if (!icloud_eligible) {
+        present_fido2_create_dialog(std::move(req));
+        return TRUE;
+    }
+
+    std::thread([req]() {
+        bool icloud_ready = false;
+        if (orion::icp::ensure_daemon_running()) {
+            const orion::icp::Status st = orion::icp::get_status();
+            icloud_ready = st.connected && st.ok && st.logged_in && st.joined;
+        }
+        struct ReadyPack {
+            std::shared_ptr<PendingCreateRequest> req;
+            bool icloud_ready;
+        };
+        auto* pack = new ReadyPack{req, icloud_ready};
+        g_idle_add_full(
+            G_PRIORITY_DEFAULT_IDLE,
+            [](gpointer data) -> gboolean {
+                auto* p = static_cast<ReadyPack*>(data);
+                if (p->icloud_ready) {
+                    check_exclude_and_present_icloud_create(std::move(p->req));
+                } else if (p->req->authenticator_attachment == "platform") {
+                    p->req->finish_error(
+                        "NotAllowedError",
+                        "iCloud Keychain is not signed in for platform passkey creation.");
+                } else {
+                    present_fido2_create_dialog(std::move(p->req));
+                }
+                return G_SOURCE_REMOVE;
+            },
+            pack,
+            [](gpointer data) { delete static_cast<ReadyPack*>(data); });
+    }).detach();
     return TRUE;
 }
 
@@ -2633,26 +2968,27 @@ register_webauthn_handler(OrionWebkitWebview* webview)
         G_CALLBACK(on_webauthn_message_received),
         webview);
 
-    static const char* const kAllowList[] = {
-        "https://*/*",
-        "http://localhost/*",
-        "http://127.0.0.1/*",
-        "http://[::1]/*",
-        nullptr,
-    };
+    static WebKitUserScript* const kCachedBridgeScript = []() -> WebKitUserScript* {
+        static const char* const kAllowList[] = {
+            "https://*/*",
+            "http://localhost/*",
+            "http://127.0.0.1/*",
+            "http://[::1]/*",
+            nullptr,
+        };
 
-    const std::string bridge_js =
-        "(() => { if (window.top !== window.self) return;\n" +
-        get_webauthn_bridge_script() +
-        "\n})();";
-    WebKitUserScript* script = webkit_user_script_new(
-        bridge_js.c_str(),
-        WEBKIT_USER_CONTENT_INJECT_TOP_FRAME,
-        WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START,
-        kAllowList,
-        nullptr);
-    webkit_user_content_manager_add_script(mgr, script);
-    webkit_user_script_unref(script);
+        const std::string bridge_js =
+            "(() => { if (window.top !== window.self) return;\n" +
+            get_webauthn_bridge_script() +
+            "\n})();";
+        return webkit_user_script_new(
+            bridge_js.c_str(),
+            WEBKIT_USER_CONTENT_INJECT_TOP_FRAME,
+            WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START,
+            kAllowList,
+            nullptr);
+    }();
+    webkit_user_content_manager_add_script(mgr, kCachedBridgeScript);
 }
 
 } // namespace orion::gtk
