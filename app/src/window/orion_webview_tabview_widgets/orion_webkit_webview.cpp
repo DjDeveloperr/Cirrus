@@ -10,9 +10,11 @@
 #include <atomic>
 #include <cctype>
 #include <cmath>
+#include <cstdio>
 #include <functional>
 #include <memory>
 #include <optional>
+#include <string_view>
 #include <unordered_map>
 
 #include "orion_webkit_webview.h"
@@ -79,8 +81,10 @@ namespace {
 
         orion::PrivateMode private_mode{orion::PrivateMode::no};
 
-        GdkRGBA last_bar_bg{0.0f, 0.0f, 0.0f, 1.0f};
-        bool has_last_bar_bg = false;
+        GdkRGBA last_top_bg{0.0f, 0.0f, 0.0f, 1.0f};
+        GdkRGBA last_bottom_bg{0.0f, 0.0f, 0.0f, 1.0f};
+        GdkRGBA last_side_bg{0.0f, 0.0f, 0.0f, 1.0f};
+        bool has_last_edge_backgrounds = false;
 
         // Crash recovery state
         std::string last_committed_uri;
@@ -128,6 +132,234 @@ namespace {
             default:                return ""; // automatic / not_set → factory default
         }
     }
+
+    // Per-profile in-memory navigation policy settings cache (autoplay + user-agent).
+    // Populated once asynchronously per profile and kept synchronized via CoreApi::settings_change(),
+    // allowing decide_policy_navigation() to resolve decisions in O(1) with 0 SQLite round-trips.
+    struct ProfileNavSettingsEntry {
+        bool ready = false;
+        bool warming = false;
+        orion::settings::AutoplayWebsiteSetting global_autoplay =
+            orion::settings::websites::autoplay_default_setting_for_all_websites.default_value();
+        orion::settings::UserAgentWebsiteSetting global_ua =
+            orion::settings::websites::user_agent_default_setting_for_all_websites.default_value();
+        std::string custom_ua =
+            orion::settings::privacy::custom_user_agent.default_value();
+        std::unordered_map<std::string, orion::settings::AutoplayWebsiteSetting> site_autoplay;
+        std::unordered_map<std::string, orion::settings::UserAgentWebsiteSetting> site_ua;
+        std::vector<std::function<void()>> pending_callbacks;
+    };
+
+    struct NavSettingsCacheRegistry {
+        std::unordered_map<int64_t, std::shared_ptr<ProfileNavSettingsEntry>> profiles;
+        orion::ObserverId settings_observer_id{0};
+    };
+
+    static NavSettingsCacheRegistry&
+    nav_settings_cache_registry()
+    {
+        static auto* reg = new NavSettingsCacheRegistry();
+        return *reg;
+    }
+
+    static std::string
+    parse_website_domain_from_key(std::string_view key, std::string_view suffix)
+    {
+        constexpr std::string_view kPrefix = "settings::website::specific::";
+        if (!key.starts_with(kPrefix) || !key.ends_with(suffix) ||
+            key.size() <= kPrefix.size() + suffix.size()) {
+            return {};
+        }
+        return std::string(key.substr(kPrefix.size(), key.size() - kPrefix.size() - suffix.size()));
+    }
+
+    static void
+    refresh_site_autoplay_map(
+        orion::ProfileId profile_id,
+        std::shared_ptr<ProfileNavSettingsEntry> entry,
+        std::function<void()> on_done = {})
+    {
+        orion::GetAllValuesForWebsiteSettingQuery q{};
+        q.profile_id = profile_id;
+        q.key_name = "autoplay_default_setting";
+        global_core_api->get_all_values_for_website_setting(
+            q,
+            [entry = std::move(entry), on_done = std::move(on_done)]
+            (orion::GetAllValuesForWebsiteSettingReply reply) {
+                defer([&on_done] {
+                    if (on_done) on_done();
+                });
+                VERIFY_LOG(reply.err);
+                std::unordered_map<std::string, orion::settings::AutoplayWebsiteSetting> updated;
+                updated.reserve(reply.settings.size());
+                for (const auto& raw : reply.settings) {
+                    std::string domain = parse_website_domain_from_key(raw.key, "::autoplay_default_setting");
+                    if (domain.empty()) continue;
+                    orion::settings::AutoplayWebsiteSetting val{};
+                    if (!orion::settings::unmarshal_value(raw.value, &val) &&
+                        val != orion::settings::AutoplayWebsiteSetting::not_set) {
+                        updated.emplace(std::move(domain), val);
+                    }
+                }
+                entry->site_autoplay = std::move(updated);
+            });
+    }
+
+    static void
+    refresh_site_ua_map(
+        orion::ProfileId profile_id,
+        std::shared_ptr<ProfileNavSettingsEntry> entry,
+        std::function<void()> on_done = {})
+    {
+        orion::GetAllValuesForWebsiteSettingQuery q{};
+        q.profile_id = profile_id;
+        q.key_name = "user_agent";
+        global_core_api->get_all_values_for_website_setting(
+            q,
+            [entry = std::move(entry), on_done = std::move(on_done)]
+            (orion::GetAllValuesForWebsiteSettingReply reply) {
+                defer([&on_done] {
+                    if (on_done) on_done();
+                });
+                VERIFY_LOG(reply.err);
+                std::unordered_map<std::string, orion::settings::UserAgentWebsiteSetting> updated;
+                updated.reserve(reply.settings.size());
+                for (const auto& raw : reply.settings) {
+                    std::string domain = parse_website_domain_from_key(raw.key, "::user_agent");
+                    if (domain.empty()) continue;
+                    orion::settings::UserAgentWebsiteSetting val{};
+                    if (!orion::settings::unmarshal_value(raw.value, &val) &&
+                        val != orion::settings::UserAgentWebsiteSetting::not_set) {
+                        updated.emplace(std::move(domain), val);
+                    }
+                }
+                entry->site_ua = std::move(updated);
+            });
+    }
+
+    static void
+    ensure_nav_settings_observer_registered()
+    {
+        auto& reg = nav_settings_cache_registry();
+        if (reg.settings_observer_id != orion::ObserverId(0) || !global_core_api) {
+            return;
+        }
+        reg.settings_observer_id = global_core_api->settings_change().add_observer(
+            [](const orion::SettingsChange& change) {
+                auto& r = nav_settings_cache_registry();
+                const std::string global_autoplay_key =
+                    orion::settings::websites::autoplay_default_setting_for_all_websites.key();
+                const std::string global_ua_key =
+                    orion::settings::websites::user_agent_default_setting_for_all_websites.key();
+                const std::string custom_ua_key =
+                    orion::settings::privacy::custom_user_agent.key();
+
+                for (const auto& sc : change.updated) {
+                    auto it = r.profiles.find(sc.profile_id.value);
+                    if (it == r.profiles.end()) continue;
+                    const auto& entry = it->second;
+
+                    if (sc.key == global_autoplay_key) {
+                        orion::settings::AutoplayWebsiteSetting val{};
+                        if (!orion::settings::unmarshal_value(sc.new_value, &val)) {
+                            entry->global_autoplay = val;
+                        }
+                    } else if (sc.key == global_ua_key) {
+                        orion::settings::UserAgentWebsiteSetting val{};
+                        if (!orion::settings::unmarshal_value(sc.new_value, &val)) {
+                            entry->global_ua = val;
+                        }
+                    } else if (sc.key == custom_ua_key) {
+                        std::string val;
+                        if (!orion::settings::unmarshal_value(sc.new_value, &val)) {
+                            entry->custom_ua = std::move(val);
+                        }
+                    } else if (std::string domain = parse_website_domain_from_key(sc.key, "::autoplay_default_setting");
+                               !domain.empty()) {
+                        orion::settings::AutoplayWebsiteSetting val{};
+                        if (!orion::settings::unmarshal_value(sc.new_value, &val)) {
+                            if (val == orion::settings::AutoplayWebsiteSetting::not_set) {
+                                entry->site_autoplay.erase(domain);
+                            } else {
+                                entry->site_autoplay[domain] = val;
+                            }
+                        }
+                        refresh_site_autoplay_map(sc.profile_id, entry);
+                    } else if (std::string domain = parse_website_domain_from_key(sc.key, "::user_agent");
+                               !domain.empty()) {
+                        orion::settings::UserAgentWebsiteSetting val{};
+                        if (!orion::settings::unmarshal_value(sc.new_value, &val)) {
+                            if (val == orion::settings::UserAgentWebsiteSetting::not_set) {
+                                entry->site_ua.erase(domain);
+                            } else {
+                                entry->site_ua[domain] = val;
+                            }
+                        }
+                        refresh_site_ua_map(sc.profile_id, entry);
+                    }
+                }
+            });
+    }
+
+    static std::shared_ptr<ProfileNavSettingsEntry>
+    get_or_warm_profile_nav_settings(orion::ProfileId profile_id)
+    {
+        ensure_nav_settings_observer_registered();
+        auto& reg = nav_settings_cache_registry();
+        auto& entry = reg.profiles[profile_id.value];
+        if (!entry) {
+            entry = std::make_shared<ProfileNavSettingsEntry>();
+        }
+        if (entry->ready || entry->warming || !global_core_api) {
+            return entry;
+        }
+
+        entry->warming = true;
+        auto remaining = std::make_shared<int>(5);
+        auto on_part_done = [entry, remaining]() {
+            if (--(*remaining) == 0) {
+                entry->warming = false;
+                entry->ready = true;
+                auto callbacks = std::move(entry->pending_callbacks);
+                entry->pending_callbacks.clear();
+                for (auto& cb : callbacks) {
+                    cb();
+                }
+            }
+        };
+
+        global_core_api->get_setting(
+            profile_id,
+            orion::settings::websites::autoplay_default_setting_for_all_websites,
+            [entry, on_part_done](orion::GetSettingReply<orion::settings::AutoplayWebsiteSetting> reply) {
+                defer([on_part_done] { on_part_done(); });
+                VERIFY_LOG(reply.err);
+                entry->global_autoplay = reply.value;
+            });
+
+        global_core_api->get_setting(
+            profile_id,
+            orion::settings::websites::user_agent_default_setting_for_all_websites,
+            [entry, on_part_done](orion::GetSettingReply<orion::settings::UserAgentWebsiteSetting> reply) {
+                defer([on_part_done] { on_part_done(); });
+                VERIFY_LOG(reply.err);
+                entry->global_ua = reply.value;
+            });
+
+        global_core_api->get_setting(
+            profile_id,
+            orion::settings::privacy::custom_user_agent,
+            [entry, on_part_done](orion::GetSettingReply<std::string> reply) {
+                defer([on_part_done] { on_part_done(); });
+                VERIFY_LOG(reply.err);
+                entry->custom_ua = std::move(reply.value);
+            });
+
+        refresh_site_autoplay_map(profile_id, entry, on_part_done);
+        refresh_site_ua_map(profile_id, entry, on_part_done);
+
+        return entry;
+    }
 }
 
 struct _OrionWebkitWebview
@@ -147,10 +379,6 @@ struct _OrionWebkitWebview
     GtkExpressionWatch* private_mode_watch;
     GtkExpressionWatch* data_holder_watch;
     gboolean strip_links_in_non_private;
-
-    gdouble last_mouse_x; // X coordinate in the main window's coordinate space
-    gdouble last_mouse_y; // Y coordinate in the main window's coordinate space
-
 
     WebKitUserStyleSheet* page_tweaks_dark_mode_style_sheet;
 
@@ -702,12 +930,15 @@ on_scrape_username_password_finish(GObject* source, GAsyncResult* res, gpointer 
     orion::ProfileId profile_id = orion_window_get_profile_id(win);
 
     JSCValue* value = webkit_web_view_evaluate_javascript_finish(webview, res, NULL);
+    defer([value]{ if (value) g_object_unref(value); });
 
     if (value && jsc_value_is_object(value)) {
         JSCValue* user = jsc_value_object_get_property(value, "username");
+        defer([user]{ if (user) g_object_unref(user); });
         JSCValue* pass = jsc_value_object_get_property(value, "password");
+        defer([pass]{ if (pass) g_object_unref(pass); });
 
-        if (jsc_value_is_string(user) && jsc_value_is_string(pass)) {
+        if (user && pass && jsc_value_is_string(user) && jsc_value_is_string(pass)) {
             std::string username = orion::jsc::value_to_string(user);
             std::string password = orion::jsc::value_to_string(pass);
 
@@ -811,14 +1042,12 @@ on_scrape_username_password_finish(GObject* source, GAsyncResult* res, gpointer 
 }
 
 // Returns true for navigation types where we want to scrape username/password
-// inputs (user-initiated navigations that may carry form credentials).
+// inputs (strictly form submissions so link clicks / reloads / back-forward avoid JS eval).
 static bool
 ua_nav_needs_password_scrape(WebKitNavigationType nav_type)
 {
     return nav_type == WEBKIT_NAVIGATION_TYPE_FORM_SUBMITTED
-        || nav_type == WEBKIT_NAVIGATION_TYPE_LINK_CLICKED
-        || nav_type == WEBKIT_NAVIGATION_TYPE_FORM_RESUBMITTED
-        || nav_type == WEBKIT_NAVIGATION_TYPE_OTHER;
+        || nav_type == WEBKIT_NAVIGATION_TYPE_FORM_RESUBMITTED;
 }
 
 static WebKitAutoplayPolicy
@@ -952,67 +1181,111 @@ attach_autoplay_policy_to_decision(
 
 
 static void
-apply_user_agent_and_continue(
-    orion::gtk::WeakRefWrapper webview_weak,
-    std::shared_ptr<WebKitPolicyDecision> decision_guard,
+resolve_navigation_from_cache(
+    const ProfileNavSettingsEntry& entry,
+    OrionWebkitWebview* orion_webview,
+    WebKitPolicyDecision* decision,
+    const std::string& domain,
     const std::string& uri_str,
-    const std::string& wanted_ua,
     WebKitNavigationType nav_type,
     bool is_main_frame_candidate)
 {
-    auto strong = webview_weak.lock();
-    if (!strong) {
-        return; // decision_guard destructs → g_object_unref
+    auto resolved_autoplay = entry.global_autoplay;
+    if (auto it = entry.site_autoplay.find(domain); it != entry.site_autoplay.end()) {
+        resolved_autoplay = it->second;
     }
-    WebKitWebView* webview = WEBKIT_WEB_VIEW(strong.get());
-    OrionWebkitWebview* orion_webview = ORION_WEBKIT_WEBVIEW(strong.get());
+    attach_autoplay_policy_to_decision(decision, resolved_autoplay);
 
-    if (is_main_frame_candidate && wanted_ua != orion_webview->cpp_data.current_ua_override) {
+    if (!is_main_frame_candidate) {
+        // Subframes never override the main-frame User-Agent or trigger credential scraping.
+        use_policy_decision_with_autoplay(orion_webview, decision);
+        return;
+    }
+
+    auto resolved_ua = entry.global_ua;
+    if (auto it = entry.site_ua.find(domain); it != entry.site_ua.end()) {
+        resolved_ua = it->second;
+    }
+    const std::string wanted_ua = resolve_ua_string(
+        resolved_ua,
+        resolved_ua == orion::settings::UserAgentWebsiteSetting::custom ? entry.custom_ua : std::string{});
+
+    WebKitWebView* webview = WEBKIT_WEB_VIEW(orion_webview);
+    if (wanted_ua != orion_webview->cpp_data.current_ua_override) {
         orion_webview->cpp_data.current_ua_override = wanted_ua;
         WebKitSettings* settings = webkit_web_view_get_settings(webview);
         webkit_settings_set_user_agent(
             settings,
             wanted_ua.empty() ? k_default_user_agent : wanted_ua.c_str());
-        orion::log_debug("apply_user_agent_and_continue: UA changed, replaying navigation to %s",
+        orion::log_debug("resolve_navigation_from_cache: UA changed, replaying navigation to %s",
             uri_str.c_str());
-        webkit_policy_decision_ignore(decision_guard.get());
+        webkit_policy_decision_ignore(decision);
         webkit_web_view_load_uri(webview, uri_str.c_str());
-        // decision_guard destructs at end of scope → g_object_unref
-    } else if (is_main_frame_candidate && ua_nav_needs_password_scrape(nav_type)) {
-        // UA correct, user-initiated navigation — scrape credentials before allowing.
-        // Add one ref so that on_scrape_username_password_finish can unref via defer,
-        // and decision_guard can also unref at end of this scope.
-        g_object_ref(decision_guard.get());
+    } else if (ua_nav_needs_password_scrape(nav_type)) {
+        // Form submission — scrape credentials before allowing.
+        g_object_ref(decision);
         webkit_web_view_evaluate_javascript(
             webview,
             orion::gtk::get_scrape_username_password_script().c_str(),
             -1, AUTOFILL_WORLD, NULL, NULL,
-            on_scrape_username_password_finish, decision_guard.get());
-        // decision_guard destructs at end of scope → g_object_unref
-        // on_scrape_username_password_finish will also unref via defer
+            on_scrape_username_password_finish, decision);
     } else {
-        // UA correct, reload / back-forward — no credential scrape needed.
-        use_policy_decision_with_autoplay(orion_webview, decision_guard.get());
-        // decision_guard destructs at end of scope → g_object_unref
+        use_policy_decision_with_autoplay(orion_webview, decision);
     }
 }
 
 static gboolean
 open_link_in_preview_window(WebKitWebView* self, const char* new_uri)
 {
-    OrionWebkitWebview* orion_webview = ORION_WEBKIT_WEBVIEW(self);
-    orion::log_debug(
-        "on_webview_decide_policy: shift+click detected, opening link in new preview window, last mouse pos: (%f, %f)",
-        orion_webview->last_mouse_x, orion_webview->last_mouse_y
-    );
     OrionWindow* win = ORION_WINDOW(gtk_widget_get_root(GTK_WIDGET(self)));
     if (!win) {
-        orion::log_warning("on_webview_decide_policy: cannot find window");
+        orion::log_warning("open_link_in_preview_window: cannot find window");
         return FALSE;
     }
-    gdouble x = orion_webview->last_mouse_x;
-    gdouble y = orion_webview->last_mouse_y;
-    //allowing even a preview to open another preview, the current one will be destroyed anyway
+
+    gdouble x = static_cast<gdouble>(gtk_widget_get_width(GTK_WIDGET(self))) * 0.5;
+    gdouble y = static_cast<gdouble>(gtk_widget_get_height(GTK_WIDGET(self))) * 0.5;
+    bool got_pointer = false;
+
+    GtkNative* native = gtk_widget_get_native(GTK_WIDGET(self));
+    GdkSurface* surface = native ? gtk_native_get_surface(native) : nullptr;
+    GdkDisplay* display = gtk_widget_get_display(GTK_WIDGET(self));
+    GdkSeat* seat = display ? gdk_display_get_default_seat(display) : nullptr;
+    GdkDevice* pointer = seat ? gdk_seat_get_pointer(seat) : nullptr;
+    if (surface && pointer) {
+        double sx = 0.0;
+        double sy = 0.0;
+        GdkModifierType mods{};
+        if (gdk_surface_get_device_position(surface, pointer, &sx, &sy, &mods)) {
+            double nx = 0.0;
+            double ny = 0.0;
+            gtk_native_get_surface_transform(native, &nx, &ny);
+            graphene_point_t root_pt = GRAPHENE_POINT_INIT(
+                static_cast<float>(sx - nx),
+                static_cast<float>(sy - ny));
+            graphene_point_t win_pt{};
+            if (gtk_widget_compute_point(GTK_WIDGET(native), GTK_WIDGET(win), &root_pt, &win_pt)) {
+                x = static_cast<gdouble>(win_pt.x);
+                y = static_cast<gdouble>(win_pt.y);
+                got_pointer = true;
+            }
+        }
+    }
+    if (!got_pointer) {
+        graphene_point_t center = GRAPHENE_POINT_INIT(
+            static_cast<float>(x),
+            static_cast<float>(y));
+        graphene_point_t win_pt{};
+        if (gtk_widget_compute_point(GTK_WIDGET(self), GTK_WIDGET(win), &center, &win_pt)) {
+            x = static_cast<gdouble>(win_pt.x);
+            y = static_cast<gdouble>(win_pt.y);
+        }
+    }
+
+    orion::log_debug(
+        "open_link_in_preview_window: shift+click detected, opening link in new preview window, pos: (%f, %f)",
+        x, y);
+    // allowing even a preview to open another preview, the current one will be destroyed anyway
     gtk_widget_activate_action(GTK_WIDGET(win), "win.open-uri-in-preview-window", "(sdd)", new_uri, x, y);
     return TRUE;
 }
@@ -1184,22 +1457,6 @@ orion_webkit_webview_decide_policy_navigation(WebKitWebView* self, WebKitPolicyD
         return TRUE;
     }
 
-    // Build the per-site UA setting query fields directly from the domain,
-    // equivalent to what WEBSITE_SETTING(user_agent, domain) would produce.
-    // key_name = "user_agent", type = "integer" (enum stored as integer).
-    std::string site_realm = std::format("settings::website::specific::{}", domain);
-    std::string site_key   = site_realm + "::user_agent";
-    std::string site_autoplay_key = site_realm + "::autoplay_default_setting";
-
-    // Hold one extra ref via shared_ptr; any VERIFY_LOG early return will
-    // automatically trigger g_object_unref via the deleter.
-    g_object_ref(decision);
-    auto decision_guard = std::shared_ptr<WebKitPolicyDecision>(
-        decision, [](WebKitPolicyDecision* d) { g_object_unref(d); });
-
-    orion::gtk::WeakRefWrapper webview_weak(self);
-    std::string uri_str(new_uri);
-
     const char* frame_name = webkit_navigation_action_get_frame_name(nav_action);
     const bool is_subframe_target = (frame_name != NULL && frame_name[0] != '\0');
     const bool has_loaded_web_page =
@@ -1214,87 +1471,33 @@ orion_webkit_webview_decide_policy_navigation(WebKitWebView* self, WebKitPolicyD
          !has_loaded_web_page ||
          g_strcmp0(current_uri, new_uri) == 0);
 
-    // Step 1: read global default autoplay policy (fallback for per-site setting).
-    global_core_api->get_setting(profile_id,
-        orion::settings::websites::autoplay_default_setting_for_all_websites,
-        [webview_weak, decision_guard, profile_id,
-         site_key, site_realm, site_autoplay_key, uri_str, nav_type, is_main_frame_candidate]
-    (orion::GetSettingReply<orion::settings::AutoplayWebsiteSetting> global_autoplay_reply)
-    {
-        VERIFY_LOG(global_autoplay_reply.err);
+    std::string uri_str(new_uri);
+    auto cache_entry = get_or_warm_profile_nav_settings(profile_id);
+    if (cache_entry->ready) {
+        resolve_navigation_from_cache(
+            *cache_entry, orion_webview, decision, domain, uri_str, nav_type, is_main_frame_candidate);
+        return TRUE;
+    }
 
-        orion::GetSettingQuery autoplay_query{
-            .profile_id    = profile_id,
-            .key           = site_autoplay_key,
-            .realm         = site_realm,
-            .key_name      = "autoplay_default_setting",
-            .type          = "integer",
-            .default_value = orion::settings::marshal_value(global_autoplay_reply.value),
-        };
+    // Hold one extra ref via shared_ptr while the initial per-profile settings cache warms up.
+    g_object_ref(decision);
+    auto decision_guard = std::shared_ptr<WebKitPolicyDecision>(
+        decision, [](WebKitPolicyDecision* d) { g_object_unref(d); });
+    orion::gtk::WeakRefWrapper webview_weak(self);
 
-        // Step 2: read per-site autoplay, falling back to global default.
-        global_core_api->get_setting_raw(autoplay_query,
-            [webview_weak, decision_guard, profile_id,
-             site_key, site_realm, uri_str, nav_type, is_main_frame_candidate]
-            (orion::GetSettingReply<std::string> autoplay_reply)
-        {
-            VERIFY_LOG(autoplay_reply.err);
-            orion::settings::AutoplayWebsiteSetting resolved_autoplay{};
-            VERIFY_LOG(orion::settings::unmarshal_value(autoplay_reply.value, &resolved_autoplay));
-
-            auto webview_strong = webview_weak.lock();
-            if (!webview_strong) return;
-            WebKitWebView* webview = WEBKIT_WEB_VIEW(webview_strong.get());
-
-            attach_autoplay_policy_to_decision(decision_guard.get(), resolved_autoplay);
-
-            // Step 3: read global default UA (fallback for per-site UA setting).
-            global_core_api->get_setting(profile_id,
-                orion::settings::websites::user_agent_default_setting_for_all_websites,
-                [webview_weak, decision_guard, profile_id,
-                 site_key, site_realm, uri_str, nav_type, is_main_frame_candidate]
-                (orion::GetSettingReply<orion::settings::UserAgentWebsiteSetting> global_reply)
-            {
-                VERIFY_LOG(global_reply.err);
-                orion::GetSettingQuery query{
-                    .profile_id    = profile_id,
-                    .key           = site_key,
-                    .realm         = site_realm,
-                    .key_name      = "user_agent",
-                    .type          = "integer",
-                    .default_value = orion::settings::marshal_value(global_reply.value),
-                };
-
-                // Step 4: read per-site UA, falling back to the global default.
-                global_core_api->get_setting_raw(query,
-                    [webview_weak, decision_guard, profile_id, uri_str, nav_type, is_main_frame_candidate]
-                    (orion::GetSettingReply<std::string> per_site_reply)
-                {
-                    VERIFY_LOG(per_site_reply.err);
-                    orion::settings::UserAgentWebsiteSetting resolved{};
-                    VERIFY_LOG(orion::settings::unmarshal_value(per_site_reply.value, &resolved));
-
-                    if (resolved == orion::settings::UserAgentWebsiteSetting::custom) {
-                        // Step 5 (custom only): fetch the user-defined UA string.
-                        global_core_api->get_setting(profile_id,
-                            orion::settings::privacy::custom_user_agent,
-                            [webview_weak, decision_guard, resolved, uri_str, nav_type, is_main_frame_candidate]
-                            (orion::GetSettingReply<std::string> custom_reply)
-                        {
-                            VERIFY_LOG(custom_reply.err);
-                            apply_user_agent_and_continue(
-                                webview_weak, decision_guard, uri_str,
-                                resolve_ua_string(resolved, custom_reply.value), nav_type, is_main_frame_candidate);
-                        });
-                    } else {
-                        apply_user_agent_and_continue(
-                            webview_weak, decision_guard, uri_str,
-                            resolve_ua_string(resolved, ""), nav_type, is_main_frame_candidate);
-                    }
-                });
-            });
+    cache_entry->pending_callbacks.push_back(
+        [cache_entry, webview_weak, decision_guard, domain, uri_str, nav_type, is_main_frame_candidate]() {
+            auto strong = webview_weak.lock();
+            if (!strong) return;
+            resolve_navigation_from_cache(
+                *cache_entry,
+                ORION_WEBKIT_WEBVIEW(strong.get()),
+                decision_guard.get(),
+                domain,
+                uri_str,
+                nav_type,
+                is_main_frame_candidate);
         });
-    });
     return TRUE;
 }
 
@@ -3550,30 +3753,6 @@ on_media_capture_state_changed(WebKitWebView* web_view, GParamSpec* /*pspec*/, g
 }
 
 static void
-motion_cb(GtkEventControllerMotion* controller, gdouble x, gdouble y, gpointer user_data)
-{
-    GtkWidget* widget = gtk_event_controller_get_widget(GTK_EVENT_CONTROLLER(controller));
-    OrionWebkitWebview* orion_webview = ORION_WEBKIT_WEBVIEW(widget);
-    OrionWindow* win = ORION_WINDOW(gtk_widget_get_root(widget));
-    if (!win) {
-        orion::log_warning("motion_cb: no window found for webview");
-        return;
-    }
-
-    // Shift the coordinates from the webview's coordinate space to the main window's coordinate space
-    graphene_point_t point = {static_cast<float>(x), static_cast<float>(y)};
-    graphene_point_t result{};
-
-    if (!gtk_widget_compute_point(GTK_WIDGET(orion_webview), GTK_WIDGET(win), &point, &result)) {
-        orion::log_warning("motion_cb: failed to compute point for webview");
-        return;
-    }
-
-    orion_webview->last_mouse_x = result.x;
-    orion_webview->last_mouse_y = result.y;
-}
-
-static void
 on_disable_sticky_headers_trigger(GObject* source, GAsyncResult* res, gpointer data)
 {
     //clear epoch if matches
@@ -3875,26 +4054,64 @@ on_top_bar_color_message_received(
     gpointer user_data)
 {
     OrionWebkitWebview* self = ORION_WEBKIT_WEBVIEW(user_data);
-    if (!self || !value || !jsc_value_is_number(value)) return;
-    const int64_t packed = static_cast<int64_t>(std::llround(jsc_value_to_double(value)));
-    if (packed < 0) return;
+    if (!self || !value || !jsc_value_is_string(value)) return;
 
-    GdkRGBA bg{
-        static_cast<float>((packed >> 16) & 0xFF) / 255.0f,
-        static_cast<float>((packed >> 8) & 0xFF) / 255.0f,
-        static_cast<float>(packed & 0xFF) / 255.0f,
-        1.0f,
+    char* raw = jsc_value_to_string(value);
+    if (!raw) return;
+    defer([raw]{ g_free(raw); });
+
+    int r1 = 0, g1 = 0, b1 = 0;
+    int r2 = 0, g2 = 0, b2 = 0;
+    int r3 = 0, g3 = 0, b3 = 0;
+    int at_top_i = 0, at_bottom_i = 0, y_blocked_i = 0;
+    if (std::sscanf(
+            raw,
+            "%d,%d,%d|%d,%d,%d|%d,%d,%d|%d,%d,%d",
+            &r1, &g1, &b1,
+            &r2, &g2, &b2,
+            &r3, &g3, &b3,
+            &at_top_i, &at_bottom_i, &y_blocked_i) != 12) {
+        return;
+    }
+
+    auto make_rgba = [](int r, int g, int b) -> GdkRGBA {
+        return GdkRGBA{
+            static_cast<float>(std::clamp(r, 0, 255)) / 255.0f,
+            static_cast<float>(std::clamp(g, 0, 255)) / 255.0f,
+            static_cast<float>(std::clamp(b, 0, 255)) / 255.0f,
+            1.0f,
+        };
     };
-    self->cpp_data.last_bar_bg = bg;
-    self->cpp_data.has_last_bar_bg = true;
+
+    const GdkRGBA top_bg = make_rgba(r1, g1, b1);
+    const GdkRGBA bottom_bg = make_rgba(r2, g2, b2);
+    const GdkRGBA side_bg = make_rgba(r3, g3, b3);
+    const gboolean at_top = at_top_i != 0 ? TRUE : FALSE;
+    const gboolean at_bottom = at_bottom_i != 0 ? TRUE : FALSE;
+    const gboolean y_blocked = y_blocked_i != 0 ? TRUE : FALSE;
+
+    self->cpp_data.last_top_bg = top_bg;
+    self->cpp_data.last_bottom_bg = bottom_bg;
+    self->cpp_data.last_side_bg = side_bg;
+    self->cpp_data.has_last_edge_backgrounds = true;
 
 #ifdef WEBKIT_HAS_OBSCURED_CONTENT_INSETS
-    webkit_web_view_set_under_page_background_color(WEBKIT_WEB_VIEW(self), &bg);
+    webkit_web_view_set_under_page_background_color(WEBKIT_WEB_VIEW(self), &top_bg);
 #endif
+    webkit_web_view_set_background_color(WEBKIT_WEB_VIEW(self), &side_bg);
 
     GtkRoot* root = gtk_widget_get_root(GTK_WIDGET(self));
     if (root && MAIN_IS_WINDOW(root)) {
-        main_window_apply_webview_bar_background(MAIN_WINDOW(root), WEBKIT_WEB_VIEW(self), &bg);
+        main_window_apply_webview_edge_backgrounds(
+            MAIN_WINDOW(root),
+            WEBKIT_WEB_VIEW(self),
+            &top_bg,
+            &bottom_bg,
+            &side_bg,
+            TRUE,
+            at_top,
+            at_bottom,
+            y_blocked);
     }
 }
 
@@ -3912,25 +4129,82 @@ register_top_bar_color_observer(OrionWebkitWebview* self)
         self,
         G_CONNECT_DEFAULT);
 
-    // Real-time top-edge RGB observer running in an isolated script world:
-    // tracks scroll (including nested scroll containers & inertia), resize, load, and
-    // theme/class mutations via requestAnimationFrame and posts ONLY when the top-edge RGB changes.
+    // Unified passive page-edge color & scroll-boundary observer running in an isolated script world:
+    // - Parses CSS Color 4 (rgb/rgba, color(srgb ...), color(display-p3 ...), hex) and linear-gradient stops.
+    // - Independently samples top, bottom, and side edge backgrounds with exact #000/#fff canvas fallback.
+    // - Never calls elementsFromPoint() or getComputedStyle() during active scroll; passive scroll only
+    //   emits boundary flips (atTop/atBottom) reusing cached RGB colors for zero-jank Frame-1 rubberbanding.
     static constexpr const char* kObserverScript =
         "(()=>{"
-        "if(window.__orionTopBarColorInit)return;"
-        "window.__orionTopBarColorInit=true;"
+        "if(window.__orionPageEdgesInit)return;"
+        "window.__orionPageEdgesInit=true;"
         "const handler=window.webkit&&window.webkit.messageHandlers&&window.webkit.messageHandlers.orionTopBarColor;"
         "if(!handler)return;"
-        "let lastPacked=-2;"
-        "let raf=0;"
-        "let moUnchanged=0;"
-        "let moBackoffUntil=0;"
+        "let lastSent='';"
+        "let lastTopRgb=null,lastBotRgb=null,lastSideRgb=null;"
+        "let cachedYBlocked=0;"
+        "let lastAtTop=-1,lastAtBottom=-1;"
+        "let raf=0,timer=0,pendingFromMutation=false;"
+        "let moUnchanged=0,moBackoffUntil=0;"
+        "const clamp=(v,lo,hi)=>v<lo?lo:(v>hi?hi:v);"
+        "const parseAlpha=(s)=>{"
+        "if(s===undefined||s===null||s==='')return 1;"
+        "const t=s.trim();"
+        "const n=parseFloat(t);"
+        "if(!Number.isFinite(n))return 1;"
+        "return t.endsWith('%')?clamp(n/100,0,1):clamp(n,0,1);"
+        "};"
+        "const parseChan=(s,scale)=>{"
+        "const t=s.trim();"
+        "const n=parseFloat(t);"
+        "if(!Number.isFinite(n))return 0;"
+        "return t.endsWith('%')?clamp(n*2.55,0,255):clamp(n*scale,0,255);"
+        "};"
         "const parse=(s)=>{"
-        "if(!s||s==='transparent')return null;"
-        "const m=s.match(/rgba?\\((\\d+),\\s*(\\d+),\\s*(\\d+)(?:,\\s*([\\d.]+))?\\)/);"
-        "if(!m)return null;"
-        "const a=m[4]!==undefined?parseFloat(m[4]):1;"
-        "return a>0.02?[+m[1],+m[2],+m[3],a]:null;"
+        "if(!s||s==='transparent'||s==='none')return null;"
+        "let m=s.match(/^rgba?\\(\\s*([^\\s,/]+)\\s*[,\\s]\\s*([^\\s,/]+)\\s*[,\\s]\\s*([^\\s,/)]+)(?:\\s*[,\\/]\\s*([^\\s)]+))?\\s*\\)$/i);"
+        "if(m){"
+        "const a=parseAlpha(m[4]);"
+        "return a>0.02?[parseChan(m[1],1),parseChan(m[2],1),parseChan(m[3],1),a]:null;"
+        "}"
+        "m=s.match(/^color\\(\\s*(?:srgb|display-p3)\\s+([^\\s,/]+)\\s+([^\\s,/]+)\\s+([^\\s,/)]+)(?:\\s*\\/\\s*([^\\s)]+))?\\s*\\)$/i);"
+        "if(m){"
+        "const a=parseAlpha(m[4]);"
+        "return a>0.02?[parseChan(m[1],255),parseChan(m[2],255),parseChan(m[3],255),a]:null;"
+        "}"
+        "m=s.match(/^#([0-9a-f]{3}|[0-9a-f]{4}|[0-9a-f]{6}|[0-9a-f]{8})$/i);"
+        "if(m){"
+        "const h=m[1];"
+        "if(h.length===3||h.length===4){"
+        "const a=h.length===4?parseInt(h[3]+h[3],16)/255:1;"
+        "return a>0.02?[parseInt(h[0]+h[0],16),parseInt(h[1]+h[1],16),parseInt(h[2]+h[2],16),a]:null;"
+        "}"
+        "const a=h.length===8?parseInt(h.slice(6,8),16)/255:1;"
+        "return a>0.02?[parseInt(h.slice(0,2),16),parseInt(h.slice(2,4),16),parseInt(h.slice(4,6),16),a]:null;"
+        "}"
+        "return null;"
+        "};"
+        "const parseGrad=(bgImg,edge)=>{"
+        "if(!bgImg||bgImg==='none')return null;"
+        "const idx=bgImg.indexOf('linear-gradient(');"
+        "if(idx<0)return null;"
+        "let depth=0,start=idx+16,end=-1;"
+        "for(let i=start;i<bgImg.length;i++){"
+        "const ch=bgImg[i];"
+        "if(ch==='(')depth++;"
+        "else if(ch===')'){if(depth===0){end=i;break;}depth--;}"
+        "}"
+        "if(end<0)return null;"
+        "const body=bgImg.slice(start,end);"
+        "const tokens=body.match(/rgba?\\([^)]*\\)|color\\([^)]*\\)|#[0-9a-fA-F]{3,8}/g);"
+        "if(!tokens||!tokens.length)return null;"
+        "const head=body.slice(0,body.indexOf(tokens[0])).toLowerCase();"
+        "const rev=(edge==='top'||edge==='bottom')"
+        "?(head.includes('to top')||/(?:^|[,\\s])0deg/.test(head))"
+        ":(head.includes('to left')||/270deg/.test(head));"
+        "const wantFirst=(edge==='top'||edge==='left')?!rev:rev;"
+        "const picked=wantFirst?tokens[0]:tokens[tokens.length-1];"
+        "return parse(picked.trim());"
         "};"
         "const comp=(layers,base)=>{"
         "let r=base[0],g=base[1],b=base[2];"
@@ -3940,59 +4214,127 @@ register_top_bar_color_observer(OrionWebkitWebview* self)
         "g=l[1]*l[3]+g*(1-l[3]);"
         "b=l[2]*l[3]+b*(1-l[3]);"
         "}"
-        "return [Math.round(r),Math.round(g),Math.round(b)];"
+        "return [Math.round(clamp(r,0,255)),Math.round(clamp(g,0,255)),Math.round(clamp(b,0,255))];"
+        "};"
+        "const getMetaThemeColor=()=>{"
+        "const metas=document.querySelectorAll('meta[name=\"theme-color\" i]');"
+        "let fallback=null,matched=null;"
+        "for(const m of metas){"
+        "const c=parse((m.getAttribute('content')||'').trim());"
+        "if(!c)continue;"
+        "const media=(m.getAttribute('media')||'').trim();"
+        "if(media){try{if(window.matchMedia&&window.matchMedia(media).matches)matched=c;}catch(_){}}"
+        "else if(!fallback){fallback=c;}"
+        "}"
+        "const res=matched||fallback;"
+        "return res?[Math.round(res[0]),Math.round(res[1]),Math.round(res[2])]:null;"
+        "};"
+        "const readScrollEdges=()=>{"
+        "const se=document.scrollingElement||document.documentElement;"
+        "const sy=window.scrollY||(se?se.scrollTop:0)||0;"
+        "const ih=window.innerHeight||(document.documentElement?document.documentElement.clientHeight:0)||0;"
+        "const sh=se?se.scrollHeight:ih;"
+        "return [sy<=1?1:0,(sy+ih)>=(sh-2)?1:0];"
+        "};"
+        "const emit=(t,b,s,atT,atB,yb)=>{"
+        "const msg=t[0]+','+t[1]+','+t[2]+'|'+b[0]+','+b[1]+','+b[2]+'|'+s[0]+','+s[1]+','+s[2]+'|'+atT+','+atB+','+yb;"
+        "if(msg!==lastSent){lastSent=msg;handler.postMessage(msg);return true;}"
+        "return false;"
         "};"
         "const sample=(fromMutation)=>{"
         "try{"
         "if(!document.URL||document.URL==='about:blank')return;"
-        "const vw=window.innerWidth||0;"
-        "if(vw<20)return;"
+        "const vw=window.innerWidth||0,vh=window.innerHeight||0;"
+        "if(vw<20||vh<20)return;"
         "const hcs=document.documentElement?getComputedStyle(document.documentElement):null;"
         "const bcs=document.body?getComputedStyle(document.body):null;"
         "const hb=parse(hcs&&hcs.backgroundColor);"
         "const bb=parse(bcs&&bcs.backgroundColor);"
         "if(!hb&&!bb&&document.readyState==='loading')return;"
-        "const cs=(hcs&&hcs.colorScheme)||'';"
+        "const darkMedia=!!(window.matchMedia&&window.matchMedia('(prefers-color-scheme: dark)').matches);"
+        "const cs=((hcs&&hcs.colorScheme)||'').toLowerCase();"
         "const tc=parse(bcs&&bcs.color);"
         "const tluma=tc?(0.2126*tc[0]+0.7152*tc[1]+0.0722*tc[2]):0;"
-        "const fb=((cs.includes('dark')&&!cs.includes('light'))||tluma>130)?[18,18,20]:[255,255,255];"
-        "const bl=[];if(bb)bl.push(bb);if(hb)bl.push(hb);"
-        "const base=comp(bl,fb);"
-        "const sampleX=(x)=>{"
-        "const els=document.elementsFromPoint(x,2);"
+        "const isDark=(cs.includes('dark')&&!cs.includes('light'))||darkMedia||tluma>130;"
+        "const fb=(cs.includes('light')&&!cs.includes('dark')&&tluma<=130)?[255,255,255]:(isDark?[0,0,0]:[255,255,255]);"
+        "const mkBase=(edge)=>{"
+        "const bl=[];"
+        "const bc=bb||parseGrad(bcs&&bcs.backgroundImage,edge);"
+        "const hc=hb||parseGrad(hcs&&hcs.backgroundImage,edge);"
+        "if(bc)bl.push(bc);if(hc)bl.push(hc);"
+        "return comp(bl,fb);"
+        "};"
+        "const baseTop=mkBase('top');"
+        "const baseBot=mkBase('bottom');"
+        "const baseSide=mkBase('left');"
+        "const metaTop=getMetaThemeColor();"
+        "const sampleH=(x,y,edge,base,allowMeta)=>{"
+        "const els=document.elementsFromPoint(x,y);"
         "const ls=[];"
         "for(const el of els){"
         "if(el===document.documentElement||el===document.body)break;"
         "const rect=el.getBoundingClientRect();"
         "if(rect.width<vw*0.45||rect.left>4||rect.right<vw-4)continue;"
         "const ecs=getComputedStyle(el);"
+        "if(edge==='top'){"
         "if((parseFloat(ecs.borderTopLeftRadius)||0)>0.5||(parseFloat(ecs.borderTopRightRadius)||0)>0.5)continue;"
-        "const c=parse(ecs.backgroundColor);"
+        "}else{"
+        "if((parseFloat(ecs.borderBottomLeftRadius)||0)>0.5||(parseFloat(ecs.borderBottomRightRadius)||0)>0.5)continue;"
+        "}"
+        "const c=parse(ecs.backgroundColor)||parseGrad(ecs.backgroundImage,edge);"
         "if(!c)continue;"
         "ls.push(c);"
         "if(c[3]>=0.98)return [Math.round(c[0]),Math.round(c[1]),Math.round(c[2])];"
         "}"
+        "if(allowMeta&&!ls.length&&metaTop)return metaTop;"
         "return comp(ls,base);"
         "};"
-        "const c1=sampleX(Math.max(4,vw*0.08));"
-        "const c2=sampleX(vw*0.50);"
-        "const c3=sampleX(Math.min(vw-4,vw*0.92));"
+        "const sampleSide=(x,edge)=>{"
+        "const els=document.elementsFromPoint(x,Math.max(2,vh*0.5));"
+        "const ls=[];"
+        "for(const el of els){"
+        "if(el===document.documentElement||el===document.body)break;"
+        "const rect=el.getBoundingClientRect();"
+        "if(rect.height<vh*0.45)continue;"
+        "const ecs=getComputedStyle(el);"
+        "const c=parse(ecs.backgroundColor)||parseGrad(ecs.backgroundImage,edge);"
+        "if(!c)continue;"
+        "ls.push(c);"
+        "if(c[3]>=0.98)return [Math.round(c[0]),Math.round(c[1]),Math.round(c[2])];"
+        "}"
+        "return comp(ls,baseSide);"
+        "};"
         "const eq=(a,b)=>Math.abs(a[0]-b[0])+Math.abs(a[1]-b[1])+Math.abs(a[2]-b[2])<=12;"
-        "const rgb=eq(c1,c3)?c1:(eq(c1,c2)?c1:(eq(c2,c3)?c2:c1));"
-        "const packed=(rgb[0]*65536)+(rgb[1]*256)+rgb[2];"
-        "if(packed!==lastPacked){lastPacked=packed;moUnchanged=0;handler.postMessage(packed);}"
+        "const x1=Math.max(4,vw*0.08),x2=vw*0.50,x3=Math.min(vw-4,vw*0.92);"
+        "const t1=sampleH(x1,2,'top',baseTop,true);"
+        "const t2=sampleH(x2,2,'top',baseTop,true);"
+        "const t3=sampleH(x3,2,'top',baseTop,true);"
+        "const topRgb=eq(t1,t3)?t1:(eq(t1,t2)?t1:(eq(t2,t3)?t2:t1));"
+        "const yBot=Math.max(2,vh-2);"
+        "const b1=sampleH(x1,yBot,'bottom',baseBot,false);"
+        "const b2=sampleH(x2,yBot,'bottom',baseBot,false);"
+        "const b3=sampleH(x3,yBot,'bottom',baseBot,false);"
+        "const botRgb=eq(b1,b3)?b1:(eq(b1,b2)?b1:(eq(b2,b3)?b2:b1));"
+        "const sL=sampleSide(2,'left');"
+        "const sR=sampleSide(Math.max(2,vw-2),'right');"
+        "const sideRgb=eq(sL,sR)?sL:(eq(sL,baseSide)?sL:(eq(sR,baseSide)?sR:sL));"
+        "const isBlocked=(s)=>{"
+        "if(!s)return false;"
+        "const ob=s.overscrollBehaviorY||'';"
+        "const ta=s.touchAction||'';"
+        "return ob==='none'||ob==='contain'||ta==='none';"
+        "};"
+        "cachedYBlocked=(isBlocked(hcs)||isBlocked(bcs))?1:0;"
+        "const [atT,atB]=readScrollEdges();"
+        "lastTopRgb=topRgb;lastBotRgb=botRgb;lastSideRgb=sideRgb;"
+        "lastAtTop=atT;lastAtBottom=atB;"
+        "const changed=emit(topRgb,botRgb,sideRgb,atT,atB,cachedYBlocked);"
+        "if(changed){moUnchanged=0;}"
         "else if(fromMutation){moUnchanged++;if(moUnchanged>=3)moBackoffUntil=Date.now()+15000;}"
         "}catch(_){}"
         "};"
-        "let scrollTimer=0;"
-        "let timer=0;"
-        "let pendingFromMutation=false;"
         "const runSample=(fromMutation)=>{"
         "if(!document.hidden&&!raf){const fm=!!fromMutation;raf=requestAnimationFrame(()=>{raf=0;sample(fm);});}"
-        "};"
-        "const scheduleScroll=()=>{"
-        "if(document.hidden||scrollTimer)return;"
-        "scrollTimer=setTimeout(()=>{scrollTimer=0;runSample(false);},260);"
         "};"
         "const schedule=(delay,fromMutation)=>{"
         "if(document.hidden)return;"
@@ -4003,13 +4345,28 @@ register_top_bar_color_observer(OrionWebkitWebview* self)
         "const fm=pendingFromMutation;"
         "pendingFromMutation=false;"
         "runSample(fm);"
-        "},delay||260);"
+        "},delay||220);"
         "};"
-        "window.addEventListener('scroll',scheduleScroll,{passive:true,capture:true});"
-        "window.addEventListener('scrollend',()=>{if(scrollTimer){clearTimeout(scrollTimer);scrollTimer=0;}schedule(40,false);},{passive:true,capture:true});"
-        "window.addEventListener('resize',()=>schedule(260,false),{passive:true});"
+        "window.addEventListener('scroll',()=>{"
+        "if(document.hidden||!lastTopRgb)return;"
+        "const [atT,atB]=readScrollEdges();"
+        "if(atT!==lastAtTop||atB!==lastAtBottom){"
+        "lastAtTop=atT;lastAtBottom=atB;"
+        "emit(lastTopRgb,lastBotRgb,lastSideRgb,atT,atB,cachedYBlocked);"
+        "}"
+        "},{passive:true});"
+        "window.addEventListener('scrollend',()=>schedule(220,false),{passive:true,capture:true});"
+        "window.addEventListener('resize',()=>schedule(250,false),{passive:true});"
         "window.addEventListener('load',()=>{moUnchanged=0;schedule(120,false);},{passive:true});"
+        "window.addEventListener('pageshow',()=>{moUnchanged=0;schedule(60,false);},{passive:true});"
+        "document.addEventListener('DOMContentLoaded',()=>{moUnchanged=0;schedule(60,false);},{passive:true});"
         "document.addEventListener('visibilitychange',()=>{if(!document.hidden){moUnchanged=0;schedule(60,false);}});"
+        "if(window.matchMedia){"
+        "try{"
+        "const mq=window.matchMedia('(prefers-color-scheme: dark)');"
+        "if(mq.addEventListener)mq.addEventListener('change',()=>{moUnchanged=0;schedule(60,false);});"
+        "}catch(_){}"
+        "}"
         "if(typeof MutationObserver!=='undefined'){"
         "const mo=new MutationObserver(()=>{"
         "if(document.hidden)return;"
@@ -4020,7 +4377,7 @@ register_top_bar_color_observer(OrionWebkitWebview* self)
         "if(document.documentElement)mo.observe(document.documentElement,opts);"
         "if(document.body)mo.observe(document.body,opts);"
         "}"
-        "schedule(180,false);"
+        "schedule(120,false);"
         "})();";
 
     WebKitUserScript* script = webkit_user_script_new_for_world(
@@ -4035,15 +4392,31 @@ register_top_bar_color_observer(OrionWebkitWebview* self)
 }
 
 gboolean
-orion_webkit_webview_get_last_bar_background(OrionWebkitWebview* self, GdkRGBA* out_bg)
+orion_webkit_webview_get_last_edge_backgrounds(
+    OrionWebkitWebview* self,
+    GdkRGBA* out_top,
+    GdkRGBA* out_bottom,
+    GdkRGBA* out_side)
 {
-    if (!self || !ORION_IS_WEBKIT_WEBVIEW(self) || !self->cpp_data.has_last_bar_bg) {
+    if (!self || !ORION_IS_WEBKIT_WEBVIEW(self) || !self->cpp_data.has_last_edge_backgrounds) {
         return FALSE;
     }
-    if (out_bg) {
-        *out_bg = self->cpp_data.last_bar_bg;
+    if (out_top) {
+        *out_top = self->cpp_data.last_top_bg;
+    }
+    if (out_bottom) {
+        *out_bottom = self->cpp_data.last_bottom_bg;
+    }
+    if (out_side) {
+        *out_side = self->cpp_data.last_side_bg;
     }
     return TRUE;
+}
+
+gboolean
+orion_webkit_webview_get_last_bar_background(OrionWebkitWebview* self, GdkRGBA* out_bg)
+{
+    return orion_webkit_webview_get_last_edge_backgrounds(self, out_bg, nullptr, nullptr);
 }
 
 void
@@ -4073,67 +4446,10 @@ sync_webview_default_background_color(WebKitWebView* webview)
 }
 
 static void
-on_page_bg_probe_finished(GObject* source_object, GAsyncResult* res, gpointer /*user_data*/)
-{
-    GError* err = nullptr;
-    JSCValue* val = webkit_web_view_evaluate_javascript_finish(WEBKIT_WEB_VIEW(source_object), res, &err);
-    if (err) {
-        g_clear_error(&err);
-        return;
-    }
-    if (!val) return;
-    if (jsc_value_is_number(val)) {
-        double raw = jsc_value_to_double(val);
-        if (raw >= 0.0) {
-            uint32_t packed = static_cast<uint32_t>(raw);
-            if (packed & 1u) {
-                GdkRGBA bg{
-                    static_cast<float>((packed >> 8) & 0xFFu) / 255.0f,
-                    static_cast<float>((packed >> 16) & 0xFFu) / 255.0f,
-                    static_cast<float>((packed >> 24) & 0xFFu) / 255.0f,
-                    1.0f,
-                };
-                webkit_web_view_set_background_color(WEBKIT_WEB_VIEW(source_object), &bg);
-            }
-        }
-    }
-    g_object_unref(val);
-}
-
-static void
-sync_webview_page_background_color(WebKitWebView* webview)
-{
-    if (!webview) return;
-    static constexpr const char* kBgProbe =
-        "(()=>{"
-        "try{"
-        "const p=(n)=>{if(!n)return null;const s=getComputedStyle(n).backgroundColor||'';"
-        "const m=s.match(/rgba?\\((\\d+),\\s*(\\d+),\\s*(\\d+)(?:,\\s*([\\d.]+))?\\)/);"
-        "if(!m)return null;const a=m[4]!==undefined?parseFloat(m[4]):1;"
-        "return a>0.05?[+m[1],+m[2],+m[3]]:null;};"
-        "const pc=(n)=>{if(!n)return null;const s=getComputedStyle(n).color||'';"
-        "const m=s.match(/rgba?\\((\\d+),\\s*(\\d+),\\s*(\\d+)/);"
-        "return m?[+m[1],+m[2],+m[3]]:null;};"
-        "let c=p(document.body)||p(document.documentElement);"
-        "if(!c&&document.body){"
-        "const cs=(document.documentElement&&getComputedStyle(document.documentElement).colorScheme)||'';"
-        "const tc=pc(document.body);"
-        "const luma=tc?(0.2126*tc[0]+0.7152*tc[1]+0.0722*tc[2]):0;"
-        "c=((cs.includes('dark')&&!cs.includes('light'))||luma>130)?[18,18,20]:[255,255,255];"
-        "}"
-        "return c?(1+(c[0]*256)+(c[1]*65536)+(c[2]*16777216)):0;"
-        "}catch(_){return 0;}"
-        "})()";
-    webkit_web_view_evaluate_javascript(
-        webview, kBgProbe, -1, "orion-top-inset-world", nullptr, nullptr, on_page_bg_probe_finished, nullptr);
-}
-
-static void
 on_style_manager_dark_changed(AdwStyleManager* /*mgr*/, GParamSpec* /*pspec*/, gpointer user_data)
 {
     WebKitWebView* webview = WEBKIT_WEB_VIEW(user_data);
     sync_webview_default_background_color(webview);
-    sync_webview_page_background_color(webview);
 }
 
 static void
@@ -4278,11 +4594,6 @@ orion_webview_constructed(GObject* object)
         WEBKIT_WEB_VIEW(self), "notify::display-capture-state",
         G_CALLBACK(on_media_capture_state_changed), NULL);
 
-    GtkEventController* motion_controller = gtk_event_controller_motion_new();
-    g_signal_connect(motion_controller, "motion", G_CALLBACK(motion_cb), NULL);
-    // Takes ownership of the controller object
-    gtk_widget_add_controller(GTK_WIDGET(self), motion_controller);
-
     WebKitSettings* settings = webkit_web_view_get_settings(WEBKIT_WEB_VIEW(self));
 
     // Attempt to make camera/microphone access work
@@ -4379,6 +4690,10 @@ data_holder_notify(gpointer data)
     OrionWindow* win = ORION_WINDOW(gtk_widget_get_root(GTK_WIDGET(self)));
     if(!win) return;
 
+    // Eagerly warm the per-profile navigation policy settings cache so the first navigation
+    // resolves in O(1) without waiting on SQLite.
+    get_or_warm_profile_nav_settings(orion_window_get_profile_id(win));
+
     ProfileDataHolder* holder = orion_window_get_profile_data_holder(win);
 
     auto old_holder_strong = self->cpp_data.last_profile_data_holder.lock();
@@ -4455,8 +4770,6 @@ on_orion_webkit_webview_load_changed(WebKitWebView* webview, WebKitLoadEvent loa
                 self->cpp_data.last_committed_uri = uri;
             }
         }
-    } else if (load_event == WEBKIT_LOAD_FINISHED) {
-        sync_webview_page_background_color(webview);
     }
 }
 

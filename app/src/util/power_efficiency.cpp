@@ -786,15 +786,18 @@ boottime_us() noexcept
 }
 
 int
-compute_idle_tab_discard_minutes(const PowerState& state, bool high_memory_pressure) noexcept
+compute_idle_tab_discard_minutes(
+    const PowerState& state,
+    bool high_memory_pressure,
+    bool hidden_space) noexcept
 {
     if (state.is_aggressive()) {
-        return 5;
+        return hidden_space ? 2 : 5;
     }
     if (state.on_battery || high_memory_pressure) {
-        return 10;
+        return hidden_space ? 3 : 10;
     }
-    return 30;
+    return hidden_space ? 10 : 30;
 }
 
 } // namespace cirrus::power

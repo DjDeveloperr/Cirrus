@@ -54,10 +54,13 @@ void unsubscribe_resume(ListenerId id);
 int64_t boottime_us() noexcept;
 
 // Pure policy helper: compute background tab auto-suspend idle threshold (in minutes).
-// Returns:
-//   5 min when explicit Low Power Mode or OS Power Saver is active
-//  10 min when running on battery or under high system memory pressure
-//  30 min on AC power with healthy available memory
-int compute_idle_tab_discard_minutes(const PowerState& state, bool high_memory_pressure) noexcept;
+// Returns (visible space / hidden space):
+//   5 /  2 min when explicit Low Power Mode or OS Power Saver is active
+//  10 /  3 min when running on battery or under high system memory pressure
+//  30 / 10 min on AC power with healthy available memory
+int compute_idle_tab_discard_minutes(
+    const PowerState& state,
+    bool high_memory_pressure,
+    bool hidden_space = false) noexcept;
 
 } // namespace cirrus::power

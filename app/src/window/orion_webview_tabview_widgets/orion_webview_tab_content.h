@@ -91,7 +91,9 @@ void orion_webview_tab_content_evaluate_javascript(OrionWebviewTabContent* self,
 //returns whether value was modified or not
 void orion_webview_tab_content_set_is_suspended(OrionWebviewTabContent* content, bool is_suspended);
 
+void orion_webview_tab_content_flush_pending_persistence(OrionWebviewTabContent* content);
 void orion_webview_tab_content_suspend_webview(OrionWebviewTabContent* content);
+void orion_webview_tab_content_suspend_webview_idle(OrionWebviewTabContent* content);
 
 void orion_webview_tab_content_add_blocked_popup(OrionWebviewTabContent* content, const std::string& url);
 const std::vector<std::string>& orion_webview_tab_content_get_blocked_popup_urls(OrionWebviewTabContent* content);

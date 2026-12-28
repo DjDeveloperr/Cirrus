@@ -40,23 +40,59 @@ test_idle_tab_discard_policy()
     using cirrus::power::PowerState;
     using cirrus::power::compute_idle_tab_discard_minutes;
 
+    // Default (2-arg backwards-compatible) and explicit hidden_space = false:
     // AC power + healthy RAM -> 30 minutes
     CHECK(compute_idle_tab_discard_minutes(PowerState{false, false, false}, false) == 30);
+    CHECK(compute_idle_tab_discard_minutes(PowerState{false, false, false}, false, false) == 30);
 
     // AC power + high memory pressure -> 10 minutes
     CHECK(compute_idle_tab_discard_minutes(PowerState{false, false, false}, true) == 10);
+    CHECK(compute_idle_tab_discard_minutes(PowerState{false, false, false}, true, false) == 10);
 
     // Battery + healthy RAM -> 10 minutes
     CHECK(compute_idle_tab_discard_minutes(PowerState{true, false, false}, false) == 10);
+    CHECK(compute_idle_tab_discard_minutes(PowerState{true, false, false}, false, false) == 10);
+
+    // Battery + high memory pressure -> 10 minutes
+    CHECK(compute_idle_tab_discard_minutes(PowerState{true, false, false}, true, false) == 10);
 
     // OS Power Saver -> 5 minutes
     CHECK(compute_idle_tab_discard_minutes(PowerState{false, true, false}, false) == 5);
+    CHECK(compute_idle_tab_discard_minutes(PowerState{false, true, false}, false, false) == 5);
+    CHECK(compute_idle_tab_discard_minutes(PowerState{false, true, false}, true, false) == 5);
 
     // Explicit Low Power Mode -> 5 minutes
     CHECK(compute_idle_tab_discard_minutes(PowerState{false, false, true}, false) == 5);
+    CHECK(compute_idle_tab_discard_minutes(PowerState{false, false, true}, false, false) == 5);
+    CHECK(compute_idle_tab_discard_minutes(PowerState{false, false, true}, true, false) == 5);
 
-    // Battery + Low Power Mode + high pressure -> 5 minutes
+    // Battery + OS Power Saver + Low Power Mode + high pressure -> 5 minutes
     CHECK(compute_idle_tab_discard_minutes(PowerState{true, true, true}, true) == 5);
+    CHECK(compute_idle_tab_discard_minutes(PowerState{true, true, true}, true, false) == 5);
+
+    // Hidden space (hidden_space = true):
+    // AC power + healthy RAM -> 10 minutes
+    CHECK(compute_idle_tab_discard_minutes(PowerState{false, false, false}, false, true) == 10);
+
+    // AC power + high memory pressure -> 3 minutes
+    CHECK(compute_idle_tab_discard_minutes(PowerState{false, false, false}, true, true) == 3);
+
+    // Battery + healthy RAM -> 3 minutes
+    CHECK(compute_idle_tab_discard_minutes(PowerState{true, false, false}, false, true) == 3);
+
+    // Battery + high memory pressure -> 3 minutes
+    CHECK(compute_idle_tab_discard_minutes(PowerState{true, false, false}, true, true) == 3);
+
+    // OS Power Saver -> 2 minutes
+    CHECK(compute_idle_tab_discard_minutes(PowerState{false, true, false}, false, true) == 2);
+    CHECK(compute_idle_tab_discard_minutes(PowerState{false, true, false}, true, true) == 2);
+
+    // Explicit Low Power Mode -> 2 minutes
+    CHECK(compute_idle_tab_discard_minutes(PowerState{false, false, true}, false, true) == 2);
+    CHECK(compute_idle_tab_discard_minutes(PowerState{false, false, true}, true, true) == 2);
+
+    // Battery + OS Power Saver + Low Power Mode + high pressure -> 2 minutes
+    CHECK(compute_idle_tab_discard_minutes(PowerState{true, true, true}, true, true) == 2);
 }
 
 void

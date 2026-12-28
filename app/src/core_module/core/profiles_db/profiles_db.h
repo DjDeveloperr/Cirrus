@@ -264,6 +264,11 @@ public:
     Error delete_tab_back_forward_list_entries(
         DeleteTabBackForwardListEntriesQuery query, TabBackForwardListEntriesChange* change
     );
+    Error replace_tab_back_forward_list_entries(
+        TabId tab_id,
+        const std::vector<CreateTabBackForwardListEntryQuery>& entries,
+        TabBackForwardListEntriesChange* change = nullptr
+    );
 
     //-------------------------------------------------------------------------
     // Recently Closed Tabs

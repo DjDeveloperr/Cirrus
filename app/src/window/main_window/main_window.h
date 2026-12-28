@@ -185,4 +185,14 @@ const std::map<orion::WindowId, OrionWebviewTabView*>& main_window_get_tab_view_
 #if defined(ENABLE_WEBKIT) && ENABLE_WEBKIT
 WebKitUserScript* main_window_get_reader_template_script(MainWindow* self);
 void main_window_apply_webview_bar_background(MainWindow* self, WebKitWebView* webview, const GdkRGBA* bg);
+void main_window_apply_webview_edge_backgrounds(
+    MainWindow* self,
+    WebKitWebView* webview,
+    const GdkRGBA* top_bg,
+    const GdkRGBA* bottom_bg,
+    const GdkRGBA* side_bg,
+    gboolean has_edge_state,
+    gboolean at_top,
+    gboolean at_bottom,
+    gboolean y_blocked);
 #endif

@@ -3167,7 +3167,7 @@ apply_power_state_to_context(WebKitWebContext* context, const cirrus::power::Pow
     }
     webkit_web_context_set_cache_model(
         context,
-        state.is_aggressive()
+        state.should_save_power()
             ? WEBKIT_CACHE_MODEL_DOCUMENT_BROWSER
             : WEBKIT_CACHE_MODEL_WEB_BROWSER);
 }

@@ -413,6 +413,12 @@ public:
     // deletes entry with given start_webkit_index and all entries with higher start_webkit_index in the same tab_id
     void delete_tab_back_forward_list_entries(DeleteTabBackForwardListEntriesQuery query, Cb<Error> cb);
 
+    // Atomically replaces all back-forward list entries for tab_id in a single transaction
+    void replace_tab_back_forward_list_entries(
+        TabId tab_id,
+        std::vector<CreateTabBackForwardListEntryQuery> entries,
+        Cb<Error> cb = {});
+
     Observable<TabBackForwardListEntriesChange>&
     tab_back_forward_list_entries_change() const
     {

@@ -195,14 +195,33 @@ ProfilesDb::get_tab_index(WindowId window_id, double seq_num, int64_t* index)
 Error
 ProfilesDb::get_tabs(const std::vector<TabId>& ids, std::vector<TabDto>* tabs)
 {
+    if (ids.empty()) {
+        SUCCEED();
+    }
+
     auto args = to_db_variant_vector(ids);
+    const std::string tab_columns = Db::join_strings(get_tab_columns(), ", ");
+    // Compute each tab's 0-based index within its window via RANK() - 1 in a single SQL query,
+    // matching get_tab_index()'s `COUNT(*) WHERE window_id = ? AND seq_num < ?` without N+1 queries.
     std::string sql = std::format(R"(
-        SELECT {}
-        FROM tabs
-        WHERE id IN ({})
+        WITH requested_tabs AS (
+            SELECT id, window_id
+            FROM tabs
+            WHERE id IN ({})
+        ),
+        indexed_tabs AS (
+            SELECT {},
+                   RANK() OVER (PARTITION BY window_id ORDER BY seq_num) - 1 AS tab_index
+            FROM tabs
+            WHERE window_id IN (SELECT DISTINCT window_id FROM requested_tabs)
+        )
+        SELECT {}, tab_index
+        FROM indexed_tabs
+        WHERE id IN (SELECT id FROM requested_tabs)
         ORDER BY window_id, seq_num;
-    )", Db::join_strings(get_tab_columns(), ", "),
-        Db::make_placeholders(ids.size())
+    )", Db::make_placeholders(ids.size()),
+        tab_columns,
+        tab_columns
     );
 
     DbStmt stmt;
@@ -211,11 +230,9 @@ ProfilesDb::get_tabs(const std::vector<TabId>& ids, std::vector<TabDto>* tabs)
     while (stmt.next()) {
         auto tab = TabDto{};
         load_tab_from_stmt(stmt, &tab);
-        int64_t tab_index = 0;
-        VERIFY(get_tab_index(tab.window_id, tab.seq_num, &tab_index));
-        tab.index = tab_index;
+        tab.index = stmt.integer("tab_index");
 
-        tabs->emplace_back(tab);
+        tabs->emplace_back(std::move(tab));
     }
     VERIFY(stmt.error());
     SUCCEED();

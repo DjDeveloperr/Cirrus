@@ -509,12 +509,13 @@ orion_app_get_reader_mode_font_style_sheet()
         std::string data = "";
 
         GBytes* bytes = g_resources_lookup_data(GRESOURCE_PREFIX "/css/reader_mode_fonts.css", G_RESOURCE_LOOKUP_FLAGS_NONE, &err);
+        defer([bytes]{ if (bytes) g_bytes_unref(bytes); });
         if(err)
         {
             orion::log_error("%s", err->message);
             g_error_free(err);
         }
-        else
+        else if(bytes)
         {
             gsize len = 0;
             const char* bytes_data = static_cast<const char*>(g_bytes_get_data(bytes, &len));

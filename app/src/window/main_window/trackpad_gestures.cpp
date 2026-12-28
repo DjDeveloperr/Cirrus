@@ -392,12 +392,6 @@ void TrackpadGestures::dispose()
         g_clear_object(&m_probe_cancellable);
     }
 
-    if (m_bar_color_cancellable) {
-        g_cancellable_cancel(m_bar_color_cancellable);
-        g_clear_object(&m_bar_color_cancellable);
-    }
-    clear_bar_color_retry_timer();
-
     if (m_window_active_handler_id != 0 && m_widgets.window &&
         g_signal_handler_is_connected(m_widgets.window, m_window_active_handler_id)) {
         g_signal_handler_disconnect(m_widgets.window, m_window_active_handler_id);
@@ -416,19 +410,12 @@ void TrackpadGestures::dispose()
     reset_rubberband_immediately();
     if (m_widgets.liquid_glass_view) {
         orion_liquid_glass_view_set_pinch_scale(m_widgets.liquid_glass_view, 1.0);
-        orion_liquid_glass_view_set_overscroll_background(m_widgets.liquid_glass_view, nullptr);
+        orion_liquid_glass_view_set_overscroll_edge_backgrounds(
+            m_widgets.liquid_glass_view, nullptr, nullptr, nullptr);
         orion_liquid_glass_view_set_bar_background(m_widgets.liquid_glass_view, nullptr);
     }
     g_weak_ref_clear(&m_observed_webview_ref);
     g_weak_ref_clear(&m_pinch_target_page_ref);
-}
-
-void TrackpadGestures::clear_bar_color_retry_timer()
-{
-    if (m_bar_color_retry_timer_id) {
-        g_source_remove(m_bar_color_retry_timer_id);
-        m_bar_color_retry_timer_id = 0;
-    }
 }
 
 void TrackpadGestures::disconnect_observed_webview()
@@ -441,16 +428,56 @@ void TrackpadGestures::disconnect_observed_webview()
         if (m_observed_load_changed_id && g_signal_handler_is_connected(obj, m_observed_load_changed_id)) {
             g_signal_handler_disconnect(obj, m_observed_load_changed_id);
         }
-        if (m_observed_uri_notify_id && g_signal_handler_is_connected(obj, m_observed_uri_notify_id)) {
-            g_signal_handler_disconnect(obj, m_observed_uri_notify_id);
-        }
         g_object_unref(obj);
     }
     m_observed_mag_handler_id = 0;
     m_observed_load_changed_id = 0;
-    m_observed_uri_notify_id = 0;
+    m_passive_edge_valid = false;
+    m_passive_at_top = false;
+    m_passive_at_bottom = false;
+    m_passive_y_blocked = false;
     g_weak_ref_set(&m_observed_webview_ref, nullptr);
 }
+
+#if defined(ENABLE_WEBKIT) && ENABLE_WEBKIT
+void TrackpadGestures::update_passive_edge_state(
+    WebKitWebView* webview, bool at_top, bool at_bottom, bool y_blocked)
+{
+    if (m_disposed || !webview) return;
+
+    GObject* observed = G_OBJECT(g_weak_ref_get(&m_observed_webview_ref));
+    if (observed != G_OBJECT(webview)) {
+        if (observed) g_object_unref(observed);
+        sync_active_webview();
+        observed = G_OBJECT(g_weak_ref_get(&m_observed_webview_ref));
+        if (observed != G_OBJECT(webview)) {
+            if (observed) g_object_unref(observed);
+            return;
+        }
+    }
+    if (observed) g_object_unref(observed);
+
+    const bool hit_top_now = at_top && (!m_passive_edge_valid || !m_passive_at_top);
+    const bool hit_bottom_now = at_bottom && (!m_passive_edge_valid || !m_passive_at_bottom);
+    m_passive_edge_valid = true;
+    m_passive_at_top = at_top;
+    m_passive_at_bottom = at_bottom;
+    m_passive_y_blocked = y_blocked;
+
+    // Keep live deceleration edge-impact bounce responsive when scrolling hits an edge
+    // right before fingers lift.
+    if (hit_top_now && !y_blocked) {
+        m_probe_can_scroll_up = false;
+        m_probe_overscroll_y_blocked = false;
+        m_probe_ready = true;
+    }
+    if (hit_bottom_now && !y_blocked) {
+        m_probe_can_scroll_down = false;
+        m_probe_overscroll_y_blocked = false;
+        m_probe_ready = true;
+    }
+}
+#endif
 
 void TrackpadGestures::sync_active_webview()
 {
@@ -467,32 +494,17 @@ void TrackpadGestures::sync_active_webview()
     if (prev_obj == G_OBJECT(target_wv)) {
         if (prev_obj) {
             g_object_unref(prev_obj);
-        } else {
-            ++m_bar_color_generation;
-            if (m_bar_color_cancellable) {
-                g_cancellable_cancel(m_bar_color_cancellable);
-                g_clear_object(&m_bar_color_cancellable);
-            }
-            clear_bar_color_retry_timer();
-            if (m_widgets.liquid_glass_view) {
-                orion_liquid_glass_view_set_bar_background(m_widgets.liquid_glass_view, nullptr);
-            }
+        } else if (m_widgets.liquid_glass_view) {
+            orion_liquid_glass_view_set_bar_background(m_widgets.liquid_glass_view, nullptr);
+            orion_liquid_glass_view_set_overscroll_edge_backgrounds(
+                m_widgets.liquid_glass_view, nullptr, nullptr, nullptr);
         }
         return;
     }
     if (prev_obj) g_object_unref(prev_obj);
 
     disconnect_observed_webview();
-    ++m_bar_color_generation;
-    if (m_bar_color_cancellable) {
-        g_cancellable_cancel(m_bar_color_cancellable);
-        g_clear_object(&m_bar_color_cancellable);
-    }
-    clear_bar_color_retry_timer();
     reset_rubberband_immediately();
-    if (m_widgets.liquid_glass_view) {
-        orion_liquid_glass_view_set_overscroll_background(m_widgets.liquid_glass_view, nullptr);
-    }
 
     if (target_wv) {
         g_weak_ref_set(&m_observed_webview_ref, target_wv);
@@ -510,34 +522,26 @@ void TrackpadGestures::sync_active_webview()
             G_CALLBACK(on_webview_load_changed),
             this
         );
-        m_observed_uri_notify_id = g_signal_connect(
-            target_wv,
-            "notify::uri",
-            G_CALLBACK(on_webview_uri_notify),
-            this
-        );
-        GdkRGBA cached_bg{};
-        if (m_widgets.liquid_glass_view &&
-            ORION_IS_WEBKIT_WEBVIEW(target_wv) &&
-            orion_webkit_webview_get_last_bar_background(ORION_WEBKIT_WEBVIEW(target_wv), &cached_bg)) {
-            orion_liquid_glass_view_set_bar_background(m_widgets.liquid_glass_view, &cached_bg);
-            orion_liquid_glass_view_set_overscroll_background(m_widgets.liquid_glass_view, &cached_bg);
+        if (m_widgets.liquid_glass_view) {
+            GdkRGBA top_bg{}, bottom_bg{}, side_bg{};
+            if (ORION_IS_WEBKIT_WEBVIEW(target_wv) &&
+                orion_webkit_webview_get_last_edge_backgrounds(
+                    ORION_WEBKIT_WEBVIEW(target_wv), &top_bg, &bottom_bg, &side_bg)) {
+                orion_liquid_glass_view_set_bar_background(m_widgets.liquid_glass_view, &top_bg);
+                orion_liquid_glass_view_set_overscroll_edge_backgrounds(
+                    m_widgets.liquid_glass_view, &top_bg, &bottom_bg, &side_bg);
+            } else {
+                orion_liquid_glass_view_set_bar_background(m_widgets.liquid_glass_view, nullptr);
+                orion_liquid_glass_view_set_overscroll_edge_backgrounds(
+                    m_widgets.liquid_glass_view, nullptr, nullptr, nullptr);
+            }
         }
-        probe_page_top_bar_color(false);
     } else if (m_widgets.liquid_glass_view) {
         orion_liquid_glass_view_set_bar_background(m_widgets.liquid_glass_view, nullptr);
+        orion_liquid_glass_view_set_overscroll_edge_backgrounds(
+            m_widgets.liquid_glass_view, nullptr, nullptr, nullptr);
     }
 #endif
-}
-
-gboolean TrackpadGestures::on_bar_color_retry_timeout(gpointer user_data)
-{
-    auto* self = static_cast<TrackpadGestures*>(user_data);
-    self->m_bar_color_retry_timer_id = 0;
-    if (!self->m_disposed) {
-        self->probe_page_top_bar_color(false);
-    }
-    return G_SOURCE_REMOVE;
 }
 
 void TrackpadGestures::on_window_active_notify(GObject* obj, GParamSpec* /*pspec*/, gpointer user_data)
@@ -546,9 +550,6 @@ void TrackpadGestures::on_window_active_notify(GObject* obj, GParamSpec* /*pspec
     if (self->m_disposed || !obj || !GTK_IS_WINDOW(obj)) return;
     if (self->m_widgets.liquid_glass_view) {
         gtk_widget_queue_draw(GTK_WIDGET(self->m_widgets.liquid_glass_view));
-    }
-    if (gtk_window_is_active(GTK_WINDOW(obj))) {
-        self->probe_page_top_bar_color(false);
     }
 }
 
@@ -559,175 +560,19 @@ void TrackpadGestures::on_style_dark_notify(GObject* /*obj*/, GParamSpec* /*pspe
     if (self->m_widgets.liquid_glass_view) {
         gtk_widget_queue_draw(GTK_WIDGET(self->m_widgets.liquid_glass_view));
     }
-    self->probe_page_top_bar_color(true);
-}
-
-void TrackpadGestures::probe_page_top_bar_color(bool schedule_followup)
-{
-    if (m_disposed || !m_widgets.window || !m_widgets.liquid_glass_view) return;
-
-    ++m_bar_color_generation;
-    if (m_bar_color_cancellable) {
-        g_cancellable_cancel(m_bar_color_cancellable);
-        g_clear_object(&m_bar_color_cancellable);
-    }
-
-    if (schedule_followup) {
-        clear_bar_color_retry_timer();
-        m_bar_color_retry_timer_id = g_timeout_add(240, on_bar_color_retry_timeout, this);
-    }
-
-    OrionWebviewTabContent* content = main_window_get_current_tab_content(m_widgets.window);
-    if (!content || orion_webview_tab_content_is_on_custom_widget(content)) {
-        orion_liquid_glass_view_set_bar_background(m_widgets.liquid_glass_view, nullptr);
-        return;
-    }
-
-#if defined(ENABLE_WEBKIT) && ENABLE_WEBKIT
-    WebKitWebView* wv = orion_webview_tab_content_get_displayed_webview(content);
-    if (!wv) {
-        orion_liquid_glass_view_set_bar_background(m_widgets.liquid_glass_view, nullptr);
-        return;
-    }
-
-    static const char* kTopBarColorScript =
-        "(()=>{"
-        "try{"
-        "if(!document.URL||document.URL==='about:blank')return -1;"
-        "const vw=window.innerWidth||0;"
-        "if(vw<20)return -1;"
-        "const parse=(s)=>{"
-        "if(!s||s==='transparent')return null;"
-        "const m=s.match(/rgba?\\((\\d+),\\s*(\\d+),\\s*(\\d+)(?:,\\s*([\\d.]+))?\\)/);"
-        "if(!m)return null;"
-        "const a=m[4]!==undefined?parseFloat(m[4]):1;"
-        "return a>0.02?[+m[1],+m[2],+m[3],a]:null;"
-        "};"
-        "const comp=(layers,base)=>{"
-        "let r=base[0],g=base[1],b=base[2];"
-        "for(let i=layers.length-1;i>=0;i--){"
-        "const l=layers[i];"
-        "r=l[0]*l[3]+r*(1-l[3]);"
-        "g=l[1]*l[3]+g*(1-l[3]);"
-        "b=l[2]*l[3]+b*(1-l[3]);"
-        "}"
-        "return [Math.round(r),Math.round(g),Math.round(b)];"
-        "};"
-        "const hcs=document.documentElement?getComputedStyle(document.documentElement):null;"
-        "const bcs=document.body?getComputedStyle(document.body):null;"
-        "const hb=parse(hcs&&hcs.backgroundColor);"
-        "const bb=parse(bcs&&bcs.backgroundColor);"
-        "if(!hb&&!bb&&document.readyState==='loading')return -1;"
-        "const cs=(hcs&&hcs.colorScheme)||'';"
-        "const tc=parse(bcs&&bcs.color);"
-        "const tluma=tc?(0.2126*tc[0]+0.7152*tc[1]+0.0722*tc[2]):0;"
-        "const fb=((cs.includes('dark')&&!cs.includes('light'))||tluma>130)?[18,18,20]:[255,255,255];"
-        "const bl=[];if(bb)bl.push(bb);if(hb)bl.push(hb);"
-        "const base=comp(bl,fb);"
-        "const sampleX=(x)=>{"
-        "const els=document.elementsFromPoint(x,2);"
-        "const ls=[];"
-        "for(const el of els){"
-        "if(el===document.documentElement||el===document.body)break;"
-        "const rect=el.getBoundingClientRect();"
-        "if(rect.width<vw*0.45)continue;"
-        "const c=parse(getComputedStyle(el).backgroundColor);"
-        "if(!c)continue;"
-        "ls.push(c);"
-        "if(c[3]>=0.98)return [Math.round(c[0]),Math.round(c[1]),Math.round(c[2])];"
-        "}"
-        "return comp(ls,base);"
-        "};"
-        "const c1=sampleX(Math.max(4,vw*0.08));"
-        "const c2=sampleX(vw*0.50);"
-        "const c3=sampleX(Math.min(vw-4,vw*0.92));"
-        "const eq=(a,b)=>Math.abs(a[0]-b[0])+Math.abs(a[1]-b[1])+Math.abs(a[2]-b[2])<=12;"
-        "const rgb=eq(c1,c3)?c1:(eq(c1,c2)?c1:(eq(c2,c3)?c2:c1));"
-        "return (rgb[0]*65536)+(rgb[1]*256)+rgb[2];"
-        "}catch(_){return -1;}"
-        "})()";
-
-    m_bar_color_cancellable = g_cancellable_new();
-    auto* ctx = new ProbeContext{
-        .alive = m_alive,
-        .self = this,
-        .generation = m_bar_color_generation,
-    };
-
-    webkit_web_view_evaluate_javascript(
-        wv,
-        kTopBarColorScript,
-        -1,
-        kGestureProbeWorld,
-        nullptr,
-        m_bar_color_cancellable,
-        on_bar_color_probe_finished,
-        ctx
-    );
-#endif
 }
 
 #if defined(ENABLE_WEBKIT) && ENABLE_WEBKIT
-void TrackpadGestures::on_bar_color_probe_finished(
-    GObject* source_object, GAsyncResult* res, gpointer user_data)
-{
-    std::unique_ptr<ProbeContext> ctx(static_cast<ProbeContext*>(user_data));
-
-    GError* error = nullptr;
-    JSCValue* value = webkit_web_view_evaluate_javascript_finish(
-        WEBKIT_WEB_VIEW(source_object), res, &error);
-
-    int64_t packed = -1;
-    if (error) {
-        g_clear_error(&error);
-    } else if (value) {
-        if (jsc_value_is_number(value)) {
-            packed = static_cast<int64_t>(std::llround(jsc_value_to_double(value)));
-        }
-        g_object_unref(value);
-    }
-
-    auto alive = ctx->alive.lock();
-    if (!alive) return;
-
-    TrackpadGestures* self = ctx->self;
-    if (self->m_disposed || ctx->generation != self->m_bar_color_generation) return;
-    if (!self->m_widgets.liquid_glass_view || !self->m_widgets.window || packed < 0) return;
-
-    OrionWebviewTabContent* active_content = main_window_get_current_tab_content(self->m_widgets.window);
-    if (!active_content ||
-        orion_webview_tab_content_is_on_custom_widget(active_content) ||
-        orion_webview_tab_content_get_displayed_webview(active_content) != WEBKIT_WEB_VIEW(source_object)) {
-        return;
-    }
-
-    GdkRGBA bg{
-        static_cast<float>((packed >> 16) & 0xFF) / 255.0f,
-        static_cast<float>((packed >> 8) & 0xFF) / 255.0f,
-        static_cast<float>(packed & 0xFF) / 255.0f,
-        1.0f,
-    };
-    orion_liquid_glass_view_set_bar_background(self->m_widgets.liquid_glass_view, &bg);
-    orion_liquid_glass_view_set_overscroll_background(self->m_widgets.liquid_glass_view, &bg);
-}
-
 void TrackpadGestures::on_webview_load_changed(GObject* /*obj*/, int load_event, gpointer user_data)
 {
     auto* self = static_cast<TrackpadGestures*>(user_data);
     if (self->m_disposed) return;
-    if (load_event == WEBKIT_LOAD_FINISHED) {
-        self->probe_page_top_bar_color(true);
+    if (load_event == WEBKIT_LOAD_STARTED || load_event == WEBKIT_LOAD_COMMITTED) {
+        self->m_passive_edge_valid = false;
+        self->m_passive_at_top = false;
+        self->m_passive_at_bottom = false;
+        self->m_passive_y_blocked = false;
     }
-}
-
-void TrackpadGestures::on_webview_uri_notify(GObject* obj, GParamSpec* /*pspec*/, gpointer user_data)
-{
-    auto* self = static_cast<TrackpadGestures*>(user_data);
-    if (self->m_disposed) return;
-    if (obj && WEBKIT_IS_WEB_VIEW(obj) && webkit_web_view_is_loading(WEBKIT_WEB_VIEW(obj))) {
-        return;
-    }
-    self->probe_page_top_bar_color(true);
 }
 #endif
 
@@ -904,6 +749,7 @@ void TrackpadGestures::begin_scroll_gesture(double widget_x, double widget_y, bo
     sync_active_webview();
 
     // If the user catches a rubberband spring mid-bounce, seamlessly hand control back to fingers
+    m_rubber_speculative = false;
     if (m_rubber_tick_id != 0 && std::abs(m_rubber_y) > kRubberSettleEpsPx) {
         stop_rubber_spring();
         m_rubber_active = true;
@@ -946,7 +792,24 @@ void TrackpadGestures::begin_scroll_gesture(double widget_x, double widget_y, bo
 
     double px = has_pos ? widget_x : (m_widgets.page_tabview_box ? gtk_widget_get_width(m_widgets.page_tabview_box) * 0.5 : 0.0);
     double py = has_pos ? widget_y : (m_widgets.page_tabview_box ? gtk_widget_get_height(m_widgets.page_tabview_box) * 0.5 : 0.0);
-    start_scroll_edge_probe(px, py, true);
+
+    // Seed vertical edge state immediately from the warm passive page observer so Frame 1
+    // of a pull-down at scrollTop==0 or pull-up at bottom engages rubberband with 0ms latency,
+    // while the cursor-targeted probe still verifies nested scrollers & horizontal scrollability.
+    m_horiz_probe_ready = false;
+    const bool seeded_from_passive =
+        !orion_webview_tab_content_is_on_custom_widget(content) && m_passive_edge_valid;
+    if (seeded_from_passive) {
+        m_probe_can_scroll_up = !m_passive_at_top;
+        m_probe_can_scroll_down = !m_passive_at_bottom;
+        m_probe_overscroll_y_blocked = m_passive_y_blocked;
+        m_probe_can_scroll_left = false;
+        m_probe_can_scroll_right = false;
+        m_probe_overscroll_blocked = false;
+        m_probe_ready = true;
+    }
+
+    start_scroll_edge_probe(px, py, !seeded_from_passive);
     arm_inactivity_timer();
 }
 
@@ -956,6 +819,7 @@ void TrackpadGestures::start_scroll_edge_probe(double widget_x, double widget_y,
     m_last_probe_us = g_get_monotonic_time();
     if (reset_ready) {
         m_probe_ready = false;
+        m_horiz_probe_ready = false;
         m_probe_can_scroll_left = false;
         m_probe_can_scroll_right = false;
         m_probe_overscroll_blocked = false;
@@ -973,6 +837,7 @@ void TrackpadGestures::start_scroll_edge_probe(double widget_x, double widget_y,
     OrionWebviewTabContent* content = main_window_get_current_tab_content(m_widgets.window);
     if (!content) {
         m_probe_ready = true;
+        m_horiz_probe_ready = true;
         m_probe_overscroll_y_blocked = true;
         return;
     }
@@ -981,6 +846,7 @@ void TrackpadGestures::start_scroll_edge_probe(double widget_x, double widget_y,
     // let GTK handle their vertical scroll container directly.
     if (orion_webview_tab_content_is_on_custom_widget(content)) {
         m_probe_ready = true;
+        m_horiz_probe_ready = true;
         m_probe_can_scroll_left = false;
         m_probe_can_scroll_right = false;
         m_probe_overscroll_blocked = false;
@@ -992,6 +858,7 @@ void TrackpadGestures::start_scroll_edge_probe(double widget_x, double widget_y,
     WebKitWebView* wv = orion_webview_tab_content_get_displayed_webview(content);
     if (!wv) {
         m_probe_ready = true;
+        m_horiz_probe_ready = true;
         m_probe_overscroll_y_blocked = true;
         return;
     }
@@ -1095,6 +962,7 @@ void TrackpadGestures::start_scroll_edge_probe(double widget_x, double widget_y,
     );
 #else
     m_probe_ready = true;
+    m_horiz_probe_ready = true;
     m_probe_overscroll_y_blocked = true;
 #endif
 }
@@ -1140,16 +1008,24 @@ void TrackpadGestures::on_scroll_edge_probe_finished(
         self->m_probe_can_scroll_down = (mask & 16) != 0;
         self->m_probe_overscroll_y_blocked = (mask & 32) != 0;
         if ((mask & 64) != 0) {
-            GdkRGBA bg{
+            GdkRGBA fallback_bg{
                 static_cast<float>((packed >> 8) & 0xFFu) / 255.0f,
                 static_cast<float>((packed >> 16) & 0xFFu) / 255.0f,
                 static_cast<float>((packed >> 24) & 0xFFu) / 255.0f,
                 1.0f,
             };
-            if (self->m_widgets.liquid_glass_view) {
-                orion_liquid_glass_view_set_overscroll_background(self->m_widgets.liquid_glass_view, &bg);
+            GdkRGBA edge_t{}, edge_b{}, edge_s{};
+            const bool have_cached_edges =
+                ORION_IS_WEBKIT_WEBVIEW(source_object) &&
+                orion_webkit_webview_get_last_edge_backgrounds(
+                    ORION_WEBKIT_WEBVIEW(source_object), &edge_t, &edge_b, &edge_s);
+            if (!have_cached_edges) {
+                if (self->m_widgets.liquid_glass_view) {
+                    orion_liquid_glass_view_set_overscroll_background(
+                        self->m_widgets.liquid_glass_view, &fallback_bg);
+                }
+                webkit_web_view_set_background_color(WEBKIT_WEB_VIEW(source_object), &fallback_bg);
             }
-            webkit_web_view_set_background_color(WEBKIT_WEB_VIEW(source_object), &bg);
         }
     } else {
         // On a freshly loading/error page where JS cannot run, allow safe edge navigation
@@ -1162,6 +1038,28 @@ void TrackpadGestures::on_scroll_edge_probe_finished(
         self->m_probe_overscroll_y_blocked = true;
     }
     self->m_probe_ready = true;
+    self->m_horiz_probe_ready = true;
+
+    // If we speculatively entered vertical rubberband from passive document edge state
+    // and the cursor-targeted probe discovers a nested scrollable container (or y_blocked),
+    // smoothly release rubberband so the nested scroller works cleanly.
+    if (self->m_rubber_active && self->m_rubber_speculative) {
+        const bool invalid_top = (self->m_rubber_edge_sign > 0 && self->m_probe_can_scroll_up);
+        const bool invalid_bottom = (self->m_rubber_edge_sign < 0 && self->m_probe_can_scroll_down);
+        self->m_rubber_speculative = false;
+        if (self->m_probe_overscroll_y_blocked || invalid_top || invalid_bottom) {
+            self->m_rubber_active = false;
+            self->m_rubber_edge_sign = 0;
+            self->m_rubber_raw_y = 0.0;
+            self->hide_pull_refresh_pill();
+            if (std::abs(self->m_rubber_y) > 2.0) {
+                self->start_rubber_spring(0.0);
+            } else {
+                self->reset_rubberband_immediately();
+            }
+        }
+    }
+
     // If the user is already actively swiping horizontally while we were waiting
     // on the WebProcess JS probe, immediately engage the edge swipe pill now!
     if (self->m_swipe_state == SwipeState::Probing) {
@@ -1182,7 +1080,7 @@ bool TrackpadGestures::try_enter_horizontal_swipe()
         return false;
     }
 
-    if (!m_probe_ready) {
+    if (!m_horiz_probe_ready) {
         gint64 elapsed = g_get_monotonic_time() - m_gesture_start_us;
         if (elapsed < kSwipeProbeFailOpenUs) {
             return false;
@@ -1191,7 +1089,7 @@ bool TrackpadGestures::try_enter_horizontal_swipe()
         m_probe_can_scroll_left = false;
         m_probe_can_scroll_right = false;
         m_probe_overscroll_blocked = false;
-        m_probe_ready = true;
+        m_horiz_probe_ready = true;
     }
 
     if (m_probe_overscroll_blocked) {
@@ -1354,6 +1252,7 @@ void TrackpadGestures::reset_rubberband_immediately()
 {
     stop_rubber_spring();
     m_rubber_active = false;
+    m_rubber_speculative = false;
     m_rubber_edge_sign = 0;
     m_rubber_raw_y = 0.0;
     m_rubber_vel_y = 0.0;
@@ -1490,6 +1389,7 @@ bool TrackpadGestures::handle_vertical_rubberband(double dx, double dy)
         if (!m_probe_can_scroll_up) {
             stop_rubber_spring();
             m_rubber_active = true;
+            m_rubber_speculative = m_probe_in_flight;
             m_rubber_edge_sign = 1;
             m_rubber_raw_y = -dy;
             apply_rubber_offset(compute_apple_rubberband(m_rubber_raw_y, viewport_height()));
@@ -1510,6 +1410,7 @@ bool TrackpadGestures::handle_vertical_rubberband(double dx, double dy)
         if (!m_probe_can_scroll_down) {
             stop_rubber_spring();
             m_rubber_active = true;
+            m_rubber_speculative = m_probe_in_flight;
             m_rubber_edge_sign = -1;
             m_rubber_raw_y = -dy;
             apply_rubber_offset(compute_apple_rubberband(m_rubber_raw_y, viewport_height()));
@@ -1716,6 +1617,7 @@ void TrackpadGestures::finish_scroll_gesture()
 
     if (was_rubber || (std::abs(m_rubber_y) > kRubberSettleEpsPx && m_rubber_tick_id == 0)) {
         m_rubber_active = false;
+        m_rubber_speculative = false;
         m_rubber_edge_sign = 0;
         m_rubber_raw_y = 0.0;
         double release_v = std::clamp(m_last_scroll_vel_y * 0.25, -1400.0, 1400.0);
@@ -1737,13 +1639,13 @@ void TrackpadGestures::finish_scroll_gesture()
         double abs_dy = std::abs(accum_dy);
         if (abs_dx >= (kSwipeDeadzonePx + kSwipeCommitThresholdPx) &&
             abs_dx >= kSwipeHorizontalRatio * abs_dy &&
-            (!m_probe_ready || !m_probe_overscroll_blocked)) {
+            (!m_horiz_probe_ready || !m_probe_overscroll_blocked)) {
             OrionWebviewTabView* tab_view = main_window_get_webview_tab_view(m_widgets.window);
             if (tab_view) {
-                if (accum_dx < 0.0 && (!m_probe_ready || !m_probe_can_scroll_left) &&
+                if (accum_dx < 0.0 && (!m_horiz_probe_ready || !m_probe_can_scroll_left) &&
                     orion_webview_tab_view_can_go_back(tab_view)) {
                     orion_webview_tab_view_go_back(tab_view);
-                } else if (accum_dx > 0.0 && (!m_probe_ready || !m_probe_can_scroll_right) &&
+                } else if (accum_dx > 0.0 && (!m_horiz_probe_ready || !m_probe_can_scroll_right) &&
                            orion_webview_tab_view_can_go_forward(tab_view)) {
                     orion_webview_tab_view_go_forward(tab_view);
                 }
@@ -1753,9 +1655,6 @@ void TrackpadGestures::finish_scroll_gesture()
     }
 
     if (state != SwipeState::SwipingBack && state != SwipeState::SwipingForward) {
-        // Refresh seamless titlebar tint after scrolling settles (e.g. scrolling past a site's
-        // darker top navbar onto its sticky header or main canvas).
-        probe_page_top_bar_color(false);
         return;
     }
 

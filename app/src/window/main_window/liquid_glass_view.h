@@ -27,6 +27,14 @@ double orion_liquid_glass_view_get_overscroll_offset_y(OrionLiquidGlassView* sel
 // Sets the seamless page background color shown behind rubberband overscroll (pass NULL for theme default).
 void orion_liquid_glass_view_set_overscroll_background(OrionLiquidGlassView* self, const GdkRGBA* color);
 
+// Sets independent seamless page edge background colors shown behind rubberband overscroll
+// (top pull-down, bottom pull-up, left/right side-swipe; pass NULL to fall back to theme/top default).
+void orion_liquid_glass_view_set_overscroll_edge_backgrounds(
+    OrionLiquidGlassView* self,
+    const GdkRGBA* top_color,
+    const GdkRGBA* bottom_color,
+    const GdkRGBA* side_color);
+
 // Sets the seamless page top-edge background color painted behind the titlebar strip
 // (pass NULL for theme default — deep black in dark mode, crisp white in light mode).
 void orion_liquid_glass_view_set_bar_background(OrionLiquidGlassView* self, const GdkRGBA* color);

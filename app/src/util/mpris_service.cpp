@@ -1,17 +1,18 @@
 #include "util/mpris_service.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <format>
 #include <memory>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <gio/gio.h>
 #include <rfl/json.hpp>
 
-#include <common/src/defer.h>
 #include <common/src/log.h>
 
 #include "app.h"
@@ -26,9 +27,153 @@ namespace {
 
 constexpr const char* k_mpris_bus_name = "org.mpris.MediaPlayer2.cirrus";
 constexpr const char* k_mpris_object_path = "/org/mpris/MediaPlayer2";
-constexpr const char* k_mpris_root_iface = "org.mpris.MediaPlayer2";
 constexpr const char* k_mpris_player_iface = "org.mpris.MediaPlayer2.Player";
 constexpr const char* k_track_id_path = "/org/mpris/MediaPlayer2/cirrus/track/active";
+
+#if defined(ENABLE_WEBKIT) && ENABLE_WEBKIT
+constexpr const char* k_mpris_handler_name = "cirrusMprisState";
+constexpr const char* k_mpris_script_world = "cirrus-mpris";
+constexpr const char* k_mpris_signal_name = "script-message-received::cirrusMprisState";
+
+// Passive capture-phase listener installed once per document in an isolated script world.
+// Posts compact JSON on media state transitions only — zero periodic polling timers.
+constexpr const char* k_mpris_observer_js = R"JS(
+(() => {
+    if (window.__cirrusMprisInstalled) {
+        if (typeof window.__cirrusMprisPush === 'function') {
+            window.__cirrusMprisPush(false, true);
+        }
+        return;
+    }
+    window.__cirrusMprisInstalled = true;
+
+    const handler = window.webkit &&
+        window.webkit.messageHandlers &&
+        window.webkit.messageHandlers.cirrusMprisState;
+    if (!handler) return;
+
+    let lastSig = '';
+    let settleTimer = 0;
+
+    const isMediaEl = (el) =>
+        el instanceof HTMLMediaElement ||
+        (el && (el.tagName === 'VIDEO' || el.tagName === 'AUDIO'));
+
+    const pickActiveMedia = (preferred) => {
+        if (isMediaEl(preferred) && !preferred.paused && !preferred.ended && preferred.readyState > 0) {
+            return preferred;
+        }
+        const list = document.querySelectorAll('video, audio');
+        let fallbackReady = null;
+        let firstEl = null;
+        for (let i = 0; i < list.length; ++i) {
+            const m = list[i];
+            if (!firstEl) firstEl = m;
+            if (!m.paused && !m.ended && m.readyState > 0) return m;
+            if (!fallbackReady && m.readyState > 0) fallbackReady = m;
+        }
+        if (isMediaEl(preferred)) return preferred;
+        return fallbackReady || firstEl;
+    };
+
+    const pushState = (fromSeek, force, preferred) => {
+        const activeEl = pickActiveMedia(preferred);
+        const ms = navigator.mediaSession || null;
+        const md = (ms && ms.metadata) ? ms.metadata : null;
+        const elPlaying = !!(activeEl && !activeEl.paused && !activeEl.ended && activeEl.readyState > 0);
+        const hasMedia = !!activeEl || (!!ms && (ms.playbackState === 'playing' || ms.playbackState === 'paused'));
+        const playing = elPlaying || (!!ms && ms.playbackState === 'playing');
+
+        if (!hasMedia && lastSig === '') return;
+
+        const title = (md && md.title) ? String(md.title) : (document.title || '');
+        const artist = (md && md.artist) ? String(md.artist) : (location.hostname || '');
+        const album = (md && md.album) ? String(md.album) : '';
+        let artUrl = '';
+        if (md && Array.isArray(md.artwork) && md.artwork.length > 0) {
+            const bestArt = md.artwork[md.artwork.length - 1];
+            if (bestArt && bestArt.src) artUrl = String(bestArt.src);
+        }
+        const durationUs = (activeEl && Number.isFinite(activeEl.duration) && activeEl.duration > 0)
+            ? Math.round(activeEl.duration * 1000000) : 0;
+        const positionUs = (activeEl && Number.isFinite(activeEl.currentTime) && activeEl.currentTime >= 0)
+            ? Math.round(activeEl.currentTime * 1000000) : 0;
+        const rate = (activeEl && Number.isFinite(activeEl.playbackRate) && activeEl.playbackRate > 0)
+            ? activeEl.playbackRate : 1.0;
+        const volume = (activeEl && Number.isFinite(activeEl.volume)) ? activeEl.volume : 1.0;
+
+        const sig = [
+            hasMedia ? 1 : 0,
+            playing ? 1 : 0,
+            title,
+            artist,
+            album,
+            artUrl,
+            location.href || '',
+            durationUs,
+            Math.round(rate * 1000),
+            Math.round(volume * 1000)
+        ].join('\x1f');
+
+        if (!force && !fromSeek && sig === lastSig) {
+            return;
+        }
+        lastSig = sig;
+
+        try {
+            handler.postMessage(JSON.stringify({
+                hasMedia,
+                playing,
+                title,
+                artist,
+                album,
+                artUrl,
+                url: location.href || '',
+                durationUs,
+                positionUs,
+                rate,
+                volume,
+                seeked: !!fromSeek
+            }));
+        } catch (_) {}
+    };
+
+    window.__cirrusMprisPush = (fromSeek, force) => pushState(!!fromSeek, !!force, null);
+
+    const scheduleSettle = (target) => {
+        if (settleTimer) clearTimeout(settleTimer);
+        settleTimer = setTimeout(() => {
+            settleTimer = 0;
+            pushState(false, false, target);
+        }, 450);
+    };
+
+    const onEvent = (ev) => {
+        const t = ev.target;
+        if (!isMediaEl(t)) return;
+        const isSeek = ev.type === 'seeked';
+        const isPlayOrMeta = ev.type === 'play' || ev.type === 'loadedmetadata' || ev.type === 'durationchange';
+        const anchorPos = isSeek || ev.type === 'play' || ev.type === 'pause' ||
+                          ev.type === 'ended' || ev.type === 'ratechange';
+        pushState(isSeek, anchorPos, t);
+        if (isPlayOrMeta) {
+            scheduleSettle(t);
+        }
+    };
+
+    const events = [
+        'play', 'pause', 'ended',
+        'loadedmetadata', 'durationchange',
+        'ratechange', 'seeked', 'volumechange'
+    ];
+    for (let i = 0; i < events.length; ++i) {
+        document.addEventListener(events[i], onEvent, { capture: true, passive: true });
+    }
+
+    pushState(false, false, null);
+})();
+)JS";
+#endif
 
 constexpr const char* k_introspection_xml = R"XML(
 <node>
@@ -77,7 +222,8 @@ constexpr const char* k_introspection_xml = R"XML(
 </node>
 )XML";
 
-struct MprisPollDto {
+#if defined(ENABLE_WEBKIT) && ENABLE_WEBKIT
+struct MprisEventDto {
     std::optional<bool> hasMedia;
     std::optional<bool> playing;
     std::optional<std::string> title;
@@ -87,11 +233,22 @@ struct MprisPollDto {
     std::optional<std::string> url;
     std::optional<int64_t> durationUs;
     std::optional<int64_t> positionUs;
+    std::optional<double> rate;
     std::optional<double> volume;
+    std::optional<bool> seeked;
 };
+
+struct RegisteredUcm {
+    WebKitUserContentManager* raw_ucm = nullptr;
+    orion::gtk::WeakRefWrapper weak_ucm;
+    orion::gtk::WeakRefWrapper weak_wv;
+    gulong signal_id = 0;
+};
+#endif
 
 struct MprisMediaState {
     bool has_media = false;
+    bool has_top_frame_media = false;
     std::string playback_status = "Stopped";
     std::string title;
     std::string artist;
@@ -99,8 +256,8 @@ struct MprisMediaState {
     std::string art_url;
     std::string url;
     int64_t duration_us = 0;
-    int64_t position_us = 0;
     double volume = 1.0;
+    double rate = 1.0;
 
     bool metadata_or_status_changed(const MprisMediaState& other) const {
         return has_media != other.has_media ||
@@ -110,7 +267,9 @@ struct MprisMediaState {
                album != other.album ||
                art_url != other.art_url ||
                url != other.url ||
-               duration_us != other.duration_us;
+               duration_us != other.duration_us ||
+               std::abs(volume - other.volume) > 0.001 ||
+               std::abs(rate - other.rate) > 0.001;
     }
 };
 
@@ -118,21 +277,47 @@ struct MprisService {
     orion::gtk::WeakRefWrapper app_weak;
     orion::gtk::WeakRefWrapper media_webview_weak;
     orion::gtk::WeakRefWrapper media_window_weak;
+#if defined(ENABLE_WEBKIT) && ENABLE_WEBKIT
+    GObject* tracked_media_wv_raw = nullptr;
+    WebKitUserScript* user_script = nullptr;
+    std::vector<RegisteredUcm> registered_ucms;
+#endif
 
     GDBusConnection* connection = nullptr;
     GDBusNodeInfo* introspection = nullptr;
     guint bus_owner_id = 0;
     guint root_reg_id = 0;
     guint player_reg_id = 0;
-    guint poll_source_id = 0;
-    guint quick_poll_source_id = 0;
-    bool poll_in_flight = false;
-    int idle_poll_streak = 0;
 
     MprisMediaState state;
+    int64_t m_last_position_us = 0;
+    int64_t m_last_position_timestamp_us = 0;
+    double m_rate = 1.0;
 };
 
 MprisService* s_service = nullptr;
+
+int64_t
+compute_current_position_us(const MprisService* svc)
+{
+    if (!svc || !svc->state.has_media) {
+        return 0;
+    }
+    int64_t pos = svc->m_last_position_us;
+    if (svc->state.playback_status == "Playing" && svc->m_last_position_timestamp_us > 0) {
+        const int64_t now_us = g_get_monotonic_time();
+        const int64_t elapsed_us = std::max<int64_t>(0, now_us - svc->m_last_position_timestamp_us);
+        const double rate = (svc->m_rate > 0.0 && std::isfinite(svc->m_rate)) ? svc->m_rate : 1.0;
+        pos += static_cast<int64_t>(static_cast<double>(elapsed_us) * rate);
+    }
+    if (pos < 0) {
+        pos = 0;
+    }
+    if (svc->state.duration_us > 0 && pos > svc->state.duration_us) {
+        pos = svc->state.duration_us;
+    }
+    return pos;
+}
 
 GVariant*
 build_metadata_variant(const MprisMediaState& st)
@@ -176,6 +361,8 @@ emit_player_properties_changed(MprisService* svc)
     g_variant_builder_add(&changed, "{sv}", "PlaybackStatus",
         g_variant_new_string(svc->state.playback_status.c_str()));
     g_variant_builder_add(&changed, "{sv}", "Metadata", build_metadata_variant(svc->state));
+    g_variant_builder_add(&changed, "{sv}", "Rate", g_variant_new_double(svc->m_rate));
+    g_variant_builder_add(&changed, "{sv}", "Volume", g_variant_new_double(svc->state.volume));
     g_variant_builder_add(&changed, "{sv}", "CanPlay", g_variant_new_boolean(svc->state.has_media));
     g_variant_builder_add(&changed, "{sv}", "CanPause", g_variant_new_boolean(svc->state.has_media));
     g_variant_builder_add(&changed, "{sv}", "CanGoNext", g_variant_new_boolean(svc->state.has_media));
@@ -202,34 +389,111 @@ emit_player_properties_changed(MprisService* svc)
 }
 
 #if defined(ENABLE_WEBKIT) && ENABLE_WEBKIT
-std::pair<WebKitWebView*, MainWindow*>
-find_target_media_webview(MprisService* svc, bool allow_idle_fallback = true)
+void
+emit_seeked_signal(MprisService* svc, int64_t position_us)
 {
+    if (!svc || !svc->connection) return;
+    g_dbus_connection_emit_signal(
+        svc->connection,
+        nullptr,
+        k_mpris_object_path,
+        k_mpris_player_iface,
+        "Seeked",
+        g_variant_new("(x)", static_cast<gint64>(std::max<int64_t>(0, position_us))),
+        nullptr);
+}
+
+void detach_media_target_and_stop(MprisService* svc, bool publish_stopped);
+
+void
+on_tracked_media_wv_disposed(gpointer data, GObject* where_the_object_was)
+{
+    auto* svc = static_cast<MprisService*>(data);
+    if (svc != s_service) return;
+    if (svc->tracked_media_wv_raw == where_the_object_was) {
+        // GLib automatically removes the weak ref callback before invoking it.
+        svc->tracked_media_wv_raw = nullptr;
+        detach_media_target_and_stop(svc, /*publish_stopped=*/true);
+    }
+}
+
+void
+set_tracked_media_webview(MprisService* svc, WebKitWebView* wv, MainWindow* win)
+{
+    if (!svc) return;
+    GObject* next_raw = wv ? G_OBJECT(wv) : nullptr;
+    if (svc->tracked_media_wv_raw != next_raw) {
+        if (svc->tracked_media_wv_raw) {
+            g_object_weak_unref(svc->tracked_media_wv_raw, on_tracked_media_wv_disposed, svc);
+            svc->tracked_media_wv_raw = nullptr;
+        }
+        svc->media_webview_weak.reset(next_raw);
+        if (next_raw) {
+            svc->tracked_media_wv_raw = next_raw;
+            g_object_weak_ref(svc->tracked_media_wv_raw, on_tracked_media_wv_disposed, svc);
+        }
+    }
+
+    if (win) {
+        svc->media_window_weak.reset(G_OBJECT(win));
+    } else if (wv) {
+        if (GtkRoot* root = gtk_widget_get_root(GTK_WIDGET(wv));
+            root && MAIN_IS_WINDOW(root)) {
+            svc->media_window_weak.reset(G_OBJECT(root));
+        }
+    } else {
+        svc->media_window_weak.reset(nullptr);
+    }
+}
+
+void
+detach_media_target_and_stop(MprisService* svc, bool publish_stopped)
+{
+    if (!svc) return;
+    set_tracked_media_webview(svc, nullptr, nullptr);
+    svc->m_last_position_us = 0;
+    svc->m_last_position_timestamp_us = 0;
+    svc->m_rate = 1.0;
+
+    if (publish_stopped) {
+        MprisMediaState empty;
+        if (svc->state.metadata_or_status_changed(empty)) {
+            svc->state = std::move(empty);
+            emit_player_properties_changed(svc);
+        } else {
+            svc->state = std::move(empty);
+        }
+    }
+}
+
+std::pair<WebKitWebView*, MainWindow*>
+find_playing_audio_webview(MprisService* svc, WebKitWebView** out_fallback_wv = nullptr, MainWindow** out_fallback_win = nullptr)
+{
+    if (out_fallback_wv) *out_fallback_wv = nullptr;
+    if (out_fallback_win) *out_fallback_win = nullptr;
     if (!svc) return {nullptr, nullptr};
+
     auto app_obj = svc->app_weak.lock();
     if (!app_obj) return {nullptr, nullptr};
     GtkApplication* app = GTK_APPLICATION(app_obj.get());
 
-    WebKitWebView* active_fallback_wv = nullptr;
-    MainWindow* active_fallback_win = nullptr;
-
-    // 1. Prefer any tab currently playing audio across all windows/spaces
     for (GList* l = gtk_application_get_windows(app); l != nullptr; l = l->next) {
         GtkWidget* w = GTK_WIDGET(l->data);
         if (!MAIN_IS_WINDOW(w)) continue;
         MainWindow* win = MAIN_WINDOW(w);
 
-        if (!active_fallback_wv) {
+        if (out_fallback_wv && !*out_fallback_wv) {
             if (OrionWebviewTabContent* cur = main_window_get_current_tab_content(win)) {
                 if (WebKitWebView* cur_wv = orion_webview_tab_content_get_webview(cur)) {
-                    active_fallback_wv = cur_wv;
-                    active_fallback_win = win;
+                    *out_fallback_wv = cur_wv;
+                    if (out_fallback_win) *out_fallback_win = win;
                 }
             }
         }
 
         const auto& tab_views = main_window_get_tab_view_map(win);
         for (const auto& [wid, tv] : tab_views) {
+            (void)wid;
             if (!tv) continue;
             AdwTabView* actual = orion_webview_tab_view_get_actual_view(tv);
             if (!actual) continue;
@@ -244,15 +508,31 @@ find_target_media_webview(MprisService* svc, bool allow_idle_fallback = true)
                 if (!content) continue;
                 WebKitWebView* wv = orion_webview_tab_content_get_webview(content);
                 if (wv && webkit_web_view_is_playing_audio(wv)) {
-                    svc->media_webview_weak.reset(G_OBJECT(wv));
-                    svc->media_window_weak.reset(G_OBJECT(win));
                     return {wv, win};
                 }
             }
         }
     }
 
-    // 2. Keep targeting the last tab that was playing media so Pause -> Play resumes it
+    return {nullptr, nullptr};
+}
+
+std::pair<WebKitWebView*, MainWindow*>
+find_target_media_webview(MprisService* svc, bool allow_idle_fallback = true)
+{
+    if (!svc) return {nullptr, nullptr};
+
+    WebKitWebView* active_fallback_wv = nullptr;
+    MainWindow* active_fallback_win = nullptr;
+
+    // 1. Prefer any tab currently playing audio across all windows/spaces.
+    auto [playing_wv, playing_win] = find_playing_audio_webview(svc, &active_fallback_wv, &active_fallback_win);
+    if (playing_wv) {
+        set_tracked_media_webview(svc, playing_wv, playing_win);
+        return {playing_wv, playing_win};
+    }
+
+    // 2. Keep targeting the last tab that was playing media so Pause -> Play resumes it.
     if (auto prev_wv = svc->media_webview_weak.lock()) {
         MainWindow* prev_win = nullptr;
         if (auto pw = svc->media_window_weak.lock()) {
@@ -261,308 +541,220 @@ find_target_media_webview(MprisService* svc, bool allow_idle_fallback = true)
         return {WEBKIT_WEB_VIEW(prev_wv.get()), prev_win ? prev_win : active_fallback_win};
     }
 
-    // 3. Fallback to the active tab of the active window only for explicit media commands
+    // 3. Fallback to the active tab of the active window only for explicit media commands.
     if (!allow_idle_fallback) {
         return {nullptr, nullptr};
     }
     return {active_fallback_wv, active_fallback_win};
 }
 
-constexpr int k_idle_grace_polls = 3; // ~9-10s grace window after pause/stop before detaching
-
-void poll_media_state(MprisService* svc, bool allow_idle_fallback = false, bool is_periodic_poll = false);
-
 void
-stop_poll_timer(MprisService* svc)
-{
-    if (!svc || svc->poll_source_id == 0) return;
-    const guint id = svc->poll_source_id;
-    svc->poll_source_id = 0;
-    GSource* current = g_main_current_source();
-    if (!current || g_source_get_id(current) != id) {
-        g_source_remove(id);
-    }
-}
-
-void
-ensure_poll_timer_running(MprisService* svc)
-{
-    if (!svc || svc->poll_source_id != 0) return;
-    svc->poll_source_id = g_timeout_add_seconds_full(
-        G_PRIORITY_LOW,
-        3,
-        [](gpointer data) -> gboolean {
-            auto* s = static_cast<MprisService*>(data);
-            if (s != s_service) return G_SOURCE_REMOVE;
-            poll_media_state(s, /*allow_idle_fallback=*/false, /*is_periodic_poll=*/true);
-            return (s == s_service && s->poll_source_id != 0)
-                ? G_SOURCE_CONTINUE
-                : G_SOURCE_REMOVE;
-        },
-        svc,
-        nullptr);
-}
-
-void
-detach_media_target_and_stop(MprisService* svc, bool publish_stopped)
+prune_dead_ucms(MprisService* svc)
 {
     if (!svc) return;
-    svc->media_webview_weak.reset(nullptr);
-    svc->media_window_weak.reset(nullptr);
-    svc->idle_poll_streak = 0;
-    stop_poll_timer(svc);
+    auto it = std::remove_if(
+        svc->registered_ucms.begin(),
+        svc->registered_ucms.end(),
+        [](const RegisteredUcm& entry) {
+            return !entry.weak_ucm.lock();
+        });
+    svc->registered_ucms.erase(it, svc->registered_ucms.end());
+}
 
-    if (publish_stopped) {
-        MprisMediaState empty;
-        if (svc->state.metadata_or_status_changed(empty)) {
-            svc->state = std::move(empty);
-            emit_player_properties_changed(svc);
+void
+on_mpris_script_message(WebKitUserContentManager* ucm, JSCValue* value, gpointer user_data)
+{
+    auto* svc = static_cast<MprisService*>(user_data);
+    if (!svc || svc != s_service || !value) return;
+
+    const std::string json = orion::jsc::value_to_string(value);
+    if (json.empty()) return;
+
+    auto parsed = rfl::json::read<MprisEventDto>(json);
+    if (!parsed) return;
+
+    prune_dead_ucms(svc);
+    orion::gtk::GObjectPtr source_wv_ref;
+    for (const auto& entry : svc->registered_ucms) {
+        if (entry.raw_ucm == ucm) {
+            source_wv_ref = entry.weak_wv.lock();
+            break;
         }
     }
+    WebKitWebView* source_wv = source_wv_ref ? WEBKIT_WEB_VIEW(source_wv_ref.get()) : nullptr;
+
+    MprisMediaState next;
+    next.has_media = parsed->hasMedia.value_or(false);
+    const bool playing = parsed->playing.value_or(false);
+    if (playing) {
+        next.playback_status = "Playing";
+        next.has_media = true;
+    } else if (next.has_media) {
+        next.playback_status = "Paused";
+    } else {
+        next.playback_status = "Stopped";
+    }
+    next.has_top_frame_media = next.has_media;
+    next.title = parsed->title.value_or("");
+    next.artist = parsed->artist.value_or("");
+    next.album = parsed->album.value_or("");
+    next.art_url = parsed->artUrl.value_or("");
+    next.url = parsed->url.value_or("");
+    next.duration_us = std::max<int64_t>(0, parsed->durationUs.value_or(0));
+    next.volume = std::clamp(parsed->volume.value_or(1.0), 0.0, 1.0);
+    const double raw_rate = parsed->rate.value_or(1.0);
+    next.rate = (std::isfinite(raw_rate) && raw_rate > 0.0)
+        ? std::clamp(raw_rate, 0.25, 4.0)
+        : 1.0;
+
+    const int64_t pos_us = std::max<int64_t>(0, parsed->positionUs.value_or(0));
+    const bool is_seeked = parsed->seeked.value_or(false);
+
+    if (playing) {
+        if (source_wv) {
+            set_tracked_media_webview(svc, source_wv, nullptr);
+        }
+        svc->m_last_position_us = pos_us;
+        svc->m_last_position_timestamp_us = g_get_monotonic_time();
+        svc->m_rate = next.rate;
+
+        const bool should_emit = svc->state.metadata_or_status_changed(next);
+        svc->state = std::move(next);
+        if (should_emit) {
+            emit_player_properties_changed(svc);
+        }
+        if (is_seeked) {
+            emit_seeked_signal(svc, svc->m_last_position_us);
+        }
+        return;
+    }
+
+    // Not actively playing: ignore stale pause/stop events if another WebView owns playback.
+    if (auto tracked = svc->media_webview_weak.lock()) {
+        if (source_wv && tracked.get() != G_OBJECT(source_wv)) {
+            return;
+        }
+    } else if (!next.has_media) {
+        detach_media_target_and_stop(svc, /*publish_stopped=*/true);
+        return;
+    }
+
+    if (!next.has_media) {
+        auto [other_wv, other_win] = find_playing_audio_webview(svc);
+        if (other_wv && other_wv != source_wv) {
+            set_tracked_media_webview(svc, other_wv, other_win);
+            return;
+        }
+        detach_media_target_and_stop(svc, /*publish_stopped=*/true);
+        return;
+    }
+
+    svc->m_last_position_us = pos_us;
+    svc->m_last_position_timestamp_us = g_get_monotonic_time();
+    svc->m_rate = next.rate;
+
+    const bool should_emit = svc->state.metadata_or_status_changed(next);
+    svc->state = std::move(next);
+    if (should_emit) {
+        emit_player_properties_changed(svc);
+    }
+    if (is_seeked) {
+        emit_seeked_signal(svc, svc->m_last_position_us);
+    }
 }
 
-struct QuickPollContext {
-    MprisService* svc;
-    bool allow_idle_fallback;
-};
+// Registers the script message handler and UserScript once per WebKitUserContentManager.
+// Returns true if this UCM was newly registered (and an immediate attach eval was dispatched).
+bool
+ensure_mpris_script_attached(MprisService* svc, WebKitWebView* wv)
+{
+    if (!svc || !wv) return false;
+    WebKitUserContentManager* ucm = webkit_web_view_get_user_content_manager(wv);
+    if (!ucm) return false;
+
+    prune_dead_ucms(svc);
+    for (auto& entry : svc->registered_ucms) {
+        if (entry.raw_ucm == ucm) {
+            entry.weak_wv.reset(G_OBJECT(wv));
+            return false;
+        }
+    }
+
+    if (!svc->user_script) {
+        svc->user_script = webkit_user_script_new_for_world(
+            k_mpris_observer_js,
+            WEBKIT_USER_CONTENT_INJECT_TOP_FRAME,
+            WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_END,
+            k_mpris_script_world,
+            nullptr,
+            nullptr);
+    }
+
+    if (!webkit_user_content_manager_register_script_message_handler(
+            ucm, k_mpris_handler_name, k_mpris_script_world)) {
+        orion::log_warning("MPRIS2: script message handler '%s' already registered on UCM", k_mpris_handler_name);
+    }
+
+    const gulong sig_id = g_signal_connect(
+        ucm,
+        k_mpris_signal_name,
+        G_CALLBACK(on_mpris_script_message),
+        svc);
+
+    webkit_user_content_manager_add_script(ucm, svc->user_script);
+
+    RegisteredUcm rec;
+    rec.raw_ucm = ucm;
+    rec.weak_ucm.reset(G_OBJECT(ucm));
+    rec.weak_wv.reset(G_OBJECT(wv));
+    rec.signal_id = sig_id;
+    svc->registered_ucms.push_back(std::move(rec));
+
+    // One-shot attach on the already-loaded document (future navigations run via UserScript).
+    webkit_web_view_evaluate_javascript(
+        wv,
+        k_mpris_observer_js,
+        -1,
+        k_mpris_script_world,
+        nullptr,
+        nullptr,
+        nullptr,
+        nullptr);
+    return true;
+}
 
 void
-schedule_quick_poll(MprisService* svc, bool allow_idle_fallback = false)
+publish_fallback_playing_state_from_webview(MprisService* svc, WebKitWebView* wv)
 {
-    if (!svc) return;
-    if (svc->quick_poll_source_id != 0) {
-        g_source_remove(svc->quick_poll_source_id);
-        svc->quick_poll_source_id = 0;
+    if (!svc || !wv) return;
+    MprisMediaState next = svc->state;
+    next.has_media = true;
+    next.has_top_frame_media = false;
+    next.playback_status = "Playing";
+    if (const char* title = webkit_web_view_get_title(wv); title && title[0] != '\0') {
+        next.title = title;
     }
-    auto* ctx = new QuickPollContext{svc, allow_idle_fallback};
-    svc->quick_poll_source_id = g_timeout_add_full(
-        G_PRIORITY_DEFAULT,
-        250,
-        [](gpointer data) -> gboolean {
-            auto* c = static_cast<QuickPollContext*>(data);
-            MprisService* s = c->svc;
-            if (s != s_service) return G_SOURCE_REMOVE;
-            s->quick_poll_source_id = 0;
-            poll_media_state(s, c->allow_idle_fallback, /*is_periodic_poll=*/false);
-            return G_SOURCE_REMOVE;
-        },
-        ctx,
-        [](gpointer data) {
-            delete static_cast<QuickPollContext*>(data);
-        });
+    if (const char* uri = webkit_web_view_get_uri(wv); uri && uri[0] != '\0') {
+        next.url = uri;
+    }
+    if (svc->m_last_position_timestamp_us == 0) {
+        svc->m_last_position_timestamp_us = g_get_monotonic_time();
+    }
+    if (svc->state.metadata_or_status_changed(next)) {
+        svc->state = std::move(next);
+        emit_player_properties_changed(svc);
+    }
 }
 
 void
 dispatch_media_js(MprisService* svc, const std::string& js)
 {
     auto [wv, win] = find_target_media_webview(svc);
+    (void)win;
     if (!wv) return;
-    svc->idle_poll_streak = 0;
+    ensure_mpris_script_attached(svc, wv);
     webkit_web_view_evaluate_javascript(
         wv, js.c_str(), -1, nullptr, nullptr, nullptr, nullptr, nullptr);
-    schedule_quick_poll(svc, /*allow_idle_fallback=*/true);
-}
-
-struct PollEvalContext {
-    MprisService* svc;
-    bool is_periodic_poll;
-};
-
-void
-poll_media_state(MprisService* svc, bool allow_idle_fallback, bool is_periodic_poll)
-{
-    if (!svc || svc->poll_in_flight) return;
-
-    auto [wv, win] = find_target_media_webview(svc, allow_idle_fallback);
-    if (!wv) {
-        detach_media_target_and_stop(svc, /*publish_stopped=*/true);
-        return;
-    }
-
-    static constexpr const char* k_poll_js = R"JS(
-        (() => {
-            const media = Array.from(document.querySelectorAll('video, audio'));
-            const playingEl = media.find(m => !m.paused && !m.ended && m.readyState > 0);
-            const activeEl = playingEl || media.find(m => m.readyState > 0) || media[0] || null;
-            const ms = navigator.mediaSession || null;
-            const md = (ms && ms.metadata) ? ms.metadata : null;
-            const hasMedia = !!activeEl || (!!ms && (ms.playbackState === 'playing' || ms.playbackState === 'paused'));
-            const playing = !!playingEl || (!!ms && ms.playbackState === 'playing');
-
-            let title = (md && md.title) ? String(md.title) : (document.title || '');
-            let artist = (md && md.artist) ? String(md.artist) : (location.hostname || '');
-            let album = (md && md.album) ? String(md.album) : '';
-            let artUrl = '';
-            if (md && Array.isArray(md.artwork) && md.artwork.length > 0) {
-                const bestArt = md.artwork[md.artwork.length - 1];
-                if (bestArt && bestArt.src) artUrl = String(bestArt.src);
-            }
-            const durationUs = (activeEl && Number.isFinite(activeEl.duration) && activeEl.duration > 0)
-                ? Math.round(activeEl.duration * 1000000) : 0;
-            const positionUs = (activeEl && Number.isFinite(activeEl.currentTime) && activeEl.currentTime >= 0)
-                ? Math.round(activeEl.currentTime * 1000000) : 0;
-            const volume = (activeEl && Number.isFinite(activeEl.volume)) ? activeEl.volume : 1.0;
-
-            return JSON.stringify({
-                hasMedia,
-                playing,
-                title,
-                artist,
-                album,
-                artUrl,
-                url: location.href || '',
-                durationUs,
-                positionUs,
-                volume
-            });
-        })();
-    )JS";
-
-    svc->poll_in_flight = true;
-    auto* eval_ctx = new PollEvalContext{svc, is_periodic_poll};
-    webkit_web_view_evaluate_javascript(
-        wv,
-        k_poll_js,
-        -1,
-        nullptr,
-        nullptr,
-        nullptr,
-        [](GObject* source_object, GAsyncResult* res, gpointer data) {
-            std::unique_ptr<PollEvalContext> ctx(static_cast<PollEvalContext*>(data));
-            MprisService* svc = ctx->svc;
-            const bool is_periodic = ctx->is_periodic_poll;
-
-            if (svc != s_service) {
-                GError* err = nullptr;
-                JSCValue* v = webkit_web_view_evaluate_javascript_finish(
-                    WEBKIT_WEB_VIEW(source_object), res, &err);
-                if (err) g_error_free(err);
-                if (v) g_object_unref(v);
-                return;
-            }
-            svc->poll_in_flight = false;
-
-            WebKitWebView* source_wv = WEBKIT_WEB_VIEW(source_object);
-            const bool webview_playing_audio = webkit_web_view_is_playing_audio(source_wv) != FALSE;
-
-            GError* err = nullptr;
-            JSCValue* val = webkit_web_view_evaluate_javascript_finish(
-                source_wv, res, &err);
-            if (err) {
-                g_error_free(err);
-                if (!webview_playing_audio) {
-                    if (is_periodic) {
-                        ++svc->idle_poll_streak;
-                    }
-                    if (svc->idle_poll_streak >= k_idle_grace_polls) {
-                        detach_media_target_and_stop(svc, /*publish_stopped=*/true);
-                    }
-                }
-                return;
-            }
-            if (!val) {
-                if (!webview_playing_audio) {
-                    if (is_periodic) {
-                        ++svc->idle_poll_streak;
-                    }
-                    if (svc->idle_poll_streak >= k_idle_grace_polls) {
-                        detach_media_target_and_stop(svc, /*publish_stopped=*/true);
-                    }
-                }
-                return;
-            }
-            defer([val] { g_object_unref(val); });
-
-            std::string json = orion::jsc::value_to_string(val);
-            auto parsed = rfl::json::read<MprisPollDto>(json);
-            if (!parsed) {
-                if (!webview_playing_audio) {
-                    if (is_periodic) {
-                        ++svc->idle_poll_streak;
-                    }
-                    if (svc->idle_poll_streak >= k_idle_grace_polls) {
-                        detach_media_target_and_stop(svc, /*publish_stopped=*/true);
-                    }
-                }
-                return;
-            }
-
-            MprisMediaState next;
-            next.has_media = parsed->hasMedia.value_or(false);
-            const bool playing = parsed->playing.value_or(false) || webview_playing_audio;
-            if (playing) {
-                next.playback_status = "Playing";
-                next.has_media = true;
-            } else if (next.has_media) {
-                next.playback_status = "Paused";
-            } else {
-                next.playback_status = "Stopped";
-            }
-            next.title = parsed->title.value_or("");
-            next.artist = parsed->artist.value_or("");
-            next.album = parsed->album.value_or("");
-            next.art_url = parsed->artUrl.value_or("");
-            next.url = parsed->url.value_or("");
-            next.duration_us = std::max<int64_t>(0, parsed->durationUs.value_or(0));
-            next.position_us = std::max<int64_t>(0, parsed->positionUs.value_or(0));
-            next.volume = std::clamp(parsed->volume.value_or(1.0), 0.0, 1.0);
-
-            if (playing) {
-                svc->idle_poll_streak = 0;
-                auto tracked = svc->media_webview_weak.lock();
-                if (!tracked || tracked.get() != G_OBJECT(source_wv)) {
-                    svc->media_webview_weak.reset(G_OBJECT(source_wv));
-                    if (GtkRoot* root = gtk_widget_get_root(GTK_WIDGET(source_wv));
-                        root && MAIN_IS_WINDOW(root)) {
-                        svc->media_window_weak.reset(G_OBJECT(root));
-                    }
-                }
-                ensure_poll_timer_running(svc);
-
-                bool should_emit = svc->state.metadata_or_status_changed(next);
-                svc->state = std::move(next);
-                if (should_emit) {
-                    emit_player_properties_changed(svc);
-                }
-                return;
-            }
-
-            // Not actively playing (paused or stopped/ended).
-            // Ignore stale result if another WebView took over playback while in flight.
-            auto tracked = svc->media_webview_weak.lock();
-            if (tracked && tracked.get() != G_OBJECT(source_wv)) {
-                return;
-            }
-
-            // If triggered by an idle fallback command on a tab with no media at all, stay idle.
-            if (!next.has_media && !tracked) {
-                detach_media_target_and_stop(svc, /*publish_stopped=*/true);
-                return;
-            }
-
-            if (is_periodic) {
-                ++svc->idle_poll_streak;
-            }
-
-            if (svc->idle_poll_streak >= k_idle_grace_polls) {
-                // Grace window (~9-10s) expired: release sticky media_webview_weak, publish
-                // Stopped cleanly, and stop polling completely so background tabs can suspend.
-                detach_media_target_and_stop(svc, /*publish_stopped=*/true);
-                return;
-            }
-
-            // Still inside the grace window: publish Paused/Stopped immediately and ensure
-            // the 3s timer is running so the grace period advances and expires cleanly.
-            bool should_emit = svc->state.metadata_or_status_changed(next);
-            svc->state = std::move(next);
-            if (should_emit) {
-                emit_player_properties_changed(svc);
-            }
-            if (tracked) {
-                ensure_poll_timer_running(svc);
-            }
-        },
-        eval_ctx);
 }
 #endif // defined(ENABLE_WEBKIT) && ENABLE_WEBKIT
 
@@ -720,6 +912,8 @@ handle_player_method_call(
     } else if (g_strcmp0(method_name, "Seek") == 0) {
         gint64 offset_us = 0;
         g_variant_get(parameters, "(x)", &offset_us);
+        svc->m_last_position_us = std::max<int64_t>(0, compute_current_position_us(svc) + offset_us);
+        svc->m_last_position_timestamp_us = g_get_monotonic_time();
         double delta_sec = static_cast<double>(offset_us) / 1000000.0;
         dispatch_media_js(svc, std::format(
             "(() => {{ const m = document.querySelector('video, audio'); "
@@ -730,6 +924,8 @@ handle_player_method_call(
         const gchar* track_id = nullptr;
         gint64 pos_us = 0;
         g_variant_get(parameters, "(&ox)", &track_id, &pos_us);
+        svc->m_last_position_us = std::max<int64_t>(0, pos_us);
+        svc->m_last_position_timestamp_us = g_get_monotonic_time();
         double pos_sec = std::max(0.0, static_cast<double>(pos_us) / 1000000.0);
         dispatch_media_js(svc, std::format(
             "(() => {{ const m = document.querySelector('video, audio'); "
@@ -742,6 +938,9 @@ handle_player_method_call(
             "Unknown method %s", method_name);
     }
 #else
+    (void)svc;
+    (void)method_name;
+    (void)parameters;
     g_dbus_method_invocation_return_value(invocation, nullptr);
 #endif
 }
@@ -760,9 +959,9 @@ handle_player_get_property(
     if (g_strcmp0(property_name, "PlaybackStatus") == 0) {
         return g_variant_new_string(svc->state.playback_status.c_str());
     }
-    if (g_strcmp0(property_name, "Rate") == 0) return g_variant_new_double(1.0);
-    if (g_strcmp0(property_name, "MinimumRate") == 0) return g_variant_new_double(1.0);
-    if (g_strcmp0(property_name, "MaximumRate") == 0) return g_variant_new_double(1.0);
+    if (g_strcmp0(property_name, "Rate") == 0) return g_variant_new_double(svc->m_rate);
+    if (g_strcmp0(property_name, "MinimumRate") == 0) return g_variant_new_double(0.25);
+    if (g_strcmp0(property_name, "MaximumRate") == 0) return g_variant_new_double(4.0);
     if (g_strcmp0(property_name, "Metadata") == 0) {
         return build_metadata_variant(svc->state);
     }
@@ -770,7 +969,7 @@ handle_player_get_property(
         return g_variant_new_double(svc->state.volume);
     }
     if (g_strcmp0(property_name, "Position") == 0) {
-        return g_variant_new_int64(svc->state.position_us);
+        return g_variant_new_int64(compute_current_position_us(svc));
     }
     if (g_strcmp0(property_name, "CanControl") == 0) return g_variant_new_boolean(TRUE);
     if (g_strcmp0(property_name, "CanPlay") == 0) return g_variant_new_boolean(svc->state.has_media);
@@ -804,6 +1003,17 @@ handle_player_set_property(
         return TRUE;
     }
     if (g_strcmp0(property_name, "Rate") == 0) {
+        double rate = std::clamp(g_variant_get_double(value), 0.25, 4.0);
+        svc->m_last_position_us = compute_current_position_us(svc);
+        svc->m_last_position_timestamp_us = g_get_monotonic_time();
+        svc->m_rate = rate;
+        svc->state.rate = rate;
+#if defined(ENABLE_WEBKIT) && ENABLE_WEBKIT
+        dispatch_media_js(svc, std::format(
+            "(() => {{ document.querySelectorAll('video, audio').forEach(m => {{ m.playbackRate = {:.4f}; }}); }})();",
+            rate));
+#endif
+        emit_player_properties_changed(svc);
         return TRUE;
     }
     return FALSE;
@@ -897,10 +1107,6 @@ dew_mpris_init(GtkApplication* app)
         on_name_lost,
         svc,
         nullptr);
-
-    // Event-driven: do NOT start any polling timer while idle. Polling starts only when
-    // dew_mpris_on_webview_audio_changed() or an explicit MPRIS command activates playback,
-    // and stops completely once the post-pause grace window expires.
 }
 
 void
@@ -915,24 +1121,38 @@ dew_mpris_on_webview_audio_changed(GObject* webview_obj)
         : nullptr;
 
     if (wv && webkit_web_view_is_playing_audio(wv)) {
-        svc->media_webview_weak.reset(G_OBJECT(wv));
-        if (GtkRoot* root = gtk_widget_get_root(GTK_WIDGET(wv));
-            root && MAIN_IS_WINDOW(root)) {
-            svc->media_window_weak.reset(G_OBJECT(root));
-        }
-        svc->idle_poll_streak = 0;
-        ensure_poll_timer_running(svc);
-        if (svc->poll_in_flight) {
-            schedule_quick_poll(svc, /*allow_idle_fallback=*/false);
-        } else {
-            poll_media_state(svc, /*allow_idle_fallback=*/false, /*is_periodic_poll=*/false);
+        set_tracked_media_webview(svc, wv, nullptr);
+        const bool newly_attached = ensure_mpris_script_attached(svc, wv);
+        if (!newly_attached && svc->state.playback_status != "Playing") {
+            publish_fallback_playing_state_from_webview(svc, wv);
         }
         return;
     }
 
-    if (svc->media_webview_weak.lock() || svc->poll_source_id != 0) {
-        ensure_poll_timer_running(svc);
-        schedule_quick_poll(svc, /*allow_idle_fallback=*/false);
+    // Check whether another tab is currently playing audio.
+    auto [other_wv, other_win] = find_playing_audio_webview(svc);
+    if (other_wv) {
+        set_tracked_media_webview(svc, other_wv, other_win);
+        const bool newly_attached = ensure_mpris_script_attached(svc, other_wv);
+        if (!newly_attached && svc->state.playback_status != "Playing") {
+            publish_fallback_playing_state_from_webview(svc, other_wv);
+        }
+        return;
+    }
+
+    auto tracked = svc->media_webview_weak.lock();
+    if (!tracked) {
+        detach_media_target_and_stop(svc, /*publish_stopped=*/true);
+        return;
+    }
+
+    if (!svc->state.has_top_frame_media && svc->state.playback_status == "Playing") {
+        detach_media_target_and_stop(svc, /*publish_stopped=*/true);
+        return;
+    }
+
+    if (wv && tracked.get() == G_OBJECT(wv)) {
+        ensure_mpris_script_attached(svc, wv);
     }
 #else
     (void)webview_obj;
@@ -946,14 +1166,28 @@ dew_mpris_shutdown()
     if (!svc) return;
     s_service = nullptr;
 
-    if (svc->poll_source_id != 0) {
-        g_source_remove(svc->poll_source_id);
-        svc->poll_source_id = 0;
+#if defined(ENABLE_WEBKIT) && ENABLE_WEBKIT
+    set_tracked_media_webview(svc, nullptr, nullptr);
+    for (auto& entry : svc->registered_ucms) {
+        if (auto ucm_obj = entry.weak_ucm.lock()) {
+            auto* ucm = WEBKIT_USER_CONTENT_MANAGER(ucm_obj.get());
+            if (entry.signal_id != 0) {
+                g_signal_handler_disconnect(ucm, entry.signal_id);
+            }
+            webkit_user_content_manager_unregister_script_message_handler(
+                ucm, k_mpris_handler_name, k_mpris_script_world);
+            if (svc->user_script) {
+                webkit_user_content_manager_remove_script(ucm, svc->user_script);
+            }
+        }
     }
-    if (svc->quick_poll_source_id != 0) {
-        g_source_remove(svc->quick_poll_source_id);
-        svc->quick_poll_source_id = 0;
+    svc->registered_ucms.clear();
+    if (svc->user_script) {
+        webkit_user_script_unref(svc->user_script);
+        svc->user_script = nullptr;
     }
+#endif
+
     if (svc->connection) {
         if (svc->root_reg_id != 0) {
             g_dbus_connection_unregister_object(svc->connection, svc->root_reg_id);

@@ -2314,6 +2314,28 @@ CoreApi::delete_tab_back_forward_list_entries(DeleteTabBackForwardListEntriesQue
     });
 }
 
+void
+CoreApi::replace_tab_back_forward_list_entries(
+    TabId tab_id,
+    std::vector<CreateTabBackForwardListEntryQuery> entries,
+    Cb<Error> cb)
+{
+    auto entries_ptr = std::make_shared<std::vector<CreateTabBackForwardListEntryQuery>>(std::move(entries));
+    auto change = std::make_shared<TabBackForwardListEntriesChange>();
+
+    dispatch(on_disk_thread(), [guard=shared_from_this(),this,tab_id,entries_ptr,change] {
+        VERIFY(m_profiles_db->replace_tab_back_forward_list_entries(tab_id, *entries_ptr, change.get()));
+        SUCCEED();
+    }).then_or_error([guard=shared_from_this(),this,cb=std::move(cb),change](Error err) {
+        if (cb) {
+            cb(std::move(err));
+        }
+        if (!change->created.empty() || !change->updated.empty() || !change->deleted.empty()) {
+            m_tab_back_forward_list_entries_change->notify(std::move(*change));
+        }
+    });
+}
+
 //-------------------------------------------------------------------------
 // Recently Closed Tabs
 //-------------------------------------------------------------------------

@@ -8,6 +8,12 @@
 #include <mutex>
 #include <condition_variable>
 
+#ifdef __linux__
+#include <sys/resource.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
+
 namespace orion {
 
 std::atomic<int> global_dispatch_arg_count = 0;
@@ -468,6 +474,32 @@ void RunLoop::wakeup() {
     }
 }
 
+static void
+apply_background_thread_qos(ThreadType thread_type)
+{
+    if (thread_type == ThreadType::main) {
+        return;
+    }
+
+#ifdef __linux__
+    // Lower CPU scheduling priority for background worker threads so the UI/main thread
+    // always gets preferential scheduling during animations, scrolling, and input handling.
+    (void)setpriority(PRIO_PROCESS, 0, 10);
+
+#ifdef SYS_ioprio_set
+    if (thread_type == ThreadType::disk) {
+        // Best-effort low I/O priority (IOPRIO_WHO_PROCESS=1, IOPRIO_CLASS_BE=2, level=6).
+        constexpr int k_ioprio_who_process = 1;
+        constexpr int k_ioprio_class_be = 2;
+        constexpr int k_ioprio_class_shift = 13;
+        constexpr int k_ioprio_be_low = 6;
+        constexpr int k_ioprio_value = (k_ioprio_class_be << k_ioprio_class_shift) | k_ioprio_be_low;
+        (void)syscall(SYS_ioprio_set, k_ioprio_who_process, 0, k_ioprio_value);
+    }
+#endif
+#endif
+}
+
 void
 thread_launch(void* arg)
 {
@@ -477,6 +509,7 @@ thread_launch(void* arg)
     auto thread_type = thread_launch_data.thread_type;
     auto thread_type_name = to_string(thread_type);
     uv_thread_setname(to_string(thread_type).c_str());
+    apply_background_thread_qos(thread_type);
 
     auto run_loop = run_loop_repository().add(uv_thread_self(), thread_type);
     thread_data().run_loop = run_loop.get();

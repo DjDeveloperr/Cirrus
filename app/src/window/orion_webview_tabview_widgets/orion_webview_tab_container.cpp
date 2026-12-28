@@ -487,6 +487,9 @@ orion_webview_tab_container_set_overview_mode(OrionWebviewTabContainer* containe
     active = !!active;
     if (container->overview_mode != active) {
         container->overview_mode = active;
+        if (active && gtk_widget_get_mapped(GTK_WIDGET(container))) {
+            orion_webview_tab_container_capture_thumbnail(container);
+        }
         gtk_widget_queue_draw(GTK_WIDGET(container));
     }
 }
@@ -512,6 +515,13 @@ void
 orion_webview_tab_container_schedule_thumbnail_capture(OrionWebviewTabContainer* container, guint delay_ms)
 {
     g_return_if_fail(ORION_IS_WEBVIEW_TAB_CONTAINER(container));
+    // Never schedule proactive GPU snapshot readbacks while Tab Overview is closed.
+    GtkRoot* root = gtk_widget_get_root(GTK_WIDGET(container));
+    const bool overview_open = container->overview_mode ||
+        (root && MAIN_IS_WINDOW(root) && main_window_is_tab_overview_open(MAIN_WINDOW(root)));
+    if (!overview_open) {
+        return;
+    }
     if (OrionWebviewTabContent* content = orion_webview_tab_container_get_content(container)) {
         const std::string current_uri = orion_webview_tab_content_get_uri(content).uri();
         if (is_overview_thumbnail_up_to_date(container, current_uri)) {
@@ -528,8 +538,10 @@ orion_webview_tab_container_schedule_thumbnail_capture(OrionWebviewTabContainer*
             if (!gtk_widget_get_mapped(GTK_WIDGET(self))) {
                 return G_SOURCE_REMOVE;
             }
-            GtkRoot* root = gtk_widget_get_root(GTK_WIDGET(self));
-            if (root && MAIN_IS_WINDOW(root) && main_window_is_tab_overview_active_or_closing(MAIN_WINDOW(root))) {
+            GtkRoot* r = gtk_widget_get_root(GTK_WIDGET(self));
+            const bool still_open = self->overview_mode ||
+                (r && MAIN_IS_WINDOW(r) && main_window_is_tab_overview_open(MAIN_WINDOW(r)));
+            if (!still_open) {
                 return G_SOURCE_REMOVE;
             }
             orion_webview_tab_container_capture_thumbnail(self);
@@ -627,6 +639,33 @@ orion_webview_tab_container_capture_thumbnail(OrionWebviewTabContainer* containe
 #endif
 }
 
+static bool
+should_manage_hyprland_offload()
+{
+    const char* hypr_sig = g_getenv("HYPRLAND_INSTANCE_SIGNATURE");
+    if (!hypr_sig || hypr_sig[0] == '\0') {
+        return false;
+    }
+    const char* force_offload = g_getenv("CIRRUS_FORCE_GRAPHICS_OFFLOAD");
+    const bool force_on = force_offload &&
+        (g_strcmp0(force_offload, "1") == 0 || g_ascii_strcasecmp(force_offload, "true") == 0);
+    return !force_on;
+}
+
+void
+orion_webview_tab_container_set_fullscreen_offload(
+    OrionWebviewTabContainer* container,
+    gboolean fullscreen)
+{
+    g_return_if_fail(ORION_IS_WEBVIEW_TAB_CONTAINER(container));
+    if (!container->graphics_offload || !should_manage_hyprland_offload()) {
+        return;
+    }
+    gtk_graphics_offload_set_enabled(
+        container->graphics_offload,
+        fullscreen != FALSE ? GTK_GRAPHICS_OFFLOAD_ENABLED : GTK_GRAPHICS_OFFLOAD_DISABLED);
+}
+
 static void
 orion_webview_tab_container_init(OrionWebviewTabContainer* container)
 {
@@ -648,12 +687,10 @@ orion_webview_tab_container_init(OrionWebviewTabContainer* container)
     // wl_subsurface positioned below the toolbar. Hyprland applies the window's
     // decoration:rounding to that subsurface's own top-left/top-right corners (leaving
     // black corner cutouts below the toolbar) and can show stale subsurface frames when
-    // switching apps. Disable subsurface offload on Hyprland unless explicitly forced.
-    const char* hypr_sig = g_getenv("HYPRLAND_INSTANCE_SIGNATURE");
-    const char* force_offload = g_getenv("CIRRUS_FORCE_GRAPHICS_OFFLOAD");
-    const bool force_on = force_offload &&
-        (g_strcmp0(force_offload, "1") == 0 || g_ascii_strcasecmp(force_offload, "true") == 0);
-    if (hypr_sig && hypr_sig[0] != '\0' && !force_on) {
+    // switching apps. Disable subsurface offload in windowed mode on Hyprland unless
+    // explicitly forced, and dynamically re-enable it during fullscreen video scanout
+    // via orion_webview_tab_container_set_fullscreen_offload().
+    if (should_manage_hyprland_offload()) {
         gtk_graphics_offload_set_enabled(container->graphics_offload, GTK_GRAPHICS_OFFLOAD_DISABLED);
     }
     gtk_widget_set_parent(graphics_offload, GTK_WIDGET(container));

@@ -72,6 +72,10 @@ Db::open(const std::string& path, int flags)
 #ifndef _WIN32
         restrict_db_file_permissions(m_path);
 #endif
+        if ((m_flags & SQLITE_OPEN_READONLY) == 0) {
+            // Cap WAL size at 16 MB so checkpointed WAL files never bloat disk/RAM unboundedly.
+            (void)exec("PRAGMA journal_size_limit = 16777216;");
+        }
         // WAL + NORMAL is crash-safe and avoids per-commit fsync() stalls on NVMe/SSD.
         VERIFY(exec("PRAGMA synchronous = NORMAL;"));
         VERIFY(exec("PRAGMA busy_timeout = 5000;"));
@@ -97,7 +101,12 @@ Error
 Db::close()
 {
     if (m_db) {
-        int rc = sqlite3_close(m_db);
+        if ((m_flags & SQLITE_OPEN_READONLY) == 0) {
+            // Keep SQLite query planner statistics up to date automatically on close;
+            // use sqlite3_exec directly so this is also safe when called from ~Db().
+            (void)sqlite3_exec(m_db, "PRAGMA optimize;", nullptr, nullptr, nullptr);
+        }
+        int rc = sqlite3_close_v2(m_db);
         if (rc != SQLITE_OK) {
             RAISE(ErrorCode::close, "failed to close database %s (%s): %s", m_path.c_str(), error_name(rc).c_str(), error_message());
         }

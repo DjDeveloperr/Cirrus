@@ -27,8 +27,12 @@ struct _OrionLiquidGlassView {
     double overscroll_y;
     double pinch_scale;
     gboolean overview_transition;
-    GdkRGBA overscroll_bg;
-    gboolean has_overscroll_bg;
+    GdkRGBA overscroll_top_bg;
+    GdkRGBA overscroll_bottom_bg;
+    GdkRGBA overscroll_side_bg;
+    gboolean has_overscroll_top_bg;
+    gboolean has_overscroll_bottom_bg;
+    gboolean has_overscroll_side_bg;
 
     GdkRGBA bar_bg;
     GdkRGBA bar_bg_start;
@@ -41,7 +45,9 @@ struct _OrionLiquidGlassView {
     cirrus::power::ListenerId power_listener_id;
 
     GdkTexture* toolbar_blur_texture;
-    GskRenderNode* last_backdrop_node;
+    uint64_t bar_blur_fingerprint;
+    gint64 last_bar_blur_render_us;
+    guint bar_blur_settle_timer_id;
     float toolbar_blur_w;
     float toolbar_blur_h;
     gboolean toolbar_blur_dark;
@@ -241,36 +247,230 @@ append_matte_toolbar_pill(
 }
 
 constexpr float kToolbarStripScale = 0.5f;
+constexpr gint64 kBarBlurMinRenderIntervalUs = 50000; // 50ms = max 20Hz during continuous scroll/video
+constexpr guint kBarBlurSettleDelayMs = 65;
+
+void
+cancel_bar_blur_settle_timer(OrionLiquidGlassView* self)
+{
+    if (self->bar_blur_settle_timer_id != 0) {
+        g_source_remove(self->bar_blur_settle_timer_id);
+        self->bar_blur_settle_timer_id = 0;
+    }
+}
+
+gboolean
+on_bar_blur_settle_timeout(gpointer user_data)
+{
+    OrionLiquidGlassView* self = ORION_LIQUID_GLASS_VIEW(user_data);
+    self->bar_blur_settle_timer_id = 0;
+    if (gtk_widget_get_mapped(GTK_WIDGET(self))) {
+        gtk_widget_queue_draw(GTK_WIDGET(self));
+    }
+    return G_SOURCE_REMOVE;
+}
 
 void
 clear_toolbar_blur_cache(OrionLiquidGlassView* self)
 {
+    cancel_bar_blur_settle_timer(self);
     g_clear_object(&self->toolbar_blur_texture);
-    g_clear_pointer(&self->last_backdrop_node, gsk_render_node_unref);
+    self->bar_blur_fingerprint = 0;
+    self->last_bar_blur_render_us = 0;
     self->toolbar_blur_w = 0.0f;
     self->toolbar_blur_h = 0.0f;
     self->toolbar_blur_dark = FALSE;
     self->toolbar_blur_scale_factor = 0;
 }
 
-GskRenderNode*
-extract_backdrop_identity(GskRenderNode* node, bool allow_unwrap)
+inline void
+fnv1a_mix_u64(uint64_t& h, uint64_t v)
 {
-    if (!node || !allow_unwrap) {
-        return node;
+    h ^= v;
+    h *= 1099511628211ULL;
+}
+
+inline void
+fnv1a_mix_i32(uint64_t& h, int32_t v)
+{
+    fnv1a_mix_u64(h, static_cast<uint64_t>(static_cast<uint32_t>(v)));
+}
+
+inline int32_t
+quantize_half_px(float v)
+{
+    return static_cast<int32_t>(std::lround(v * 2.0f));
+}
+
+bool
+rects_intersect(const graphene_rect_t& a, const graphene_rect_t& b)
+{
+    return (a.origin.x < b.origin.x + b.size.width) &&
+           (b.origin.x < a.origin.x + a.size.width) &&
+           (a.origin.y < b.origin.y + b.size.height) &&
+           (b.origin.y < a.origin.y + a.size.height);
+}
+
+void
+hash_render_node_region(
+    GskRenderNode* node,
+    const graphene_rect_t* region,
+    uint64_t& h,
+    int depth,
+    int& visited)
+{
+    if (!node || depth > 24 || visited >= 96) {
+        return;
     }
-    GskRenderNode* cur = node;
-    for (int depth = 0; depth < 3 && cur != nullptr; ++depth) {
-        const GskRenderNodeType type = gsk_render_node_get_node_type(cur);
-        if (type == GSK_TRANSFORM_NODE) {
-            cur = gsk_transform_node_get_child(cur);
-        } else if (type == GSK_CONTAINER_NODE && gsk_container_node_get_n_children(cur) == 1) {
-            cur = gsk_container_node_get_child(cur, 0);
-        } else {
+
+    graphene_rect_t bounds{};
+    gsk_render_node_get_bounds(node, &bounds);
+    if (region != nullptr && !rects_intersect(bounds, *region)) {
+        return;
+    }
+
+    ++visited;
+    const GskRenderNodeType type = gsk_render_node_get_node_type(node);
+    fnv1a_mix_u64(h, static_cast<uint64_t>(type));
+    fnv1a_mix_i32(h, quantize_half_px(bounds.origin.x));
+    fnv1a_mix_i32(h, quantize_half_px(bounds.origin.y));
+    fnv1a_mix_i32(h, quantize_half_px(bounds.size.width));
+    fnv1a_mix_i32(h, quantize_half_px(bounds.size.height));
+
+    switch (type) {
+        case GSK_CONTAINER_NODE: {
+            const guint n = gsk_container_node_get_n_children(node);
+            fnv1a_mix_u64(h, static_cast<uint64_t>(n));
+            for (guint i = 0; i < n && visited < 96; ++i) {
+                hash_render_node_region(
+                    gsk_container_node_get_child(node, i), region, h, depth + 1, visited);
+            }
             break;
         }
+        case GSK_TRANSFORM_NODE: {
+            GskTransform* xf = gsk_transform_node_get_transform(node);
+            const graphene_rect_t* child_region = region;
+            graphene_rect_t translated_region{};
+            if (xf) {
+                const GskTransformCategory cat = gsk_transform_get_category(xf);
+                if (cat == GSK_TRANSFORM_CATEGORY_2D_TRANSLATE) {
+                    float dx = 0.0f;
+                    float dy = 0.0f;
+                    gsk_transform_to_translate(xf, &dx, &dy);
+                    fnv1a_mix_i32(h, quantize_half_px(dx));
+                    fnv1a_mix_i32(h, quantize_half_px(dy));
+                    if (region != nullptr) {
+                        translated_region = GRAPHENE_RECT_INIT(
+                            region->origin.x - dx,
+                            region->origin.y - dy,
+                            region->size.width,
+                            region->size.height);
+                        child_region = &translated_region;
+                    }
+                } else if (cat != GSK_TRANSFORM_CATEGORY_IDENTITY) {
+                    graphene_matrix_t m;
+                    gsk_transform_to_matrix(xf, &m);
+                    float vals[16];
+                    graphene_matrix_to_float(&m, vals);
+                    for (int i = 0; i < 16; ++i) {
+                        fnv1a_mix_i32(h, static_cast<int32_t>(std::lround(vals[i] * 1000.0f)));
+                    }
+                    child_region = nullptr;
+                }
+            }
+            hash_render_node_region(
+                gsk_transform_node_get_child(node), child_region, h, depth + 1, visited);
+            break;
+        }
+        case GSK_CLIP_NODE:
+            hash_render_node_region(gsk_clip_node_get_child(node), region, h, depth + 1, visited);
+            break;
+        case GSK_ROUNDED_CLIP_NODE:
+            hash_render_node_region(gsk_rounded_clip_node_get_child(node), region, h, depth + 1, visited);
+            break;
+        case GSK_OPACITY_NODE:
+            fnv1a_mix_i32(h, static_cast<int32_t>(std::lround(gsk_opacity_node_get_opacity(node) * 1000.0f)));
+            hash_render_node_region(gsk_opacity_node_get_child(node), region, h, depth + 1, visited);
+            break;
+        case GSK_COLOR_MATRIX_NODE:
+            hash_render_node_region(gsk_color_matrix_node_get_child(node), region, h, depth + 1, visited);
+            break;
+        case GSK_BLUR_NODE:
+            fnv1a_mix_i32(h, quantize_half_px(gsk_blur_node_get_radius(node)));
+            hash_render_node_region(gsk_blur_node_get_child(node), region, h, depth + 1, visited);
+            break;
+        case GSK_SHADOW_NODE:
+            hash_render_node_region(gsk_shadow_node_get_child(node), region, h, depth + 1, visited);
+            break;
+        case GSK_TEXTURE_NODE: {
+            GdkTexture* tex = gsk_texture_node_get_texture(node);
+            fnv1a_mix_u64(h, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(tex)));
+            if (tex) {
+                fnv1a_mix_i32(h, gdk_texture_get_width(tex));
+                fnv1a_mix_i32(h, gdk_texture_get_height(tex));
+            }
+            break;
+        }
+        case GSK_TEXTURE_SCALE_NODE: {
+            GdkTexture* tex = gsk_texture_scale_node_get_texture(node);
+            fnv1a_mix_u64(h, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(tex)));
+            if (tex) {
+                fnv1a_mix_i32(h, gdk_texture_get_width(tex));
+                fnv1a_mix_i32(h, gdk_texture_get_height(tex));
+            }
+            break;
+        }
+        case GSK_COLOR_NODE: {
+            const GdkRGBA* c = gsk_color_node_get_color(node);
+            if (c) {
+                fnv1a_mix_i32(h, static_cast<int32_t>(std::lround(c->red * 255.0f)));
+                fnv1a_mix_i32(h, static_cast<int32_t>(std::lround(c->green * 255.0f)));
+                fnv1a_mix_i32(h, static_cast<int32_t>(std::lround(c->blue * 255.0f)));
+                fnv1a_mix_i32(h, static_cast<int32_t>(std::lround(c->alpha * 255.0f)));
+            }
+            break;
+        }
+        default:
+            fnv1a_mix_u64(h, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(node)));
+            break;
     }
-    return cur ? cur : node;
+}
+
+uint64_t
+compute_backdrop_fingerprint(GskRenderNode* node, const graphene_rect_t* region)
+{
+    if (!node) {
+        return 0;
+    }
+    uint64_t h = 14695981039346656037ULL;
+    int visited = 0;
+    hash_render_node_region(node, region, h, 0, visited);
+    if (visited == 0) {
+        return 0;
+    }
+    return h == 0 ? 1ULL : h;
+}
+
+bool
+update_overscroll_edge_slot(GdkRGBA& slot, gboolean& has_slot, const GdkRGBA* color)
+{
+    if (!color) {
+        if (has_slot) {
+            has_slot = FALSE;
+            return true;
+        }
+        return false;
+    }
+    if (has_slot &&
+        std::abs(slot.red - color->red) < 0.002f &&
+        std::abs(slot.green - color->green) < 0.002f &&
+        std::abs(slot.blue - color->blue) < 0.002f &&
+        std::abs(slot.alpha - color->alpha) < 0.002f) {
+        return false;
+    }
+    slot = *color;
+    has_slot = TRUE;
+    return true;
 }
 
 GskRenderNode*
@@ -428,42 +628,50 @@ append_liquid_glass_pill(
     }
 
     // 2. Rounded frosted matte glass interior sampling live webpage behind the pill at 0.5x scale
+    //    (on battery / power-save, skip the blur FBO and render crisp matte tinted glass)
     gtk_snapshot_push_rounded_clip(snapshot, &rrect);
     {
-        const float pad = 36.0f;
-        const graphene_rect_t pad_rect = GRAPHENE_RECT_INIT(
-            rect->origin.x - pad,
-            rect->origin.y - pad,
-            rect->size.width + pad * 2.0f,
-            rect->size.height + pad * 2.0f);
-        const GdkRGBA floor_bg = dark
-            ? GdkRGBA{0.08f, 0.08f, 0.09f, 1.0f}
-            : GdkRGBA{0.96f, 0.96f, 0.98f, 1.0f};
+        if (!cirrus::power::should_save_power()) {
+            const float pad = 36.0f;
+            const graphene_rect_t pad_rect = GRAPHENE_RECT_INIT(
+                rect->origin.x - pad,
+                rect->origin.y - pad,
+                rect->size.width + pad * 2.0f,
+                rect->size.height + pad * 2.0f);
+            const GdkRGBA floor_bg = dark
+                ? GdkRGBA{0.08f, 0.08f, 0.09f, 1.0f}
+                : GdkRGBA{0.96f, 0.96f, 0.98f, 1.0f};
 
-        const graphene_matrix_t sat = make_saturation_matrix(dark ? 1.15f : 1.10f);
-        const graphene_vec4_t zero_offset = *graphene_vec4_zero();
-        gtk_snapshot_save(snapshot);
-        gtk_snapshot_scale(snapshot, 2.0f, 2.0f);
-        gtk_snapshot_push_color_matrix(snapshot, &sat, &zero_offset);
-        gtk_snapshot_push_blur(snapshot, 10.0);
-        gtk_snapshot_scale(snapshot, 0.5f, 0.5f);
+            const graphene_matrix_t sat = make_saturation_matrix(dark ? 1.15f : 1.10f);
+            const graphene_vec4_t zero_offset = *graphene_vec4_zero();
+            gtk_snapshot_save(snapshot);
+            gtk_snapshot_scale(snapshot, 2.0f, 2.0f);
+            gtk_snapshot_push_color_matrix(snapshot, &sat, &zero_offset);
+            gtk_snapshot_push_blur(snapshot, 10.0);
+            gtk_snapshot_scale(snapshot, 0.5f, 0.5f);
 
-        gtk_snapshot_append_color(snapshot, &floor_bg, &pad_rect);
-        if (bg_node && viewport_w > 1.0f && viewport_h > 1.0f) {
-            gtk_snapshot_push_clip(snapshot, &pad_rect);
-            gtk_snapshot_append_node(snapshot, bg_node);
-            gtk_snapshot_pop(snapshot);
+            gtk_snapshot_append_color(snapshot, &floor_bg, &pad_rect);
+            if (bg_node && viewport_w > 1.0f && viewport_h > 1.0f) {
+                gtk_snapshot_push_clip(snapshot, &pad_rect);
+                gtk_snapshot_append_node(snapshot, bg_node);
+                gtk_snapshot_pop(snapshot);
+            }
+
+            gtk_snapshot_pop(snapshot); // blur
+            gtk_snapshot_pop(snapshot); // color matrix
+            gtk_snapshot_restore(snapshot);
+
+            // Clean matte smoked tint (no glossy top sheen gradient)
+            const GdkRGBA tint = dark
+                ? GdkRGBA{0.10f, 0.10f, 0.12f, 0.74f}
+                : GdkRGBA{0.98f, 0.98f, 0.99f, 0.82f};
+            gtk_snapshot_append_color(snapshot, &tint, rect);
+        } else {
+            const GdkRGBA power_save_tint = dark
+                ? GdkRGBA{0.11f, 0.11f, 0.13f, 0.92f}
+                : GdkRGBA{0.98f, 0.98f, 0.99f, 0.94f};
+            gtk_snapshot_append_color(snapshot, &power_save_tint, rect);
         }
-
-        gtk_snapshot_pop(snapshot); // blur
-        gtk_snapshot_pop(snapshot); // color matrix
-        gtk_snapshot_restore(snapshot);
-
-        // Clean matte smoked tint (no glossy top sheen gradient)
-        const GdkRGBA tint = dark
-            ? GdkRGBA{0.10f, 0.10f, 0.12f, 0.74f}
-            : GdkRGBA{0.98f, 0.98f, 0.99f, 0.82f};
-        gtk_snapshot_append_color(snapshot, &tint, rect);
     }
     gtk_snapshot_pop(snapshot);
 
@@ -751,11 +959,11 @@ orion_liquid_glass_view_snapshot(GtkWidget* widget, GtkSnapshot* snapshot)
         ? rgba_is_dark(active_bar_bg)
         : dark;
 
-    // Seamless page-matched backdrop behind rubberband overscroll (use bar_bg on pull-down so
-    // the revealed top strip flows seamlessly out of the titlebar with zero seam!)
-    const GdkRGBA page_bg = (self->overscroll_y > 0.05 && (self->has_bar_bg || self->bar_anim_tick_id != 0))
-        ? active_bar_bg
-        : (self->has_overscroll_bg ? self->overscroll_bg : active_bar_bg);
+    // Independent seamless page-matched edge colors behind rubberband overscroll
+    // (top pull-down, bottom pull-up, left/right side-swipe; fallback gracefully to active_bar_bg/top_bg).
+    const GdkRGBA top_bg = self->has_overscroll_top_bg ? self->overscroll_top_bg : active_bar_bg;
+    const GdkRGBA bottom_bg = self->has_overscroll_bottom_bg ? self->overscroll_bottom_bg : top_bg;
+    const GdkRGBA side_bg = self->has_overscroll_side_bg ? self->overscroll_side_bg : top_bg;
 
     const graphene_rect_t content_rect = GRAPHENE_RECT_INIT(
         0.0f, content_top, w, std::max(0.0f, h - content_top));
@@ -814,7 +1022,7 @@ orion_liquid_glass_view_snapshot(GtkWidget* widget, GtkSnapshot* snapshot)
     GtkRoot* root = gtk_widget_get_root(widget);
     const bool high_contrast =
         (root && GTK_IS_WIDGET(root) && gtk_widget_has_css_class(GTK_WIDGET(root), "orion-hc"));
-    const bool save_power = cirrus::power::is_aggressive();
+    const bool save_power = cirrus::power::should_save_power();
     const bool fast_transition = is_pinching || self->overview_transition;
 
     // 1. Capture live webpage content cleanly and build backdrop_node for per-control Liquid Glass
@@ -844,25 +1052,57 @@ orion_liquid_glass_view_snapshot(GtkWidget* widget, GtkSnapshot* snapshot)
             gtk_snapshot_restore(page_snap);
             GskRenderNode* content_node = gtk_snapshot_free_to_node(page_snap);
 
-            // Build the composited webpage backdrop (with overscroll translation + page_bg gap fill)
+            // Build the composited webpage backdrop (with overscroll translation + multi-edge gap fills)
             GtkSnapshot* scene_snap = gtk_snapshot_new();
             if (has_overscroll) {
-                gtk_snapshot_append_color(scene_snap, &page_bg, &content_rect);
-            }
-            if (content_node) {
-                if (has_overscroll) {
-                    const graphene_point_t delta = GRAPHENE_POINT_INIT(
-                        static_cast<float>(self->overscroll_x),
-                        static_cast<float>(self->overscroll_y));
-                    gtk_snapshot_push_clip(scene_snap, &content_rect);
+                const float offset_x = static_cast<float>(self->overscroll_x);
+                const float offset_y = static_cast<float>(self->overscroll_y);
+                const float content_h = std::max(0.0f, h - content_top);
+
+                // First paint the full content rect using the dominant edge color so diagonal
+                // overscroll never shows a 1px seam or corner flash.
+                const GdkRGBA dominant_bg = (self->overscroll_y < -0.05)
+                    ? bottom_bg
+                    : ((std::abs(self->overscroll_x) > 0.05 && std::abs(self->overscroll_y) <= 0.05)
+                           ? side_bg
+                           : top_bg);
+                gtk_snapshot_push_clip(scene_snap, &content_rect);
+                gtk_snapshot_append_color(scene_snap, &dominant_bg, &content_rect);
+
+                // Overpaint each revealed edge gutter with its exact matching edge color
+                // (2px overlap under the translated content edge eliminates subpixel hairline seams).
+                if (self->overscroll_y > 0.05) {
+                    const graphene_rect_t top_gutter = GRAPHENE_RECT_INIT(
+                        0.0f, content_top, w, offset_y + 2.0f);
+                    gtk_snapshot_append_color(scene_snap, &top_bg, &top_gutter);
+                }
+                if (self->overscroll_y < -0.05) {
+                    const graphene_rect_t bottom_gutter = GRAPHENE_RECT_INIT(
+                        0.0f, h + offset_y - 2.0f, w, -offset_y + 2.0f);
+                    gtk_snapshot_append_color(scene_snap, &bottom_bg, &bottom_gutter);
+                }
+                if (self->overscroll_x > 0.05) {
+                    const graphene_rect_t left_gutter = GRAPHENE_RECT_INIT(
+                        0.0f, content_top, offset_x + 2.0f, content_h);
+                    gtk_snapshot_append_color(scene_snap, &side_bg, &left_gutter);
+                }
+                if (self->overscroll_x < -0.05) {
+                    const graphene_rect_t right_gutter = GRAPHENE_RECT_INIT(
+                        w + offset_x - 2.0f, content_top, -offset_x + 2.0f, content_h);
+                    gtk_snapshot_append_color(scene_snap, &side_bg, &right_gutter);
+                }
+
+                if (content_node) {
+                    const graphene_point_t delta = GRAPHENE_POINT_INIT(offset_x, offset_y);
                     gtk_snapshot_save(scene_snap);
                     gtk_snapshot_translate(scene_snap, &delta);
                     gtk_snapshot_append_node(scene_snap, content_node);
                     gtk_snapshot_restore(scene_snap);
-                    gtk_snapshot_pop(scene_snap);
-                } else {
-                    gtk_snapshot_append_node(scene_snap, content_node);
+                    gsk_render_node_unref(content_node);
                 }
+                gtk_snapshot_pop(scene_snap);
+            } else if (content_node) {
+                gtk_snapshot_append_node(scene_snap, content_node);
                 gsk_render_node_unref(content_node);
             }
 
@@ -988,21 +1228,42 @@ orion_liquid_glass_view_snapshot(GtkWidget* widget, GtkSnapshot* snapshot)
                     const float strip_h = std::min(h, bar_h + 32.0f);
                     const gboolean dark_b = bar_dark ? TRUE : FALSE;
                     const int scale_factor = gtk_widget_get_scale_factor(widget);
-                    GskRenderNode* identity = extract_backdrop_identity(backdrop_node, !has_overscroll);
+                    const graphene_rect_t strip_region = GRAPHENE_RECT_INIT(0.0f, 0.0f, w, strip_h);
+                    const uint64_t fingerprint = has_overscroll
+                        ? 0ULL
+                        : compute_backdrop_fingerprint(backdrop_node, &strip_region);
 
-                    const bool cache_hit =
-                        !has_overscroll &&
+                    const bool dims_match =
                         self->toolbar_blur_texture != nullptr &&
-                        identity != nullptr &&
-                        identity == self->last_backdrop_node &&
                         std::abs(self->toolbar_blur_w - w) < 0.5f &&
                         std::abs(self->toolbar_blur_h - strip_h) < 0.5f &&
                         self->toolbar_blur_dark == dark_b &&
                         self->toolbar_blur_scale_factor == scale_factor;
 
+                    const bool cache_hit =
+                        !has_overscroll &&
+                        dims_match &&
+                        fingerprint != 0ULL &&
+                        fingerprint == self->bar_blur_fingerprint;
+
+                    const gint64 now_us = g_get_monotonic_time();
+                    const bool throttled =
+                        !cache_hit &&
+                        dims_match &&
+                        self->last_bar_blur_render_us > 0 &&
+                        (now_us - self->last_bar_blur_render_us) < kBarBlurMinRenderIntervalUs;
+
                     if (cache_hit) {
                         shared_blur_tex = self->toolbar_blur_texture;
+                        cancel_bar_blur_settle_timer(self);
+                    } else if (throttled) {
+                        shared_blur_tex = self->toolbar_blur_texture;
+                        if (self->bar_blur_settle_timer_id == 0) {
+                            self->bar_blur_settle_timer_id = g_timeout_add(
+                                kBarBlurSettleDelayMs, on_bar_blur_settle_timeout, self);
+                        }
                     } else {
+                        cancel_bar_blur_settle_timer(self);
                         const float sw = std::max(2.0f, std::ceil(w * kToolbarStripScale));
                         const float sh = std::max(2.0f, std::ceil(strip_h * kToolbarStripScale));
                         GskRenderNode* strip_node = build_toolbar_strip_blur_node(backdrop_node, sw, sh, bar_dark);
@@ -1015,10 +1276,8 @@ orion_liquid_glass_view_snapshot(GtkWidget* widget, GtkSnapshot* snapshot)
                             if (rendered) {
                                 g_clear_object(&self->toolbar_blur_texture);
                                 self->toolbar_blur_texture = rendered;
-                                g_clear_pointer(&self->last_backdrop_node, gsk_render_node_unref);
-                                if (!has_overscroll && identity) {
-                                    self->last_backdrop_node = gsk_render_node_ref(identity);
-                                }
+                                self->bar_blur_fingerprint = has_overscroll ? 0ULL : fingerprint;
+                                self->last_bar_blur_render_us = now_us;
                                 self->toolbar_blur_w = w;
                                 self->toolbar_blur_h = strip_h;
                                 self->toolbar_blur_dark = dark_b;
@@ -1209,8 +1468,12 @@ orion_liquid_glass_view_init(OrionLiquidGlassView* self)
     self->overscroll_x = 0.0;
     self->overscroll_y = 0.0;
     self->pinch_scale = 1.0;
-    self->overscroll_bg = GdkRGBA{0.0f, 0.0f, 0.0f, 1.0f};
-    self->has_overscroll_bg = FALSE;
+    self->overscroll_top_bg = GdkRGBA{0.0f, 0.0f, 0.0f, 1.0f};
+    self->overscroll_bottom_bg = GdkRGBA{0.0f, 0.0f, 0.0f, 1.0f};
+    self->overscroll_side_bg = GdkRGBA{0.0f, 0.0f, 0.0f, 1.0f};
+    self->has_overscroll_top_bg = FALSE;
+    self->has_overscroll_bottom_bg = FALSE;
+    self->has_overscroll_side_bg = FALSE;
     self->bar_bg = GdkRGBA{0.0f, 0.0f, 0.0f, 1.0f};
     self->bar_bg_start = self->bar_bg;
     self->bar_bg_target = self->bar_bg;
@@ -1219,7 +1482,9 @@ orion_liquid_glass_view_init(OrionLiquidGlassView* self)
     self->bar_anim_tick_id = 0;
     self->last_reported_bar_h = -1.0f;
     self->toolbar_blur_texture = nullptr;
-    self->last_backdrop_node = nullptr;
+    self->bar_blur_fingerprint = 0;
+    self->last_bar_blur_render_us = 0;
+    self->bar_blur_settle_timer_id = 0;
     self->toolbar_blur_w = 0.0f;
     self->toolbar_blur_h = 0.0f;
     self->toolbar_blur_dark = FALSE;
@@ -1367,26 +1632,30 @@ orion_liquid_glass_view_set_overview_transition(OrionLiquidGlassView* self, gboo
 }
 
 void
-orion_liquid_glass_view_set_overscroll_background(OrionLiquidGlassView* self, const GdkRGBA* color)
+orion_liquid_glass_view_set_overscroll_edge_backgrounds(
+    OrionLiquidGlassView* self,
+    const GdkRGBA* top_color,
+    const GdkRGBA* bottom_color,
+    const GdkRGBA* side_color)
 {
     g_return_if_fail(ORION_IS_LIQUID_GLASS_VIEW(self));
-    if (!color) {
-        if (self->has_overscroll_bg) {
-            self->has_overscroll_bg = FALSE;
-            gtk_widget_queue_draw(GTK_WIDGET(self));
-        }
-        return;
+    const bool top_changed = update_overscroll_edge_slot(
+        self->overscroll_top_bg, self->has_overscroll_top_bg, top_color);
+    const bool bottom_changed = update_overscroll_edge_slot(
+        self->overscroll_bottom_bg, self->has_overscroll_bottom_bg, bottom_color);
+    const bool side_changed = update_overscroll_edge_slot(
+        self->overscroll_side_bg, self->has_overscroll_side_bg, side_color);
+
+    if ((top_changed || bottom_changed || side_changed) &&
+        (std::abs(self->overscroll_x) > 0.05 || std::abs(self->overscroll_y) > 0.05)) {
+        gtk_widget_queue_draw(GTK_WIDGET(self));
     }
-    if (self->has_overscroll_bg &&
-        std::abs(self->overscroll_bg.red - color->red) < 0.002f &&
-        std::abs(self->overscroll_bg.green - color->green) < 0.002f &&
-        std::abs(self->overscroll_bg.blue - color->blue) < 0.002f &&
-        std::abs(self->overscroll_bg.alpha - color->alpha) < 0.002f) {
-        return;
-    }
-    self->overscroll_bg = *color;
-    self->has_overscroll_bg = TRUE;
-    gtk_widget_queue_draw(GTK_WIDGET(self));
+}
+
+void
+orion_liquid_glass_view_set_overscroll_background(OrionLiquidGlassView* self, const GdkRGBA* color)
+{
+    orion_liquid_glass_view_set_overscroll_edge_backgrounds(self, color, color, color);
 }
 
 void
@@ -1538,7 +1807,12 @@ orion_liquid_glass_append_card_with_backdrop(
                 static_cast<float>(gdk_texture_get_width(cached_blur_tex)) / kCardBlurScale,
                 static_cast<float>(gdk_texture_get_height(cached_blur_tex)) / kCardBlurScale);
             gtk_snapshot_append_texture(snapshot, cached_blur_tex, &full_rect);
-        } else {
+
+            const GdkRGBA tint = dark
+                ? GdkRGBA{0.07f, 0.07f, 0.085f, 0.86f}
+                : GdkRGBA{0.98f, 0.98f, 0.99f, 0.90f};
+            gtk_snapshot_append_color(snapshot, &tint, rect);
+        } else if (!cirrus::power::should_save_power()) {
             // 2a. Real-time GPU frosted backdrop blur sampling bg_node at 0.25x scale
             //     (radius 11.0 in 0.25x space == radius 44.0 in 1x space, 16x fewer blur pixels)
             const float pad = 72.0f;
@@ -1570,13 +1844,20 @@ orion_liquid_glass_append_card_with_backdrop(
             gtk_snapshot_pop(snapshot); // blur
             gtk_snapshot_pop(snapshot); // color matrix
             gtk_snapshot_restore(snapshot);
-        }
 
-        // 2b. Clean matte smoked tint (zero glossy plastic top sheen or bottom bounce)
-        const GdkRGBA tint = dark
-            ? GdkRGBA{0.07f, 0.07f, 0.085f, 0.86f}
-            : GdkRGBA{0.98f, 0.98f, 0.99f, 0.90f};
-        gtk_snapshot_append_color(snapshot, &tint, rect);
+            // 2b. Clean matte smoked tint (zero glossy plastic top sheen or bottom bounce)
+            const GdkRGBA tint = dark
+                ? GdkRGBA{0.07f, 0.07f, 0.085f, 0.86f}
+                : GdkRGBA{0.98f, 0.98f, 0.99f, 0.90f};
+            gtk_snapshot_append_color(snapshot, &tint, rect);
+        } else {
+            // Power-saving fast path (battery / Power Saver / Low Power Mode):
+            // crisp tinted matte glass with zero offscreen blur FBO passes.
+            const GdkRGBA power_save_fill = dark
+                ? GdkRGBA{0.085f, 0.087f, 0.102f, 0.95f}
+                : GdkRGBA{0.978f, 0.980f, 0.988f, 0.96f};
+            gtk_snapshot_append_color(snapshot, &power_save_fill, rect);
+        }
     }
     gtk_snapshot_pop(snapshot);
 
@@ -1649,12 +1930,6 @@ get_libglass_client()
     return s_client.shm ? &s_client : nullptr;
 }
 
-bool
-is_compositor_glass_alive()
-{
-    return libglass_plugin_alive(get_libglass_client());
-}
-
 uint32_t
 next_sidebar_surface_id()
 {
@@ -1683,9 +1958,7 @@ struct _OrionWallpaperGlass {
     GFileMonitor* state_monitor;
     GFileMonitor* config_monitor;
     guint reload_timeout_id;
-    guint plugin_poll_id;
-    guint plugin_poll_interval_s;
-    gboolean plugin_poll_stable;
+    gint64 last_shm_check_us;
     uint32_t surface_id;
     int shm_slot;
     gboolean compositor_glass_active;
@@ -2016,62 +2289,22 @@ is_wallpaper_glass_window_active_and_visible(OrionWallpaperGlass* self)
     return true;
 }
 
-void sync_plugin_poll_timer(OrionWallpaperGlass* self);
-
-gboolean
-on_plugin_poll_tick(gpointer user_data)
-{
-    OrionWallpaperGlass* self = ORION_WALLPAPER_GLASS(user_data);
-    if (self->material != ORION_SIDEBAR_MATERIAL_DESKTOP_GLASS ||
-        !gtk_widget_get_mapped(GTK_WIDGET(self)) ||
-        !is_wallpaper_glass_window_active_and_visible(self)) {
-        self->plugin_poll_id = 0;
-        self->plugin_poll_interval_s = 0;
-        return G_SOURCE_REMOVE;
-    }
-    const bool want = is_compositor_glass_alive();
-    if (want != (self->compositor_glass_active != FALSE)) {
-        sync_compositor_glass_state(self, false);
-        gtk_widget_queue_draw(GTK_WIDGET(self));
-    }
-    // Once we have observed stable compositor state, back off polling from 10s to 30s.
-    self->plugin_poll_stable = TRUE;
-    if (self->plugin_poll_interval_s < 30u) {
-        self->plugin_poll_id = 0;
-        self->plugin_poll_interval_s = 0;
-        sync_plugin_poll_timer(self);
-        return G_SOURCE_REMOVE;
-    }
-    return G_SOURCE_CONTINUE;
-}
+constexpr gint64 kShmRefreshMinIntervalUs = 30LL * G_USEC_PER_SEC;
 
 void
-sync_plugin_poll_timer(OrionWallpaperGlass* self)
+maybe_refresh_compositor_glass_shm(OrionWallpaperGlass* self, bool force)
 {
-    const char* hypr_sig = g_getenv("HYPRLAND_INSTANCE_SIGNATURE");
-    const bool need = (self->material == ORION_SIDEBAR_MATERIAL_DESKTOP_GLASS) &&
-                      (hypr_sig && hypr_sig[0] != '\0') &&
-                      gtk_widget_get_mapped(GTK_WIDGET(self)) &&
-                      is_wallpaper_glass_window_active_and_visible(self);
-    if (!need) {
-        if (self->plugin_poll_id != 0) {
-            g_source_remove(self->plugin_poll_id);
-            self->plugin_poll_id = 0;
-            self->plugin_poll_interval_s = 0;
-        }
+    if (!gtk_widget_get_mapped(GTK_WIDGET(self))) {
         return;
     }
-
-    const guint desired_s = (self->compositor_glass_active || self->plugin_poll_stable) ? 30u : 10u;
-    if (self->plugin_poll_id != 0 && self->plugin_poll_interval_s == desired_s) {
+    const gint64 now_us = g_get_monotonic_time();
+    if (!force &&
+        self->last_shm_check_us > 0 &&
+        (now_us - self->last_shm_check_us) < kShmRefreshMinIntervalUs) {
         return;
     }
-    if (self->plugin_poll_id != 0) {
-        g_source_remove(self->plugin_poll_id);
-        self->plugin_poll_id = 0;
-    }
-    self->plugin_poll_interval_s = desired_s;
-    self->plugin_poll_id = g_timeout_add_seconds(desired_s, on_plugin_poll_tick, self);
+    self->last_shm_check_us = now_us;
+    sync_compositor_glass_state(self, false);
 }
 
 gboolean
@@ -2138,10 +2371,9 @@ on_wallpaper_glass_window_state_changed(GObject* /*obj*/, GParamSpec* /*pspec*/,
 {
     OrionWallpaperGlass* self = ORION_WALLPAPER_GLASS(user_data);
     if (gtk_widget_get_mapped(GTK_WIDGET(self))) {
-        sync_compositor_glass_state(self, false);
+        maybe_refresh_compositor_glass_shm(self, false);
     }
     sync_content_refresh_timer(self);
-    sync_plugin_poll_timer(self);
 }
 
 void
@@ -2324,9 +2556,8 @@ orion_wallpaper_glass_map(GtkWidget* widget)
     GTK_WIDGET_CLASS(orion_wallpaper_glass_parent_class)->map(widget);
     OrionWallpaperGlass* self = ORION_WALLPAPER_GLASS(widget);
     connect_window_watchers(self);
-    sync_compositor_glass_state(self, false);
+    maybe_refresh_compositor_glass_shm(self, true);
     sync_content_refresh_timer(self);
-    sync_plugin_poll_timer(self);
 }
 
 static void
@@ -2334,11 +2565,6 @@ orion_wallpaper_glass_unmap(GtkWidget* widget)
 {
     OrionWallpaperGlass* self = ORION_WALLPAPER_GLASS(widget);
     disconnect_window_watchers(self);
-    if (self->plugin_poll_id != 0) {
-        g_source_remove(self->plugin_poll_id);
-        self->plugin_poll_id = 0;
-        self->plugin_poll_interval_s = 0;
-    }
     if (self->content_refresh_id != 0) {
         g_source_remove(self->content_refresh_id);
         self->content_refresh_id = 0;
@@ -2629,10 +2855,6 @@ orion_wallpaper_glass_dispose(GObject* object)
     disconnect_window_watchers(self);
     g_weak_ref_clear(&self->watched_window_ref);
     g_weak_ref_clear(&self->watched_toplevel_ref);
-    if (self->plugin_poll_id) {
-        g_source_remove(self->plugin_poll_id);
-        self->plugin_poll_id = 0;
-    }
     if (self->shm_slot >= 0) {
         if (LibGlassClient* client = get_libglass_client()) {
             libglass_clear_slot(client, self->shm_slot);
@@ -2720,8 +2942,7 @@ orion_wallpaper_glass_init(OrionWallpaperGlass* self)
     self->surface_id = next_sidebar_surface_id();
     self->shm_slot = -1;
     self->compositor_glass_active = FALSE;
-    self->plugin_poll_interval_s = 0;
-    self->plugin_poll_stable = FALSE;
+    self->last_shm_check_us = 0;
     self->blurred_wallpaper_cache = nullptr;
     self->blurred_cache_dark = FALSE;
     self->blurred_cache_w = 0;
@@ -2744,7 +2965,6 @@ orion_wallpaper_glass_init(OrionWallpaperGlass* self)
     self->toplevel_state_handler_id = 0;
     self->power_listener_id = cirrus::power::subscribe([self](const cirrus::power::PowerState&) {
         sync_content_refresh_timer(self);
-        sync_plugin_poll_timer(self);
         gtk_widget_queue_draw(GTK_WIDGET(self));
     });
     gtk_widget_set_overflow(GTK_WIDGET(self), GTK_OVERFLOW_HIDDEN);
@@ -2791,9 +3011,9 @@ orion_wallpaper_glass_set_material(OrionWallpaperGlass* self, OrionSidebarMateri
     if (material != ORION_SIDEBAR_MATERIAL_DESKTOP_GLASS) {
         release_wallpaper_textures(self);
     }
+    self->last_shm_check_us = g_get_monotonic_time();
     sync_compositor_glass_state(self, false);
     sync_content_refresh_timer(self);
-    sync_plugin_poll_timer(self);
     gtk_widget_queue_draw(GTK_WIDGET(self));
 }
 

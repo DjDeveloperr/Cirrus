@@ -1,4 +1,5 @@
 #include "cirrus_kit.h"
+#include "util/power_efficiency.h"
 
 #include <adwaita.h>
 
@@ -210,6 +211,16 @@ draw_squircle_fill(
 {
     if (!snapshot || !rect || !color || color->alpha <= 0.001f) return;
     if (rect->size.width <= 0.5f || rect->size.height <= 0.5f) return;
+    if (cirrus::power::should_save_power()) {
+        const float half_min = 0.5f * std::min(rect->size.width, rect->size.height);
+        const float clamped_r = std::clamp(radius, 0.0f, half_min);
+        GskRoundedRect rrect;
+        gsk_rounded_rect_init_from_rect(&rrect, rect, clamped_r);
+        gtk_snapshot_push_rounded_clip(snapshot, &rrect);
+        gtk_snapshot_append_color(snapshot, color, rect);
+        gtk_snapshot_pop(snapshot);
+        return;
+    }
     GskPath* path = build_squircle_path(rect, radius);
     gtk_snapshot_append_fill(snapshot, path, GSK_FILL_RULE_WINDING, color);
     gsk_path_unref(path);
@@ -233,12 +244,12 @@ draw_squircle_gradient(
     const graphene_point_t p0 = GRAPHENE_POINT_INIT(rect->origin.x, rect->origin.y);
     const graphene_point_t p1 = GRAPHENE_POINT_INIT(rect->origin.x, rect->origin.y + rect->size.height);
 
-    // Zero-FBO fast path for pure circular capsules (and Cairo renderer fallback, since Cairo paints GSK_MASK_NODE hot pink)
+    // Zero-FBO fast path for pure circular capsules, battery power-saving, and Cairo renderer fallback
     const float half_min = 0.5f * std::min(rect->size.width, rect->size.height);
     const float clamped_r = std::clamp(radius, 0.0f, half_min);
     const float pill_ratio = (half_min > 0.0f) ? (clamped_r / half_min) : 0.0f;
     const bool cairo_renderer = (g_strcmp0(g_getenv("GSK_RENDERER"), "cairo") == 0);
-    if (cairo_renderer || pill_ratio >= 0.92f || clamped_r <= 0.5f) {
+    if (cairo_renderer || cirrus::power::should_save_power() || pill_ratio >= 0.92f || clamped_r <= 0.5f) {
         GskRoundedRect rrect;
         gsk_rounded_rect_init_from_rect(&rrect, rect, clamped_r);
         gtk_snapshot_push_rounded_clip(snapshot, &rrect);
@@ -277,12 +288,12 @@ draw_squircle_rim(
         top_color->alpha * 0.55f + bottom_color->alpha * 0.45f,
     };
 
-    // Zero-FBO fast path for pure circular capsules (and Cairo renderer fallback, since Cairo paints GSK_MASK_NODE hot pink)
+    // Zero-FBO fast path for pure circular capsules, battery power-saving, and Cairo renderer fallback
     const float half_min = 0.5f * std::min(rect->size.width, rect->size.height);
     const float clamped_r = std::clamp(radius, 0.0f, half_min);
     const float pill_ratio = (half_min > 0.0f) ? (clamped_r / half_min) : 0.0f;
     const bool cairo_renderer = (g_strcmp0(g_getenv("GSK_RENDERER"), "cairo") == 0);
-    if (cairo_renderer || pill_ratio >= 0.92f || clamped_r <= 0.5f) {
+    if (cairo_renderer || cirrus::power::should_save_power() || pill_ratio >= 0.92f || clamped_r <= 0.5f) {
         GskRoundedRect rrect;
         gsk_rounded_rect_init_from_rect(&rrect, rect, clamped_r);
         const float widths[4] = {stroke_width, stroke_width, stroke_width, stroke_width};

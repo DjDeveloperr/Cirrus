@@ -25,6 +25,11 @@ void orion_webkit_webview_set_page_tweaks_enabled(OrionWebkitWebview* self, gboo
 void orion_webkit_webview_set_preview_erased(OrionWebkitWebview* self, std::string_view selectors, std::string_view host, gboolean value);
 void orion_webkit_webview_update_preview_erased_selectors(OrionWebkitWebview* self, std::string_view selectors);
 gboolean orion_webkit_webview_get_last_bar_background(OrionWebkitWebview* self, GdkRGBA* out_bg);
+gboolean orion_webkit_webview_get_last_edge_backgrounds(
+    OrionWebkitWebview* self,
+    GdkRGBA* out_top,
+    GdkRGBA* out_bottom,
+    GdkRGBA* out_side);
 
 const char* orion_webkit_webview_get_crashed_uri(OrionWebkitWebview* self);
 void orion_webkit_webview_clear_crashed_uri(OrionWebkitWebview* self);

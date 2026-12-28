@@ -17,6 +17,7 @@
 #include <set>
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <memory>
 #include <format>
 #include <chrono>
@@ -266,7 +267,7 @@ struct _MainWindow
     GtkLabel* zoom_hud_label;
 
     GdkTexture* card_blur_cache;
-    GskRenderNode* card_blur_source_node;
+    uint64_t card_blur_fingerprint;
     float card_blur_w;
     float card_blur_h;
     gboolean card_blur_dark;
@@ -1256,7 +1257,7 @@ main_window_dispose(GObject* object)
     MainWindow* self = MAIN_WINDOW(object);
 
     g_clear_object(&self->card_blur_cache);
-    g_clear_pointer(&self->card_blur_source_node, gsk_render_node_unref);
+    self->card_blur_fingerprint = 0;
     self->card_blur_w = 0.0f;
     self->card_blur_h = 0.0f;
     self->card_blur_dark = FALSE;
@@ -1671,8 +1672,66 @@ set_top_bar_visible(MainWindow* self, gboolean is_visible)
 }
 
 static void
+main_window_sync_fullscreen_offload(MainWindow* self)
+{
+    if (!self || !MAIN_IS_WINDOW(self)) {
+        return;
+    }
+    OrionWebviewTabView* tab_view = main_window_get_webview_tab_view(self);
+    if (!tab_view) {
+        return;
+    }
+    AdwTabView* adw_tv = orion_webview_tab_view_get_actual_view(tab_view);
+    if (!adw_tv) {
+        return;
+    }
+    const gboolean is_fullscreen =
+        (self->webkit_fullscreen || main_window_get_is_borderless(self)) ? TRUE : FALSE;
+    AdwTabPage* selected_page = adw_tab_view_get_selected_page(adw_tv);
+    const int n = adw_tab_view_get_n_pages(adw_tv);
+    for (int i = 0; i < n; ++i) {
+        AdwTabPage* page = adw_tab_view_get_nth_page(adw_tv, i);
+        GtkWidget* child = page ? adw_tab_page_get_child(page) : nullptr;
+        if (child && ORION_IS_WEBVIEW_TAB_CONTAINER(child)) {
+            const gboolean enable = (is_fullscreen && page == selected_page) ? TRUE : FALSE;
+            orion_webview_tab_container_set_fullscreen_offload(
+                ORION_WEBVIEW_TAB_CONTAINER(child), enable);
+        }
+    }
+}
+
+static void
+main_window_restore_active_edge_backgrounds(MainWindow* self)
+{
+    if (!self || !MAIN_IS_WINDOW(self) || !self->main_toolbar_view) {
+        return;
+    }
+#if defined(ENABLE_WEBKIT) && ENABLE_WEBKIT
+    OrionWebviewTabContent* content = main_window_get_current_tab_content(self);
+    if (content && !orion_webview_tab_content_is_on_custom_widget(content)) {
+        WebKitWebView* wv = orion_webview_tab_content_get_displayed_webview(content);
+        if (wv && ORION_IS_WEBKIT_WEBVIEW(wv)) {
+            GdkRGBA top_bg{}, bottom_bg{}, side_bg{};
+            if (orion_webkit_webview_get_last_edge_backgrounds(
+                    ORION_WEBKIT_WEBVIEW(wv), &top_bg, &bottom_bg, &side_bg)) {
+                orion_liquid_glass_view_set_bar_background(self->main_toolbar_view, &top_bg);
+                orion_liquid_glass_view_set_overscroll_edge_backgrounds(
+                    self->main_toolbar_view, &top_bg, &bottom_bg, &side_bg);
+                return;
+            }
+        }
+    }
+#endif
+    orion_liquid_glass_view_set_bar_background(self->main_toolbar_view, nullptr);
+    orion_liquid_glass_view_set_overscroll_edge_backgrounds(
+        self->main_toolbar_view, nullptr, nullptr, nullptr);
+}
+
+static void
 main_window_sync_borderless_state(MainWindow* self)
 {
+    main_window_sync_fullscreen_offload(self);
+
     orion::ProfileId profile_id = main_window_get_current_profile_id(self);
     orion::gtk::WeakRefWrapper self_weak(self);
 
@@ -1717,12 +1776,13 @@ main_window_sync_borderless_state(MainWindow* self)
                 }
                 main_window_sync_sidebar(self);
             }
+            main_window_sync_fullscreen_offload(self);
         }
     );
 }
 
 static void
-main_window_on_borderless_changed(GObject* object, GParamSpec* pspec, gpointer user_data)
+main_window_on_borderless_changed(GObject* object, GParamSpec* /*pspec*/, gpointer /*user_data*/)
 {
     MainWindow* self = MAIN_WINDOW(object);
     main_window_sync_borderless_state(self);
@@ -3271,6 +3331,8 @@ on_windows_change(MainWindow* self, const orion::WindowsChange& change)
                 self->wrapper.trackpad_gestures->cancel_active_swipe();
                 self->wrapper.trackpad_gestures->sync_active_webview();
             }
+            main_window_restore_active_edge_backgrounds(self);
+            main_window_sync_fullscreen_offload(self);
             main_window_refresh_bookmark_icon(self);
             main_window_sync_page_zoom_button(self);
             main_window_sync_popup_blocked_button(self);
@@ -3651,6 +3713,7 @@ void
 main_window_set_is_webkit_fullscreen(MainWindow* window, gboolean is_fullscreened)
 {
     window->webkit_fullscreen = is_fullscreened;
+    main_window_sync_fullscreen_offload(window);
     main_window_set_is_borderless(window, is_fullscreened, TRUE);
 }
 
@@ -4618,6 +4681,7 @@ main_window_sync_trackpad_gestures(MainWindow* self)
         self->wrapper.trackpad_gestures->sync_active_webview();
     }
     sync_active_webview_top_inset(self);
+    main_window_sync_fullscreen_offload(self);
 }
 
 void
@@ -5305,6 +5369,7 @@ main_window_on_current_website_change(MainWindow* self)
     );
     self->wrapper.current_website = website;
 
+    main_window_restore_active_edge_backgrounds(self);
     main_window_update_enable_compatibility_mode_action_state(self, website);
     if (self->sidebar_glass) {
         orion_wallpaper_glass_invalidate_content_reflection(self->sidebar_glass);
@@ -5503,9 +5568,18 @@ main_window_get_reader_template_script(MainWindow* self)
 }
 
 void
-main_window_apply_webview_bar_background(MainWindow* self, WebKitWebView* webview, const GdkRGBA* bg)
+main_window_apply_webview_edge_backgrounds(
+    MainWindow* self,
+    WebKitWebView* webview,
+    const GdkRGBA* top_bg,
+    const GdkRGBA* bottom_bg,
+    const GdkRGBA* side_bg,
+    gboolean has_edge_state,
+    gboolean at_top,
+    gboolean at_bottom,
+    gboolean y_blocked)
 {
-    if (!self || !MAIN_IS_WINDOW(self) || !self->main_toolbar_view || !webview || !bg) {
+    if (!self || !MAIN_IS_WINDOW(self) || !webview) {
         return;
     }
     OrionWebviewTabContent* content = main_window_get_current_tab_content(self);
@@ -5515,8 +5589,29 @@ main_window_apply_webview_bar_background(MainWindow* self, WebKitWebView* webvie
     if (orion_webview_tab_content_get_displayed_webview(content) != webview) {
         return;
     }
-    orion_liquid_glass_view_set_bar_background(self->main_toolbar_view, bg);
-    orion_liquid_glass_view_set_overscroll_background(self->main_toolbar_view, bg);
+    if (self->main_toolbar_view) {
+        if (top_bg) {
+            orion_liquid_glass_view_set_bar_background(self->main_toolbar_view, top_bg);
+        }
+        if (top_bg || bottom_bg || side_bg) {
+            orion_liquid_glass_view_set_overscroll_edge_backgrounds(
+                self->main_toolbar_view, top_bg, bottom_bg, side_bg);
+        }
+    }
+    if (has_edge_state && self->wrapper.trackpad_gestures) {
+        self->wrapper.trackpad_gestures->update_passive_edge_state(
+            webview,
+            at_top != FALSE,
+            at_bottom != FALSE,
+            y_blocked != FALSE);
+    }
+}
+
+void
+main_window_apply_webview_bar_background(MainWindow* self, WebKitWebView* webview, const GdkRGBA* bg)
+{
+    main_window_apply_webview_edge_backgrounds(
+        self, webview, bg, bg, bg, FALSE, FALSE, FALSE, FALSE);
 }
 #endif
 
@@ -6110,27 +6205,178 @@ static void
 clear_card_blur_cache(MainWindow* self)
 {
     g_clear_object(&self->card_blur_cache);
-    g_clear_pointer(&self->card_blur_source_node, gsk_render_node_unref);
+    self->card_blur_fingerprint = 0;
     self->card_blur_w = 0.0f;
     self->card_blur_h = 0.0f;
     self->card_blur_dark = FALSE;
 }
 
-static GskRenderNode*
-extract_card_backdrop_identity(GskRenderNode* node)
+static inline void
+card_fnv1a_mix_u64(uint64_t& h, uint64_t v)
 {
-    GskRenderNode* cur = node;
-    for (int depth = 0; depth < 4 && cur != nullptr; ++depth) {
-        const GskRenderNodeType type = gsk_render_node_get_node_type(cur);
-        if (type == GSK_TRANSFORM_NODE) {
-            cur = gsk_transform_node_get_child(cur);
-        } else if (type == GSK_CONTAINER_NODE && gsk_container_node_get_n_children(cur) == 1) {
-            cur = gsk_container_node_get_child(cur, 0);
-        } else {
+    h ^= v;
+    h *= 1099511628211ULL;
+}
+
+static inline void
+card_fnv1a_mix_i32(uint64_t& h, int32_t v)
+{
+    card_fnv1a_mix_u64(h, static_cast<uint64_t>(static_cast<uint32_t>(v)));
+}
+
+static inline int32_t
+card_quantize_half_px(float v)
+{
+    return static_cast<int32_t>(std::lround(v * 2.0f));
+}
+
+static bool
+card_rects_intersect(const graphene_rect_t& a, const graphene_rect_t& b)
+{
+    return (a.origin.x < b.origin.x + b.size.width) &&
+           (b.origin.x < a.origin.x + a.size.width) &&
+           (a.origin.y < b.origin.y + b.size.height) &&
+           (b.origin.y < a.origin.y + a.size.height);
+}
+
+static void
+hash_render_node_region(
+    GskRenderNode* node,
+    const graphene_rect_t* region,
+    uint64_t& h,
+    int depth,
+    int& visited)
+{
+    if (!node || depth > 24 || visited >= 96) {
+        return;
+    }
+
+    graphene_rect_t bounds{};
+    gsk_render_node_get_bounds(node, &bounds);
+    if (region != nullptr && !card_rects_intersect(bounds, *region)) {
+        return;
+    }
+
+    ++visited;
+    const GskRenderNodeType type = gsk_render_node_get_node_type(node);
+    card_fnv1a_mix_u64(h, static_cast<uint64_t>(type));
+    card_fnv1a_mix_i32(h, card_quantize_half_px(bounds.origin.x));
+    card_fnv1a_mix_i32(h, card_quantize_half_px(bounds.origin.y));
+    card_fnv1a_mix_i32(h, card_quantize_half_px(bounds.size.width));
+    card_fnv1a_mix_i32(h, card_quantize_half_px(bounds.size.height));
+
+    switch (type) {
+        case GSK_CONTAINER_NODE: {
+            const guint n = gsk_container_node_get_n_children(node);
+            card_fnv1a_mix_u64(h, static_cast<uint64_t>(n));
+            for (guint i = 0; i < n && visited < 96; ++i) {
+                hash_render_node_region(
+                    gsk_container_node_get_child(node, i), region, h, depth + 1, visited);
+            }
             break;
         }
+        case GSK_TRANSFORM_NODE: {
+            GskTransform* xf = gsk_transform_node_get_transform(node);
+            const graphene_rect_t* child_region = region;
+            graphene_rect_t translated_region{};
+            if (xf) {
+                const GskTransformCategory cat = gsk_transform_get_category(xf);
+                if (cat == GSK_TRANSFORM_CATEGORY_2D_TRANSLATE) {
+                    float dx = 0.0f;
+                    float dy = 0.0f;
+                    gsk_transform_to_translate(xf, &dx, &dy);
+                    card_fnv1a_mix_i32(h, card_quantize_half_px(dx));
+                    card_fnv1a_mix_i32(h, card_quantize_half_px(dy));
+                    if (region != nullptr) {
+                        translated_region = GRAPHENE_RECT_INIT(
+                            region->origin.x - dx,
+                            region->origin.y - dy,
+                            region->size.width,
+                            region->size.height);
+                        child_region = &translated_region;
+                    }
+                } else if (cat != GSK_TRANSFORM_CATEGORY_IDENTITY) {
+                    graphene_matrix_t m;
+                    gsk_transform_to_matrix(xf, &m);
+                    float vals[16];
+                    graphene_matrix_to_float(&m, vals);
+                    for (int i = 0; i < 16; ++i) {
+                        card_fnv1a_mix_i32(h, static_cast<int32_t>(std::lround(vals[i] * 1000.0f)));
+                    }
+                    child_region = nullptr;
+                }
+            }
+            hash_render_node_region(
+                gsk_transform_node_get_child(node), child_region, h, depth + 1, visited);
+            break;
+        }
+        case GSK_CLIP_NODE:
+            hash_render_node_region(gsk_clip_node_get_child(node), region, h, depth + 1, visited);
+            break;
+        case GSK_ROUNDED_CLIP_NODE:
+            hash_render_node_region(gsk_rounded_clip_node_get_child(node), region, h, depth + 1, visited);
+            break;
+        case GSK_OPACITY_NODE:
+            card_fnv1a_mix_i32(h, static_cast<int32_t>(std::lround(gsk_opacity_node_get_opacity(node) * 1000.0f)));
+            hash_render_node_region(gsk_opacity_node_get_child(node), region, h, depth + 1, visited);
+            break;
+        case GSK_COLOR_MATRIX_NODE:
+            hash_render_node_region(gsk_color_matrix_node_get_child(node), region, h, depth + 1, visited);
+            break;
+        case GSK_BLUR_NODE:
+            card_fnv1a_mix_i32(h, card_quantize_half_px(gsk_blur_node_get_radius(node)));
+            hash_render_node_region(gsk_blur_node_get_child(node), region, h, depth + 1, visited);
+            break;
+        case GSK_SHADOW_NODE:
+            hash_render_node_region(gsk_shadow_node_get_child(node), region, h, depth + 1, visited);
+            break;
+        case GSK_TEXTURE_NODE: {
+            GdkTexture* tex = gsk_texture_node_get_texture(node);
+            card_fnv1a_mix_u64(h, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(tex)));
+            if (tex) {
+                card_fnv1a_mix_i32(h, gdk_texture_get_width(tex));
+                card_fnv1a_mix_i32(h, gdk_texture_get_height(tex));
+            }
+            break;
+        }
+        case GSK_TEXTURE_SCALE_NODE: {
+            GdkTexture* tex = gsk_texture_scale_node_get_texture(node);
+            card_fnv1a_mix_u64(h, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(tex)));
+            if (tex) {
+                card_fnv1a_mix_i32(h, gdk_texture_get_width(tex));
+                card_fnv1a_mix_i32(h, gdk_texture_get_height(tex));
+            }
+            break;
+        }
+        case GSK_COLOR_NODE: {
+            const GdkRGBA* c = gsk_color_node_get_color(node);
+            if (c) {
+                card_fnv1a_mix_i32(h, static_cast<int32_t>(std::lround(c->red * 255.0f)));
+                card_fnv1a_mix_i32(h, static_cast<int32_t>(std::lround(c->green * 255.0f)));
+                card_fnv1a_mix_i32(h, static_cast<int32_t>(std::lround(c->blue * 255.0f)));
+                card_fnv1a_mix_i32(h, static_cast<int32_t>(std::lround(c->alpha * 255.0f)));
+            }
+            break;
+        }
+        default:
+            card_fnv1a_mix_u64(h, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(node)));
+            break;
     }
-    return cur ? cur : node;
+}
+
+static uint64_t
+compute_card_backdrop_fingerprint(GskRenderNode* node, const graphene_rect_t* region)
+{
+    if (!node) {
+        return 0;
+    }
+    uint64_t h = 14695981039346656037ULL;
+    int visited = 0;
+    hash_render_node_region(node, region, h, 0, visited);
+    if (visited == 0) {
+        return 0;
+    }
+    return h == 0 ? 1ULL : h;
 }
 
 static GdkTexture*
@@ -6142,15 +6388,19 @@ acquire_card_blur_backdrop(
     float h,
     gboolean dark)
 {
+    if (cirrus::power::should_save_power()) {
+        clear_card_blur_cache(self);
+        return nullptr;
+    }
     if (!bg_node || w <= 1.0f || h <= 1.0f) {
         return nullptr;
     }
 
-    GskRenderNode* identity = extract_card_backdrop_identity(bg_node);
+    const uint64_t fingerprint = compute_card_backdrop_fingerprint(bg_node, nullptr);
     const bool cache_hit =
         self->card_blur_cache != nullptr &&
-        identity != nullptr &&
-        identity == self->card_blur_source_node &&
+        fingerprint != 0ULL &&
+        fingerprint == self->card_blur_fingerprint &&
         std::fabs(self->card_blur_w - w) < 0.5f &&
         std::fabs(self->card_blur_h - h) < 0.5f &&
         self->card_blur_dark == dark;
@@ -6171,10 +6421,7 @@ acquire_card_blur_backdrop(
 
     g_clear_object(&self->card_blur_cache);
     self->card_blur_cache = tex;
-    g_clear_pointer(&self->card_blur_source_node, gsk_render_node_unref);
-    if (identity) {
-        self->card_blur_source_node = gsk_render_node_ref(identity);
-    }
+    self->card_blur_fingerprint = fingerprint;
     self->card_blur_w = w;
     self->card_blur_h = h;
     self->card_blur_dark = dark;

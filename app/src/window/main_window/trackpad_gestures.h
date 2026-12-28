@@ -5,6 +5,10 @@
 #include <cstdint>
 #include <memory>
 
+#if defined(ENABLE_WEBKIT) && ENABLE_WEBKIT
+#include <webkit/webkit.h>
+#endif
+
 #include "cirruskit/cirrus_spring.h"
 
 typedef struct _MainWindow MainWindow;
@@ -56,6 +60,12 @@ public:
     // Cleanly disconnects controllers, timers, weak refs, and cancellables before widget teardown.
     void dispose();
 
+#if defined(ENABLE_WEBKIT) && ENABLE_WEBKIT
+    // Updates cached document-level vertical edge state from the unified passive page observer
+    // so pull-down / pull-up rubberband overscroll engages on Frame 1 with 0ms latency.
+    void update_passive_edge_state(WebKitWebView* webview, bool at_top, bool at_bottom, bool y_blocked);
+#endif
+
 private:
     enum class SwipeState {
         Idle,
@@ -100,16 +110,13 @@ private:
     static gboolean on_three_finger_spring_tick(GtkWidget* widget, GdkFrameClock* frame_clock, gpointer user_data);
     static gboolean on_swipe_inactivity_timeout(gpointer user_data);
     static gboolean on_zoom_hud_hide_timeout(gpointer user_data);
-    static gboolean on_bar_color_retry_timeout(gpointer user_data);
     static void on_window_active_notify(GObject* obj, GParamSpec* pspec, gpointer user_data);
     static void on_style_dark_notify(GObject* obj, GParamSpec* pspec, gpointer user_data);
 
 #if defined(ENABLE_WEBKIT) && ENABLE_WEBKIT
     static void on_scroll_edge_probe_finished(GObject* source_object, GAsyncResult* res, gpointer user_data);
-    static void on_bar_color_probe_finished(GObject* source_object, GAsyncResult* res, gpointer user_data);
     static void on_webview_magnification_notify(GObject* obj, GParamSpec* pspec, gpointer user_data);
     static void on_webview_load_changed(GObject* obj, int load_event, gpointer user_data);
-    static void on_webview_uri_notify(GObject* obj, GParamSpec* pspec, gpointer user_data);
 #endif
 
     // Internal helpers
@@ -126,8 +133,6 @@ private:
     void clear_inactivity_timer();
     void disconnect_observed_webview();
     void start_scroll_edge_probe(double widget_x, double widget_y, bool reset_ready = true);
-    void probe_page_top_bar_color(bool schedule_followup = false);
-    void clear_bar_color_retry_timer();
 
     // iOS/macOS vertical rubberband overscroll bounce helpers
     double viewport_height() const;
@@ -180,6 +185,7 @@ private:
     // Async JS scroll-edge probe state
     uint64_t m_probe_generation = 0;
     bool m_probe_ready = false;
+    bool m_horiz_probe_ready = false;
     bool m_probe_in_flight = false;
     bool m_probe_can_scroll_left = false;
     bool m_probe_can_scroll_right = false;
@@ -190,8 +196,15 @@ private:
     gint64 m_last_probe_us = 0;
     GCancellable* m_probe_cancellable = nullptr;
 
+    // Warm passive document-edge state reported by the unified page edge observer
+    bool m_passive_edge_valid = false;
+    bool m_passive_at_top = false;
+    bool m_passive_at_bottom = false;
+    bool m_passive_y_blocked = false;
+
     // Vertical rubberband overscroll bounce & pull-to-refresh state
     bool m_rubber_active = false;
+    bool m_rubber_speculative = false;
     int m_rubber_edge_sign = 0; // +1 = top edge (content pulled down), -1 = bottom edge (content pulled up)
     bool m_pull_refresh_active = false;
     bool m_pull_refresh_armed = false;
@@ -261,14 +274,10 @@ private:
     // Zoom HUD timer
     guint m_zoom_hud_timer_id = 0;
 
-    // Observed WebKitWebView for notify::magnification, load-changed, and notify::uri
+    // Observed WebKitWebView for notify::magnification and load-changed
     GWeakRef m_observed_webview_ref;
     gulong m_observed_mag_handler_id = 0;
     gulong m_observed_load_changed_id = 0;
-    gulong m_observed_uri_notify_id = 0;
-    uint64_t m_bar_color_generation = 0;
-    GCancellable* m_bar_color_cancellable = nullptr;
-    guint m_bar_color_retry_timer_id = 0;
     gulong m_window_active_handler_id = 0;
     gulong m_style_dark_handler_id = 0;
 };

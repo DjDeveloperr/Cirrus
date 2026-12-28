@@ -64,3 +64,6 @@ void orion_webview_tab_container_schedule_thumbnail_capture(OrionWebviewTabConta
 void orion_webview_tab_container_cancel_scheduled_thumbnail_capture(OrionWebviewTabContainer* container);
 void orion_webview_tab_container_set_overview_mode(OrionWebviewTabContainer* container, gboolean active);
 GdkTexture* orion_webview_tab_container_get_overview_thumbnail(OrionWebviewTabContainer* container);
+void orion_webview_tab_container_set_fullscreen_offload(
+    OrionWebviewTabContainer* container,
+    gboolean fullscreen);
