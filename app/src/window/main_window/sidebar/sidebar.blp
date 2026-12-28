@@ -56,7 +56,7 @@ template $Sidebar: Box {
       valign: center;
       vexpand: false;
       Box {
-        spacing: 4;
+        spacing: 6;
         valign: center;
 
         WindowControls {
@@ -72,8 +72,27 @@ template $Sidebar: Box {
           clicked => $on_sidebar_button_clicked();
         }
 
-        Box {
+        // Inline Workspace / Space pill strip beside the sidebar toggle icon (edge-to-edge on right)
+        ScrolledWindow workspace_strip_scrolled {
+          visible: false;
           hexpand: true;
+          vexpand: false;
+          valign: center;
+          hscrollbar-policy: external;
+          vscrollbar-policy: never;
+          propagate-natural-width: false;
+          propagate-natural-height: true;
+          styles ["orion-workspace-strip"]
+
+          $OrionTabsTransformBin workspace_strip_nudge_bin {
+            child: Box workspace_strip_box {
+              orientation: horizontal;
+              spacing: 4;
+              halign: start;
+              valign: center;
+              styles ["orion-workspace-strip-inner"]
+            };
+          }
         }
 
         Button sidebar_header_new_tab_button {
@@ -186,28 +205,6 @@ template $Sidebar: Box {
 
         Separator tab_groups_separator {
           margin-top: 3;
-        }
-
-        // Vertical tabs layout: edge-to-edge scrollable Workspace / Space pill strip with inner inset padding
-        ScrolledWindow workspace_strip_scrolled {
-          visible: false;
-          hexpand: true;
-          vexpand: false;
-          hscrollbar-policy: external;
-          vscrollbar-policy: never;
-          propagate-natural-width: false;
-          propagate-natural-height: true;
-          styles ["orion-workspace-strip"]
-
-          $OrionTabsTransformBin workspace_strip_nudge_bin {
-            child: Box workspace_strip_box {
-              orientation: horizontal;
-              spacing: 4;
-              halign: start;
-              valign: center;
-              styles ["orion-workspace-strip-inner"]
-            };
-          }
         }
 
         Box window_page_1 {

@@ -3518,8 +3518,13 @@ list.orion-omnibox-list > row.orion-omnibox-row:selected .orion-omnibox-badge {
 
 #main-window.orion-sidebar-layout .orion-sidebar-topbar {
   min-height: 34px;
-  padding: 10px 12px;
+  padding: 10px 0 6px 10px;
   margin-bottom: 0;
+}
+
+#main-window.orion-sidebar-layout .orion-sidebar-topbar .orion-nav-host,
+#main-window.orion-sidebar-layout .orion-sidebar-topbar .orion-address-host {
+  margin-right: 10px;
 }
 
 #main-window.orion-dark.orion-sidebar-layout .orion-sidebar-topbar .orion-chrome-icon-button {
@@ -3642,30 +3647,30 @@ list.orion-omnibox-list > row.orion-omnibox-row:selected .orion-omnibox-badge {
   color: var(--orion-text-primary);
 }
 
-/* 2b. Edge-to-Edge Horizontal Workspace Tab Strip (with inner padding & magnetic snap) */
+/* 2b. Inline Topbar Workspace Strip (sits right of sidebar toggle, scrolls edge-to-edge on right) */
 #main-window .orion-workspace-strip {
-  padding: 4px 0 6px 0;
-  border-bottom: 1px solid var(--orion-divider);
+  padding: 0;
+  border-bottom: none;
   background-color: transparent;
 }
 
 #main-window .orion-workspace-strip-inner {
-  padding: 0 10px;
+  padding: 0 10px 0 0;
 }
 
 #main-window .orion-workspace-pill {
-  min-height: 24px;
-  padding: 3px 9px;
-  margin: 0 1px;
-  border-radius: 8px;
+  min-height: var(--cirrus-pill-h);
+  padding: 0 11px;
+  margin: 0;
+  border-radius: 9999px;
   border: 1px solid transparent;
   background-color: transparent;
   background-image: none;
   box-shadow: none;
-  font-size: 12px;
+  font-size: 12.5px;
   font-weight: 500;
   color: var(--orion-text-secondary);
-  transition: background-color 100ms ease-out, border-color 100ms ease-out, box-shadow 100ms ease-out, color 100ms ease-out;
+  transition: background-color 100ms ease-out, border-color 100ms ease-out, color 100ms ease-out;
 }
 
 #main-window .orion-workspace-pill:hover:not(.active) {
@@ -3701,8 +3706,8 @@ list.orion-omnibox-list > row.orion-omnibox-row:selected .orion-omnibox-badge {
 }
 
 #main-window .orion-workspace-add-btn {
-  min-width: 24px;
-  min-height: 24px;
+  min-width: 28px;
+  min-height: 28px;
   padding: 0;
   margin: 0 0 0 2px;
   border-radius: 9999px;

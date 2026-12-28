@@ -43,7 +43,7 @@ jobs:
             libgtk-4-dev libadwaita-1-dev libsecret-1-dev libsoup-3.0-dev \
             libfontconfig-dev libpango1.0-dev libdrm-dev libpam0g-dev \
             libwayland-dev wayland-protocols \
-            libbz2-dev libwebp-dev libglib2.0-dev libcurl4-openssl-dev \
+            libbz2-dev libwebp-dev libjpeg-dev libglib2.0-dev libcurl4-openssl-dev \
             libssl-dev libsqlite3-dev libwebkitgtk-6.0-dev
 
       - name: Skip unused submodules
@@ -126,7 +126,7 @@ jobs:
           cat > "$pkg_dir/INSTALL.txt" <<'EOF'
           Cirrus Browser (Native Linux Binary)
           ====================================
-          Requirements: GTK >= 4.18, libadwaita >= 1.7, WebKitGTK 6.0, libsecret, libdrm.
+          Requirements: GTK >= 4.18, libadwaita >= 1.7, WebKitGTK 6.0, gst-plugins-good, libsecret, libdrm.
 
           To run in place:
             ./bin/cirrus

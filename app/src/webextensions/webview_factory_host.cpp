@@ -3431,6 +3431,61 @@ WebExtensionWebViewFactoryImpl::sync_network_session()
 //     webkit_user_content_manager_add_script(manager, m_is_probably_readerable_script.get());
 // }
 
+namespace {
+
+bool
+host_has_gstreamer_autodetect_plugin()
+{
+    static const bool has_autodetect = []() -> bool {
+        std::vector<std::filesystem::path> dirs = {
+            "/usr/lib/gstreamer-1.0",
+            "/usr/lib64/gstreamer-1.0",
+            "/usr/lib/x86_64-linux-gnu/gstreamer-1.0",
+            "/usr/lib/aarch64-linux-gnu/gstreamer-1.0",
+            "/app/lib/gstreamer-1.0",
+        };
+        for (const char* env_name : {"GST_PLUGIN_PATH", "GST_PLUGIN_PATH_1_0", "GST_PLUGIN_SYSTEM_PATH_1_0"}) {
+            if (const char* env_val = std::getenv(env_name); env_val && env_val[0] != '\0') {
+                std::string s(env_val);
+                size_t start = 0;
+                while (start < s.size()) {
+                    const size_t colon = s.find(':', start);
+                    const size_t end = (colon == std::string::npos) ? s.size() : colon;
+                    if (end > start) {
+                        dirs.emplace_back(s.substr(start, end - start));
+                    }
+                    start = (colon == std::string::npos) ? s.size() : colon + 1;
+                }
+            }
+        }
+
+        bool found_core = false;
+        std::error_code ec;
+        for (const auto& dir : dirs) {
+            if (std::filesystem::exists(dir / "libgstautodetect.so", ec) && !ec) {
+                return true;
+            }
+            ec.clear();
+            if (std::filesystem::exists(dir / "libgstcoreelements.so", ec) && !ec) {
+                found_core = true;
+            }
+            ec.clear();
+        }
+        if (found_core) {
+            orion::log_warning(
+                "GStreamer autoaudiosink plugin (libgstautodetect.so / gst-plugins-good) not found; "
+                "disabling HTML5 media playback to prevent WebKitWebProcess SIGABRT crashes. "
+                "Install gst-plugins-good to enable audio/video.");
+            return false;
+        }
+        // Unusual distro layout (e.g. NixOS/Guix store paths): do not false-positive.
+        return true;
+    }();
+    return has_autodetect;
+}
+
+} // namespace
+
 WebViewRef 
 WebExtensionWebViewFactoryImpl::sync_web_view_common(WebViewRef related_view, bool is_background_view)
 {
@@ -3440,6 +3495,7 @@ WebExtensionWebViewFactoryImpl::sync_web_view_common(WebViewRef related_view, bo
     if(!profile_bridge) return nullptr;
     WebKitWebContext* context = sync_web_context();
     WebKitNetworkSession* network_session = sync_network_session();
+    const gboolean media_supported = host_has_gstreamer_autodetect_plugin() ? TRUE : FALSE;
     WebKitSettings* settings = webkit_settings_new_with_settings(
         "enable-write-console-messages-to-stdout", ENABLE_WRITE_CONSOLE_MESSAGES_TO_STDOUT,
         "enable-developer-extras", is_background_view ? FALSE : TRUE,
@@ -3457,11 +3513,12 @@ WebExtensionWebViewFactoryImpl::sync_web_view_common(WebViewRef related_view, bo
         "enable-page-cache", is_background_view ? FALSE : TRUE,
         "enable-smooth-scrolling", is_background_view ? FALSE : TRUE,
         "enable-webgl", is_background_view ? FALSE : TRUE,
-        "enable-webrtc", TRUE,
-        "enable-mediasource", TRUE,
-        "enable-webaudio", TRUE,
-        "enable-media-capabilities", TRUE,
-        "enable-encrypted-media", TRUE,
+        "enable-media", media_supported,
+        "enable-webrtc", media_supported,
+        "enable-mediasource", media_supported,
+        "enable-webaudio", media_supported,
+        "enable-media-capabilities", media_supported,
+        "enable-encrypted-media", media_supported,
         "javascript-can-open-windows-automatically", FALSE,
         NULL
     );

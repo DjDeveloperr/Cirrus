@@ -733,10 +733,11 @@ workspace_magnetic_snap(Sidebar* self)
     if (max_val <= lower + 0.5) return;
 
     const double cur = gtk_adjustment_get_value(hadj);
-    constexpr double kInnerPad = 10.0;
+    constexpr double kLeftPad = 0.0;
+    constexpr double kRightPad = 10.0;
 
     // Candidate magnetic snap points: start edge (0), end edge (max_val),
-    // and each workspace pill aligned cleanly at the left kInnerPad inset.
+    // and each workspace pill aligned cleanly flush-left or at the right inner inset.
     double best_target = cur;
     double best_dist = 1e9;
 
@@ -759,8 +760,8 @@ workspace_magnetic_snap(Sidebar* self)
         if (!gtk_widget_get_visible(ch)) continue;
         graphene_rect_t rect{};
         if (!gtk_widget_compute_bounds(ch, GTK_WIDGET(self->workspace_strip_box), &rect)) continue;
-        consider(static_cast<double>(rect.origin.x) - kInnerPad);
-        consider(static_cast<double>(rect.origin.x + rect.size.width) + kInnerPad - page);
+        consider(static_cast<double>(rect.origin.x) - kLeftPad);
+        consider(static_cast<double>(rect.origin.x + rect.size.width) + kRightPad - page);
     }
 
     workspace_spring_scroll_to(self, best_target);
@@ -929,12 +930,13 @@ workspace_scroll_active_pill_into_view(Sidebar* self)
     if (max_val <= lower + 0.5) return;
 
     const double cur = gtk_adjustment_get_value(hadj);
-    constexpr double kPad = 10.0;
+    constexpr double kLeftPad = 0.0;
+    constexpr double kRightPad = 10.0;
     double desired = cur;
-    if (static_cast<double>(rect.origin.x) - kPad < cur) {
-        desired = static_cast<double>(rect.origin.x) - kPad;
-    } else if (static_cast<double>(rect.origin.x + rect.size.width) + kPad > cur + page) {
-        desired = static_cast<double>(rect.origin.x + rect.size.width) + kPad - page;
+    if (static_cast<double>(rect.origin.x) - kLeftPad < cur) {
+        desired = static_cast<double>(rect.origin.x) - kLeftPad;
+    } else if (static_cast<double>(rect.origin.x + rect.size.width) + kRightPad > cur + page) {
+        desired = static_cast<double>(rect.origin.x + rect.size.width) + kRightPad - page;
     }
     workspace_spring_scroll_to(self, desired);
 }

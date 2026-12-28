@@ -88,6 +88,7 @@ struct CppData {
     int64_t loaded_bg_blur = -1;
     bool has_favorites = false;
     bool has_top_sites = false;
+    bool settings_loaded = false;
     bool needs_refresh = false;
     bool layout_dirty = false;
     bool bg_dirty = false;
@@ -109,6 +110,7 @@ struct CppData {
 
 std::atomic<uint64_t> g_instance_counter{0};
 std::unordered_map<int64_t, TopSitesCacheEntry> g_top_sites_cache;
+std::unordered_map<int64_t, StartPageState> g_cached_start_page_state;
 
 struct CustomTexEntry {
     GdkTexture* texture = nullptr;
@@ -817,6 +819,10 @@ update_clock_display(SearchRecommendations* self)
 static void
 apply_background(SearchRecommendations* self)
 {
+    if (!self->cpp_data.settings_loaded) {
+        return;
+    }
+
     static constexpr const char* kBgClasses[] = {
         "sp-bg-solid",
         "sp-bg-grid",
@@ -969,9 +975,14 @@ apply_background(SearchRecommendations* self)
 static void
 apply_layout_and_visibility(SearchRecommendations* self)
 {
+    if (!self->cpp_data.settings_loaded) {
+        return;
+    }
+
     const auto& st = self->cpp_data.state;
     bool popover = self->compact_popover_mode;
 
+    gtk_widget_set_visible(GTK_WIDGET(self->sp_sections_box), TRUE);
     gtk_widget_set_visible(GTK_WIDGET(self->clock_section), !popover && st.show_clock);
     gtk_widget_set_visible(GTK_WIDGET(self->search_section), !popover && st.show_search_bar);
     gtk_widget_set_visible(
@@ -2170,6 +2181,7 @@ load_all_settings(SearchRecommendations* self)
             if (!strong) return;
             SearchRecommendations* s = SEARCH_RECOMMENDATIONS(strong.get());
 
+            const bool was_loaded = s->cpp_data.settings_loaded;
             const StartPageState prev = s->cpp_data.state;
             StartPageState next{};
             next.search_engine = prev.search_engine;
@@ -2181,23 +2193,30 @@ load_all_settings(SearchRecommendations* self)
             }
 
             s->cpp_data.state = std::move(next);
+            s->cpp_data.settings_loaded = true;
+            g_cached_start_page_state[s->cpp_data.profile_id.value] = s->cpp_data.state;
             apply_layout_and_visibility(s);
 
             const auto& cur = s->cpp_data.state;
             const bool tile_size_changed = (cur.tile_size != prev.tile_size);
             const bool cols_changed = (cur.favorites_columns != prev.favorites_columns);
 
-            if ((!prev.show_favorites && cur.show_favorites) || (cur.show_favorites && tile_size_changed)) {
+            if ((cur.show_favorites && !was_loaded) ||
+                (!prev.show_favorites && cur.show_favorites) ||
+                (cur.show_favorites && tile_size_changed)) {
                 refresh_favorites(s);
             }
-            if ((!prev.show_frequently_visited && cur.show_frequently_visited) ||
+            if ((cur.show_frequently_visited && !was_loaded) ||
+                (!prev.show_frequently_visited && cur.show_frequently_visited) ||
                 (cur.show_frequently_visited && (tile_size_changed || cols_changed))) {
                 refresh_top_sites(s, false);
             }
-            if (!prev.show_reading_list && cur.show_reading_list) {
+            if (!s->compact_popover_mode &&
+                ((cur.show_reading_list && !was_loaded) || (!prev.show_reading_list && cur.show_reading_list))) {
                 refresh_reading_list(s);
             }
-            if (!prev.show_privacy_summary && cur.show_privacy_summary) {
+            if (!s->compact_popover_mode &&
+                ((cur.show_privacy_summary && !was_loaded) || (!prev.show_privacy_summary && cur.show_privacy_summary))) {
                 load_privacy_settings_and_refresh(s);
             }
         }
@@ -2270,6 +2289,10 @@ attach_observers(SearchRecommendations* self)
                         privacy_changed = true;
                     }
                 }
+            }
+
+            if (s->cpp_data.settings_loaded) {
+                g_cached_start_page_state[s->cpp_data.profile_id.value] = s->cpp_data.state;
             }
 
             const auto& cur = s->cpp_data.state;
@@ -2531,17 +2554,30 @@ search_recommendations_root(GtkWidget* widget)
         gtk_widget_set_visible(GTK_WIDGET(s->private_browsing_info_box), reply.windows.at(0).is_private);
     });
 
-    apply_layout_and_visibility(self);
     attach_observers(self);
+
+    // Avoid flashing the built-in default wallpaper/sections before the user's real Start Page
+    // settings finish loading from SQLite. On subsequent tabs in the same session, seed immediately
+    // from the per-profile cache for zero latency and zero flash.
+    auto cached_it = g_cached_start_page_state.find(self->cpp_data.profile_id.value);
+    if (cached_it != g_cached_start_page_state.end()) {
+        self->cpp_data.state = cached_it->second;
+        self->cpp_data.settings_loaded = true;
+        apply_layout_and_visibility(self);
+        if (self->cpp_data.state.show_favorites) {
+            refresh_favorites(self);
+        }
+        if (self->cpp_data.state.show_frequently_visited) {
+            refresh_top_sites(self);
+        }
+        if (!self->compact_popover_mode && self->cpp_data.state.show_reading_list) {
+            refresh_reading_list(self);
+        }
+        if (!self->compact_popover_mode && self->cpp_data.state.show_privacy_summary) {
+            refresh_privacy_report(self);
+        }
+    }
     load_all_settings(self);
-    refresh_favorites(self);
-    refresh_top_sites(self);
-    if (!self->compact_popover_mode && self->cpp_data.state.show_reading_list) {
-        refresh_reading_list(self);
-    }
-    if (!self->compact_popover_mode && self->cpp_data.state.show_privacy_summary) {
-        refresh_privacy_report(self);
-    }
 }
 
 static gboolean
@@ -2620,6 +2656,12 @@ search_recommendations_init(SearchRecommendations* self)
 
     gtk_widget_init_template(GTK_WIDGET(self));
     gtk_widget_set_focusable(GTK_WIDGET(self), FALSE);
+
+    // Keep wallpaper and sections hidden until real profile settings are seeded/loaded
+    // so the default Start Page never flashes on startup.
+    gtk_widget_set_visible(GTK_WIDGET(self->sp_bg_picture), FALSE);
+    gtk_widget_set_visible(GTK_WIDGET(self->sp_bg_scrim), FALSE);
+    gtk_widget_set_visible(GTK_WIDGET(self->sp_sections_box), FALSE);
 
     uint64_t id = ++g_instance_counter;
     self->cpp_data.instance_css_class = std::format("sp-inst-{}", id);
