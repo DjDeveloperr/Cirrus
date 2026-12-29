@@ -339,6 +339,140 @@ NativeBridgeContext::on_native_call(const std::string& message_json)
                 promise, function, arguments_json, *web_view_bridge,
                 extension_id->value, m_script_world, m_security_profile, error);
         }
+    } else if(clazz == "Bookmarks") {
+        if(m_security_profile == v2::SecurityProfile::ContentScript) {
+            error = "Bookmarks API is not available in content scripts";
+            handled = false;
+        } else if(!has_perm("bookmarks")) {
+            error = "Missing bookmarks permission";
+            handled = false;
+        } else {
+            handled = static_cast<BookmarksApiImpl*>(runtime)->handle_call(
+                promise, function, arguments_json, *web_view_bridge,
+                extension_id->value, m_script_world, m_security_profile, error);
+        }
+    } else if(clazz == "History") {
+        if(m_security_profile == v2::SecurityProfile::ContentScript) {
+            error = "History API is not available in content scripts";
+            handled = false;
+        } else if(!has_perm("history")) {
+            error = "Missing history permission";
+            handled = false;
+        } else {
+            handled = static_cast<HistoryApiImpl*>(runtime)->handle_call(
+                promise, function, arguments_json, *web_view_bridge,
+                extension_id->value, m_script_world, m_security_profile, error);
+        }
+    } else if(clazz == "Downloads") {
+        if(m_security_profile == v2::SecurityProfile::ContentScript) {
+            error = "Downloads API is not available in content scripts";
+            handled = false;
+        } else if(!has_perm("downloads")) {
+            error = "Missing downloads permission";
+            handled = false;
+        } else {
+            handled = static_cast<DownloadsApiImpl*>(runtime)->handle_call(
+                promise, function, arguments_json, *web_view_bridge,
+                extension_id->value, m_script_world, m_security_profile, error);
+        }
+    } else if(clazz == "SidePanel") {
+        if(m_security_profile == v2::SecurityProfile::ContentScript) {
+            error = "SidePanel API is not available in content scripts";
+            handled = false;
+        } else {
+            auto ext = runtime->extension_for_id(*extension_id);
+            const bool has_manifest_panel = ext
+                && (ext->resources().manifest().side_panel.has_value()
+                    || ext->resources().manifest().sidebar_action.has_value());
+            if(!has_perm("sidePanel") && !has_manifest_panel) {
+                error = "Missing sidePanel permission";
+                handled = false;
+            } else {
+                handled = static_cast<SidePanelApiImpl*>(runtime)->handle_call(
+                    promise, function, arguments_json, *web_view_bridge,
+                    extension_id->value, m_script_world, m_security_profile, error);
+            }
+        }
+    } else if(clazz == "Offscreen") {
+        if(m_security_profile == v2::SecurityProfile::ContentScript) {
+            error = "Offscreen API is not available in content scripts";
+            handled = false;
+        } else if(!has_perm("offscreen")) {
+            error = "Missing offscreen permission";
+            handled = false;
+        } else {
+            handled = static_cast<OffscreenApiImpl*>(runtime)->handle_call(
+                promise, function, arguments_json, *web_view_bridge,
+                extension_id->value, m_script_world, m_security_profile, error);
+        }
+    } else if(clazz == "UserScripts") {
+        if(m_security_profile == v2::SecurityProfile::ContentScript) {
+            error = "UserScripts API is not available in content scripts";
+            handled = false;
+        } else if(!has_perm("userScripts")) {
+            error = "Missing userScripts permission";
+            handled = false;
+        } else {
+            handled = static_cast<UserScriptsApiImpl*>(runtime)->handle_call(
+                promise, function, arguments_json, *web_view_bridge,
+                extension_id->value, m_script_world, m_security_profile, error);
+        }
+    } else if(clazz == "Management") {
+        if(m_security_profile == v2::SecurityProfile::ContentScript) {
+            error = "Management API is not available in content scripts";
+            handled = false;
+        } else if(function != "getSelf" && function != "uninstallSelf" && !has_perm("management")) {
+            error = "Missing management permission";
+            handled = false;
+        } else {
+            handled = static_cast<ManagementApiImpl*>(runtime)->handle_call(
+                promise, function, arguments_json, *web_view_bridge,
+                extension_id->value, m_script_world, m_security_profile, error);
+        }
+    } else if(clazz == "Sessions") {
+        if(m_security_profile == v2::SecurityProfile::ContentScript) {
+            error = "Sessions API is not available in content scripts";
+            handled = false;
+        } else if(!has_perm("sessions")) {
+            error = "Missing sessions permission";
+            handled = false;
+        } else {
+            handled = static_cast<SessionsApiImpl*>(runtime)->handle_call(
+                promise, function, arguments_json, *web_view_bridge,
+                extension_id->value, m_script_world, m_security_profile, error);
+        }
+    } else if(clazz == "Identity") {
+        if(m_security_profile == v2::SecurityProfile::ContentScript) {
+            error = "Identity API is not available in content scripts";
+            handled = false;
+        } else if(!has_perm("identity")) {
+            error = "Missing identity permission";
+            handled = false;
+        } else {
+            handled = static_cast<IdentityApiImpl*>(runtime)->handle_call(
+                promise, function, arguments_json, *web_view_bridge,
+                extension_id->value, m_script_world, m_security_profile, error);
+        }
+    } else if(clazz == "PrivacyProxy") {
+        if(m_security_profile == v2::SecurityProfile::ContentScript) {
+            error = "Privacy/Proxy API is not available in content scripts";
+            handled = false;
+        } else {
+            const auto args_obj = extended_detail::parse_args_object(arguments_json);
+            const std::string key = extra_detail::get_string_prop(args_obj, "key").value_or("");
+            const bool is_proxy = key.starts_with("proxy.");
+            const bool is_privacy = key.starts_with("privacy.");
+            if((is_proxy && !has_perm("proxy"))
+                || (is_privacy && !has_perm("privacy"))
+                || (!is_proxy && !is_privacy && !has_perm("privacy") && !has_perm("proxy"))) {
+                error = is_proxy ? "Missing proxy permission" : "Missing privacy permission";
+                handled = false;
+            } else {
+                handled = static_cast<PrivacyProxyApiImpl*>(runtime)->handle_call(
+                    promise, function, arguments_json, *web_view_bridge,
+                    extension_id->value, m_script_world, m_security_profile, error);
+            }
+        }
     } else {
         const auto impls_v2 = WebExtensions::v2::make_implementations(runtime);
         handled = v2::native_call_bridge_received(
@@ -441,12 +575,89 @@ NativeBridgeContext::on_native_event(const std::string& message_json)
                 listener, event, command, registration_arguments_json, *web_view_bridge,
                 extension_id->value, m_script_world, m_security_profile, error);
         }
+    } else if(clazz == "Bookmarks") {
+        if(m_security_profile == v2::SecurityProfile::ContentScript) {
+            error = "Bookmarks API is not available in content scripts";
+            handled = false;
+        } else if(!has_perm("bookmarks")) {
+            error = "Missing bookmarks permission";
+            handled = false;
+        } else {
+            handled = static_cast<BookmarksApiImpl*>(runtime)->handle_event(
+                listener, event, command, registration_arguments_json, *web_view_bridge,
+                extension_id->value, m_script_world, m_security_profile, error);
+        }
+    } else if(clazz == "History") {
+        if(m_security_profile == v2::SecurityProfile::ContentScript) {
+            error = "History API is not available in content scripts";
+            handled = false;
+        } else if(!has_perm("history")) {
+            error = "Missing history permission";
+            handled = false;
+        } else {
+            handled = static_cast<HistoryApiImpl*>(runtime)->handle_event(
+                listener, event, command, registration_arguments_json, *web_view_bridge,
+                extension_id->value, m_script_world, m_security_profile, error);
+        }
+    } else if(clazz == "Downloads") {
+        if(m_security_profile == v2::SecurityProfile::ContentScript) {
+            error = "Downloads API is not available in content scripts";
+            handled = false;
+        } else if(!has_perm("downloads")) {
+            error = "Missing downloads permission";
+            handled = false;
+        } else {
+            handled = static_cast<DownloadsApiImpl*>(runtime)->handle_event(
+                listener, event, command, registration_arguments_json, *web_view_bridge,
+                extension_id->value, m_script_world, m_security_profile, error);
+        }
+    } else if(clazz == "Management") {
+        if(m_security_profile == v2::SecurityProfile::ContentScript) {
+            error = "Management API is not available in content scripts";
+            handled = false;
+        } else if(!has_perm("management")) {
+            error = "Missing management permission";
+            handled = false;
+        } else {
+            handled = static_cast<ManagementApiImpl*>(runtime)->handle_event(
+                listener, event, command, registration_arguments_json, *web_view_bridge,
+                extension_id->value, m_script_world, m_security_profile, error);
+        }
+    } else if(clazz == "Sessions") {
+        if(m_security_profile == v2::SecurityProfile::ContentScript) {
+            error = "Sessions API is not available in content scripts";
+            handled = false;
+        } else if(!has_perm("sessions")) {
+            error = "Missing sessions permission";
+            handled = false;
+        } else {
+            handled = static_cast<SessionsApiImpl*>(runtime)->handle_event(
+                listener, event, command, registration_arguments_json, *web_view_bridge,
+                extension_id->value, m_script_world, m_security_profile, error);
+        }
+    } else if(clazz == "PrivacyProxy") {
+        if(m_security_profile == v2::SecurityProfile::ContentScript) {
+            error = "Privacy/Proxy API is not available in content scripts";
+            handled = false;
+        } else if(!has_perm("privacy") && !has_perm("proxy")) {
+            error = "Missing privacy/proxy permission";
+            handled = false;
+        } else {
+            handled = static_cast<PrivacyProxyApiImpl*>(runtime)->handle_event(
+                listener, event, command, registration_arguments_json, *web_view_bridge,
+                extension_id->value, m_script_world, m_security_profile, error);
+        }
     } else {
         const auto impls_v2 = WebExtensions::v2::make_implementations(runtime);
         handled = v2::native_event_bridge_received(
             listener, clazz, event, command, registration_arguments_json, *web_view_bridge,
             extension_id->value, m_script_world, m_security_profile,
             permissions, impls_v2, error);
+        if(handled && clazz == "WebRequest") {
+            static_cast<WebRequestV2Impl*>(runtime)->on_listener_event(
+                extension_id->value, event, command, listener, m_script_world,
+                registration_arguments_json);
+        }
     }
     if(!handled) {
         error = "while calling " + clazz + "." + event + "." + command + "(" + std::to_string(listener) +  "): " + error;
@@ -500,6 +711,15 @@ std::vector<std::string>
 NativeBridgeContext::permissions_for_extension(
     const orion::ExtensionId& extension_id) const
 {
+    if(auto world = m_profile_world.lock()) {
+        if(auto* runtime = static_cast<WebExtensionsRuntimeImpl*>(world->runtime())) {
+            auto effective = static_cast<const PermissionsImpl*>(runtime)
+                ->effective_permissions_for(extension_id.value);
+            if(!effective.empty()) {
+                return effective;
+            }
+        }
+    }
     for(const auto& weakref : m_extensions.value_or(WebExtensionList())) {
         auto extension = weakref.lock();
         if(extension && extension->extension_id() == extension_id) {
@@ -530,6 +750,9 @@ WebExtensionsRuntimeImpl::initialize()
         m_profile_world, static_cast<StorageV2Impl*>(this));
     static_cast<TabsV2Impl*>(this)->initialize_observers();
     static_cast<WindowsImpl*>(this)->initialize_observers();
+    static_cast<BookmarksApiImpl*>(this)->initialize_observers();
+    static_cast<HistoryApiImpl*>(this)->initialize_observers();
+    static_cast<DownloadsApiImpl*>(this)->initialize_observers();
     m_extensions_change_id = api->extensions_change().add_observer(
     [profile_world=m_profile_world](const ExtensionsChange& extensions_change){
         auto world = profile_world.lock();
@@ -551,13 +774,24 @@ WebExtensionsRuntimeImpl::~WebExtensionsRuntimeImpl()
     }
     static_cast<TabsV2Impl*>(this)->cleanup();
     static_cast<WindowsImpl*>(this)->cleanup();
+    static_cast<BookmarksApiImpl*>(this)->cleanup();
+    static_cast<HistoryApiImpl*>(this)->cleanup();
+    static_cast<DownloadsApiImpl*>(this)->cleanup();
     static_cast<RuntimeImpl*>(this)->close_all_native_ports();
     static_cast<ContextMenusV2Impl*>(this)->clear_all();
     static_cast<ActionV2Impl*>(this)->clear_all();
     static_cast<ScriptingV2Impl*>(this)->clear_all();
     static_cast<WebNavigationV2Impl*>(this)->clear_all();
+    static_cast<WebRequestV2Impl*>(this)->clear_all();
+    static_cast<PermissionsImpl*>(this)->clear_all();
+    static_cast<AlarmsImpl*>(this)->clear_all();
     static_cast<CommandsImpl*>(this)->clear_all();
     static_cast<DeclarativeNetRequestImpl*>(this)->clear_all();
+    static_cast<SidePanelApiImpl*>(this)->clear_all();
+    static_cast<OffscreenApiImpl*>(this)->clear_all();
+    static_cast<UserScriptsApiImpl*>(this)->clear_all();
+    static_cast<SessionsApiImpl*>(this)->clear_all();
+    static_cast<PrivacyProxyApiImpl*>(this)->clear_all();
 
     if(profile_world) {
         orion::log_verbose(
@@ -658,6 +892,16 @@ WebExtensionsRuntimeImpl::add_extension(const ExtensionDto& extension)
     if(ext) {
         static_cast<CommandsImpl*>(runtime)->load_extension(*ext);
         static_cast<DeclarativeNetRequestImpl*>(runtime)->load_extension(*ext);
+        static_cast<SidePanelApiImpl*>(runtime)->load_extension(*ext);
+        world.reset();
+        co_await static_cast<PermissionsImpl*>(runtime)->load_extension(extension.id.value);
+        world = profile_world.lock();
+        runtime = world
+            ? static_cast<WebExtensionsRuntimeImpl*>(world->runtime())
+            : nullptr;
+        if(!runtime) co_return nullptr;
+        world.reset();
+        co_await static_cast<AlarmsImpl*>(runtime)->load_extension(extension.id.value);
     }
     co_return ext;
 }
@@ -669,8 +913,16 @@ WebExtensionsRuntimeImpl::remove_extension(const ExtensionId& extension_id)
         static_cast<ContextMenusV2Impl*>(this)->clear_extension(extension_id.value);
         static_cast<ActionV2Impl*>(this)->clear_extension(extension_id.value);
         static_cast<ScriptingV2Impl*>(this)->clear_extension(extension_id.value);
+        static_cast<WebRequestV2Impl*>(this)->clear_extension(extension_id.value);
+        static_cast<PermissionsImpl*>(this)->clear_extension(extension_id.value);
+        static_cast<AlarmsImpl*>(this)->clear_extension(extension_id.value);
         static_cast<CommandsImpl*>(this)->clear_extension(extension_id.value);
         static_cast<DeclarativeNetRequestImpl*>(this)->clear_extension(extension_id.value);
+        static_cast<SidePanelApiImpl*>(this)->clear_extension(extension_id.value);
+        static_cast<OffscreenApiImpl*>(this)->clear_extension(extension_id.value);
+        static_cast<UserScriptsApiImpl*>(this)->clear_extension(extension_id.value);
+        static_cast<SessionsApiImpl*>(this)->clear_extension(extension_id.value);
+        static_cast<PrivacyProxyApiImpl*>(this)->clear_extension(extension_id.value);
         log_debug("WebExtensionsRuntime> Removed extension {%s}", extension_id.value.c_str());
         return true;
     }
@@ -771,8 +1023,16 @@ WebExtensionsRuntimeImpl::reload_extension(const ExtensionId& extension_id)
     static_cast<ContextMenusV2Impl*>(runtime)->clear_extension(extension_id.value);
     static_cast<ActionV2Impl*>(runtime)->clear_extension(extension_id.value);
     static_cast<ScriptingV2Impl*>(runtime)->clear_extension(extension_id.value);
+    static_cast<WebRequestV2Impl*>(runtime)->clear_extension(extension_id.value);
+    static_cast<PermissionsImpl*>(runtime)->clear_extension(extension_id.value);
+    static_cast<AlarmsImpl*>(runtime)->clear_extension(extension_id.value);
     static_cast<CommandsImpl*>(runtime)->clear_extension(extension_id.value);
     static_cast<DeclarativeNetRequestImpl*>(runtime)->clear_extension(extension_id.value);
+    static_cast<SidePanelApiImpl*>(runtime)->clear_extension(extension_id.value);
+    static_cast<OffscreenApiImpl*>(runtime)->clear_extension(extension_id.value);
+    static_cast<UserScriptsApiImpl*>(runtime)->clear_extension(extension_id.value);
+    static_cast<SessionsApiImpl*>(runtime)->clear_extension(extension_id.value);
+    static_cast<PrivacyProxyApiImpl*>(runtime)->clear_extension(extension_id.value);
     const auto extension = co_await runtime->add_extension(reply.extensions.front());
     if (!extension) {
         co_return MAKE_ERROR(ErrorCode::invalid_state, "extension runtime was destroyed");
@@ -793,8 +1053,16 @@ void WebExtensionsRuntimeImpl::clear_extensions()
     static_cast<ContextMenusV2Impl*>(this)->clear_all();
     static_cast<ActionV2Impl*>(this)->clear_all();
     static_cast<ScriptingV2Impl*>(this)->clear_all();
+    static_cast<WebRequestV2Impl*>(this)->clear_all();
+    static_cast<PermissionsImpl*>(this)->clear_all();
+    static_cast<AlarmsImpl*>(this)->clear_all();
     static_cast<CommandsImpl*>(this)->clear_all();
     static_cast<DeclarativeNetRequestImpl*>(this)->clear_all();
+    static_cast<SidePanelApiImpl*>(this)->clear_all();
+    static_cast<OffscreenApiImpl*>(this)->clear_all();
+    static_cast<UserScriptsApiImpl*>(this)->clear_all();
+    static_cast<SessionsApiImpl*>(this)->clear_all();
+    static_cast<PrivacyProxyApiImpl*>(this)->clear_all();
     m_extensions.clear();
 }
 
@@ -850,6 +1118,11 @@ WebExtensionsRuntimeImpl::document_uri(
     if(kind == WebExtensionDocumentKind::popup) {
         return static_cast<const ActionV2Impl*>(this)->effective_popup_uri(extension_id.value);
     }
+    if(kind == WebExtensionDocumentKind::sidebar) {
+        if(auto uri = static_cast<const SidePanelApiImpl*>(this)->effective_sidebar_uri(extension_id.value)) {
+            return uri;
+        }
+    }
     auto extension = extension_for_id(extension_id);
     return extension ? extension->document_uri(kind) : std::nullopt;
 }
@@ -859,6 +1132,7 @@ WebExtensionsRuntimeImpl::set_platform_bridge(WebExtensionPlatformBridge bridge)
 {
     m_platform_bridge = std::move(bridge);
     static_cast<DeclarativeNetRequestImpl*>(this)->reapply_all_filters();
+    static_cast<WebRequestV2Impl*>(this)->reapply_all_filters();
 }
 
 const WebExtensionPlatformBridge&
@@ -916,12 +1190,45 @@ WebExtensionsRuntimeImpl::notify_tab_updated(
     static_cast<TabsV2Impl*>(this)->notify_tab_updated(tab_id, status, url, title);
 }
 
+void
+WebExtensionsRuntimeImpl::notify_web_request(
+    const std::string& phase,
+    int64_t tab_id,
+    const std::string& url,
+    const std::string& method,
+    const std::string& resource_type,
+    int status_code,
+    const std::string& error)
+{
+    static_cast<WebRequestV2Impl*>(this)->notify_web_request(
+        phase, tab_id, url, method, resource_type, status_code, error);
+}
+
+WebExtensionWebRequestDecision
+WebExtensionsRuntimeImpl::evaluate_web_request_navigation(
+    int64_t tab_id,
+    const std::string& url,
+    const std::string& method,
+    bool is_main_frame)
+{
+    return static_cast<WebRequestV2Impl*>(this)->evaluate_web_request_navigation(
+        tab_id, url, method, is_main_frame);
+}
+
+void
+WebExtensionsRuntimeImpl::trigger_side_panel_open(
+    ExtensionId extension_id,
+    std::optional<int64_t> tab_id)
+{
+    static_cast<SidePanelApiImpl*>(this)->trigger_open(extension_id.value, tab_id);
+}
+
 std::vector<std::string>
 WebExtensionsRuntimeImpl::script_source_for_extension(
     WebExtension* extension, v2::SecurityProfile security_profile)
 {
     std::vector<std::string> scripts;
-    scripts.reserve(ImplementsCount + 4);
+    scripts.reserve(ImplementsCount + 5);
     std::stringstream ss;
     ss << "(function(){" << std::endl;
     ss << "    window.__extern__ = {};" << std::endl;
@@ -929,14 +1236,29 @@ WebExtensionsRuntimeImpl::script_source_for_extension(
     scripts.push_back(ss.str());
     gather_script_source_for_extension(scripts, extension);
     scripts.push_back(WebExtensions::native_bridge_script());
+    auto effective_permissions = static_cast<const PermissionsImpl*>(this)
+        ->effective_permissions_for(extension->extension_id().value);
+    if(effective_permissions.empty()) {
+        effective_permissions = extension->permissions();
+    }
     scripts.push_back(WebExtensions::v2::native_bridge_script({
         .security_profile = security_profile,
-        .permissions = extension->permissions(),
+        .permissions = effective_permissions,
     }));
     const std::string extra_js = extra_apis_script_source(
-        extension->permissions(), security_profile);
+        effective_permissions, security_profile);
     if(!extra_js.empty()) {
         scripts.push_back(extra_js);
+    }
+    std::string manifest_json;
+    if(auto manifest_data = extension->resources().data_for_path("manifest.json")) {
+        manifest_json = strip_utf8_bom(std::string_view(
+            reinterpret_cast<const char*>(manifest_data->data), manifest_data->datalen));
+    }
+    const std::string extended_js = extended_apis_script_source(
+        effective_permissions, manifest_json, security_profile);
+    if(!extended_js.empty()) {
+        scripts.push_back(extended_js);
     }
     scripts.push_back(R"compat(
 (function(){
@@ -1062,6 +1384,10 @@ WebExtensionsRuntimeImpl::script_source_for_extension(
 void
 WebExtensionsRuntimeImpl::trigger_action_clicked(ExtensionId extension_id)
 {
+    if(static_cast<const SidePanelApiImpl*>(this)->open_panel_on_action_click(extension_id.value)) {
+        trigger_side_panel_open(std::move(extension_id), std::nullopt);
+        return;
+    }
     dispatch_action_clicked(m_profile_world, std::move(extension_id));
 }
 
@@ -1299,6 +1625,26 @@ WebExtensionsRuntimeImpl::configure_web_view(
                     script_world,
                     content_script_injection_time(content_script), frames);
             }
+        }
+
+        const auto registered_user_scripts = static_cast<const UserScriptsApiImpl*>(this)
+            ->registered_scripts_for_extension(extension->extension_id().value);
+        for(const auto& user_script : registered_user_scripts) {
+            const auto matches = content_script_match_patterns(user_script.matches);
+            if(matches.empty()) continue;
+            const std::string code = UserScriptsApiImpl::compile_user_script_source(*extension, user_script);
+            if(code.empty()) continue;
+            const auto exclude_matches = content_script_match_patterns(user_script.exclude_matches);
+            const std::string world_name = UserScriptsApiImpl::script_world_name(
+                extension->extension_id().value, user_script);
+            const auto injection_time = (user_script.run_at == "document_start")
+                ? WebViewScriptInjectionTime::document_start
+                : WebViewScriptInjectionTime::document_end;
+            const auto frames = user_script.all_frames
+                ? WebViewScriptFrames::all_frames
+                : WebViewScriptFrames::top_frame;
+            web_view_bridge.web_view_add_script(
+                matches, exclude_matches, code, world_name, injection_time, frames);
         }
     }
 

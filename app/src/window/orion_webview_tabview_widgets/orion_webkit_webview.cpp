@@ -53,6 +53,8 @@
 #include "window/orion_webview_tabview_widgets/scripts/safeguard_scripts.h"
 #include "window/orion_webview_tabview_widgets/scripts/page_tweaks_scripts.h"
 #include "window/orion_webview_tabview_widgets/scripts/markdown_viewer_scripts.h"
+#include "window/orion_webview_tabview_widgets/scripts/store_install_scripts.h"
+#include "window/extension_store_installer.h"
 #include "certificate_error_page_helper.h"
 #include "error_page_helper.h"
 #include "context_menu_helper.h"
@@ -1292,6 +1294,24 @@ open_link_in_preview_window(WebKitWebView* self, const char* new_uri)
     return TRUE;
 }
 
+static WebExtensionsRuntime*
+get_extensions_runtime_for_webview(WebKitWebView* webview)
+{
+    if (!webview) return nullptr;
+    GtkRoot* root = gtk_widget_get_root(GTK_WIDGET(webview));
+    if (!root || !MAIN_IS_WINDOW(root)) return nullptr;
+    return &main_window_get_current_extensions_runtime(MAIN_WINDOW(root));
+}
+
+static int64_t
+get_tab_id_for_webview(WebKitWebView* webview)
+{
+    if (!webview) return -1;
+    GtkWidget* ancestor = gtk_widget_get_ancestor(GTK_WIDGET(webview), ORION_WEBVIEW_TAB_CONTENT_TYPE);
+    if (!ancestor) return -1;
+    return orion_webview_tab_content_get_id(ORION_WEBVIEW_TAB_CONTENT(ancestor)).value;
+}
+
 static gboolean
 orion_webkit_webview_decide_policy_navigation(WebKitWebView* self, WebKitPolicyDecision* decision)
 {
@@ -1357,6 +1377,50 @@ orion_webkit_webview_decide_policy_navigation(WebKitWebView* self, WebKitPolicyD
         }
         webkit_policy_decision_ignore(decision);
         return TRUE;
+    }
+
+    if (new_uri && *new_uri) {
+        if (WebExtensionsRuntime* ext_runtime = get_extensions_runtime_for_webview(self)) {
+            const int64_t tab_id = get_tab_id_for_webview(self);
+            const char* raw_method = webkit_uri_request_get_http_method(request);
+            const std::string method = (raw_method && *raw_method) ? raw_method : "GET";
+            const char* target_frame = webkit_navigation_action_get_frame_name(nav_action);
+            const bool is_main_frame = (!target_frame || !*target_frame);
+
+            const auto wr_decision = ext_runtime->evaluate_web_request_navigation(
+                tab_id, new_uri, method, is_main_frame);
+            if (wr_decision.cancel) {
+                webkit_policy_decision_ignore(decision);
+                return TRUE;
+            }
+            if (wr_decision.redirect_url.has_value()
+                && !wr_decision.redirect_url->empty()
+                && *wr_decision.redirect_url != new_uri) {
+                webkit_policy_decision_ignore(decision);
+                struct WebRequestRedirectData {
+                    orion::gtk::WeakRefWrapper webview_weak;
+                    std::string redirect_uri;
+                };
+                auto* rdata = new WebRequestRedirectData{
+                    orion::gtk::WeakRefWrapper(G_OBJECT(self)),
+                    *wr_decision.redirect_url,
+                };
+                g_idle_add(+[](gpointer ud) -> gboolean {
+                    std::unique_ptr<WebRequestRedirectData> d(static_cast<WebRequestRedirectData*>(ud));
+                    if (auto strong = d->webview_weak.lock()) {
+                        webkit_web_view_load_uri(WEBKIT_WEB_VIEW(strong.get()), d->redirect_uri.c_str());
+                    }
+                    return G_SOURCE_REMOVE;
+                }, rdata);
+                return TRUE;
+            }
+            ext_runtime->notify_web_request(
+                "onBeforeRequest",
+                tab_id,
+                new_uri,
+                method,
+                is_main_frame ? "main_frame" : "sub_frame");
+        }
     }
 
     // Asynchronously resolve the per-site user agent from settings, then either replay
@@ -1543,6 +1607,60 @@ orion_webkit_webview_decide_policy_response(WebKitWebView* self, WebKitPolicyDec
 
     const bool is_main_frame =
         webkit_response_policy_decision_is_main_frame_main_resource(response_policy_decision);
+
+    if (response_uri && *response_uri) {
+        if (WebExtensionsRuntime* ext_runtime = get_extensions_runtime_for_webview(self)) {
+            const int status_code = response
+                ? static_cast<int>(webkit_uri_response_get_status_code(response))
+                : 0;
+            ext_runtime->notify_web_request(
+                "onHeadersReceived",
+                get_tab_id_for_webview(self),
+                response_uri,
+                "GET",
+                is_main_frame ? "main_frame" : "sub_frame",
+                status_code);
+        }
+    }
+
+    // Intercept .crx / .xpi extension packages directly into Cirrus's native extension installer
+    if (is_main_frame && response_uri && *response_uri &&
+        !g_str_has_prefix(response_uri, "chrome-extension://") &&
+        !g_str_has_prefix(response_uri, "moz-extension://") &&
+        orion::gtk::is_extension_package_url_or_mime(response_uri, mime_type))
+    {
+        GtkRoot* root = gtk_widget_get_root(GTK_WIDGET(self));
+        if (root && MAIN_IS_WINDOW(root)) {
+            webkit_policy_decision_ignore(decision);
+
+            struct ExtPkgInstallData {
+                orion::gtk::WeakRefWrapper win_weak;
+                orion::gtk::WeakRefWrapper webview_weak;
+                std::string url;
+            };
+            auto* data = new ExtPkgInstallData{
+                orion::gtk::WeakRefWrapper(G_OBJECT(root)),
+                orion::gtk::WeakRefWrapper(G_OBJECT(self)),
+                std::string(response_uri),
+            };
+            g_idle_add(+[](gpointer user_data) -> gboolean {
+                std::unique_ptr<ExtPkgInstallData> d(static_cast<ExtPkgInstallData*>(user_data));
+                auto win_strong = d->win_weak.lock();
+                auto wv_strong = d->webview_weak.lock();
+                if (win_strong && MAIN_IS_WINDOW(win_strong.get())) {
+                    orion::gtk::install_extension_from_remote_url(
+                        MAIN_WINDOW(win_strong.get()),
+                        wv_strong ? WEBKIT_WEB_VIEW(wv_strong.get()) : nullptr,
+                        d->url,
+                        {},
+                        {},
+                        std::nullopt);
+                }
+                return G_SOURCE_REMOVE;
+            }, data);
+            return TRUE;
+        }
+    }
 
     // Route main-frame inline PDFs to our built-in orion://pdf/ viewer
     if (is_main_frame && !is_attachment &&
@@ -1942,6 +2060,18 @@ orion_webkit_webview_load_changed(WebKitWebView* web_view, WebKitLoadEvent load_
             break;
         case WEBKIT_LOAD_FINISHED:
             evaluate_tls_status(self);
+            if (WebExtensionsRuntime* ext_runtime = get_extensions_runtime_for_webview(web_view)) {
+                const char* uri = webkit_web_view_get_uri(web_view);
+                if (uri && *uri) {
+                    ext_runtime->notify_web_request(
+                        "onCompleted",
+                        get_tab_id_for_webview(web_view),
+                        uri,
+                        "GET",
+                        "main_frame",
+                        200);
+                }
+            }
             //string = "finished";
             break;
         case WEBKIT_LOAD_REDIRECTED:
@@ -1982,6 +2112,17 @@ orion_webkit_webview_load_failed(WebKitWebView* web_view, WebKitLoadEvent load_e
         "while loading website \"%s\" - load_event: %d, Error message: \"%s\", code: %d",
         failing_uri, load_event, error->message, error_code
     );
+
+    if (WebExtensionsRuntime* ext_runtime = get_extensions_runtime_for_webview(web_view)) {
+        ext_runtime->notify_web_request(
+            "onErrorOccurred",
+            get_tab_id_for_webview(web_view),
+            failing_uri ? failing_uri : "",
+            "GET",
+            "main_frame",
+            0,
+            (error && error->message) ? error->message : "net::ERR_FAILED");
+    }
 
     if (error_code == 1) {
         ErrorPageBuilder(web_view)
@@ -4104,6 +4245,58 @@ register_markdown_viewer(OrionWebkitWebview* self)
     webkit_user_content_manager_add_script(mgr, kCachedMarkdownViewerScript);
 }
 
+static void
+on_store_install_message_received(
+    WebKitUserContentManager* /*mgr*/,
+    JSCValue* value,
+    gpointer user_data)
+{
+    OrionWebkitWebview* self = ORION_WEBKIT_WEBVIEW(user_data);
+    if (!self || !value || !jsc_value_is_string(value)) return;
+    GtkRoot* root = gtk_widget_get_root(GTK_WIDGET(self));
+    if (!root || !MAIN_IS_WINDOW(root)) return;
+
+    char* raw = jsc_value_to_string(value);
+    if (!raw) return;
+    std::string payload(raw);
+    g_free(raw);
+
+    orion::gtk::handle_store_install_message(
+        MAIN_WINDOW(root),
+        WEBKIT_WEB_VIEW(self),
+        payload);
+}
+
+static void
+register_store_install_handler(OrionWebkitWebview* self)
+{
+    WebKitUserContentManager* mgr = webkit_web_view_get_user_content_manager(WEBKIT_WEB_VIEW(self));
+    if (!mgr) return;
+
+    static WebKitUserScript* const kCachedStoreInstallScript = []() {
+        const std::string script = orion::gtk::get_store_install_script();
+        return webkit_user_script_new_for_world(
+            script.c_str(),
+            WEBKIT_USER_CONTENT_INJECT_TOP_FRAME,
+            WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_END,
+            orion::gtk::kStoreInstallScriptWorld,
+            nullptr,
+            nullptr);
+    }();
+
+    webkit_user_content_manager_add_script(mgr, kCachedStoreInstallScript);
+    webkit_user_content_manager_register_script_message_handler(
+        mgr,
+        orion::gtk::kStoreInstallMessageHandler,
+        orion::gtk::kStoreInstallScriptWorld);
+    g_signal_connect_object(
+        mgr,
+        "script-message-received::orionStoreInstall",
+        G_CALLBACK(on_store_install_message_received),
+        self,
+        G_CONNECT_DEFAULT);
+}
+
 static constexpr const char* kTopBarColorWorld = "orion-top-bar-color-world";
 
 static void
@@ -4696,6 +4889,7 @@ orion_webview_constructed(GObject* object)
     register_page_tweaks_disable_sticky_handlers(self);
     register_orion_internals_handler(self);
     register_markdown_viewer(self);
+    register_store_install_handler(self);
     register_top_bar_color_observer(self);
     register_selection_observer(self);
     register_crash_recovery_handler(self);

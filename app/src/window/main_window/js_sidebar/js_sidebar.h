@@ -3,6 +3,9 @@
 #include <gtk/gtk.h>
 #include <adwaita.h>
 
+#include <cstdint>
+#include <string_view>
+
 #define APP_TYPE_JS_SIDEBAR (js_sidebar_get_type())
 
 G_DECLARE_FINAL_TYPE(JsSidebar, js_sidebar, APP, JS_SIDEBAR, GtkBox)
@@ -17,5 +20,12 @@ void js_sidebar_add_content(JsSidebar* self, int32_t epoch, std::string_view con
 
 char* js_sidebar_get_content(JsSidebar* self);
 
-
 bool js_sidebar_match_epoch(JsSidebar* self, int32_t epoch);
+
+void js_sidebar_show_extension_panel(
+    JsSidebar* self,
+    const char* extension_id,
+    const char* title,
+    GtkWidget* webview);
+void js_sidebar_clear_extension_panel(JsSidebar* self, const char* extension_id_or_null);
+const char* js_sidebar_get_active_extension_id(JsSidebar* self);

@@ -36,6 +36,7 @@ add_executable(${APPLICATION_COMMAND}
   src/app_password_storage.cpp
   src/app_profile_data_holder.cpp
   src/platform/libsecret/libsecret.cpp
+  src/platform/linux_notification_provider.cpp
   src/accel/accel.cpp
   src/util/activity_monitor_reporter.cpp
   src/util/adaptive_refresh.cpp
@@ -203,6 +204,8 @@ add_executable(${APPLICATION_COMMAND}
   src/window/window_list_popover.cpp
   src/window/window_list_box.cpp
   src/window/add_web_extension_dialog.cpp
+  src/window/extension_permission_prompt.cpp
+  src/window/extension_store_installer.cpp
   src/window/clear_history_dialog.cpp
   src/window/yes_cancel_dialog.cpp
   src/window/import_from_url_dialog.cpp
@@ -268,6 +271,7 @@ add_executable(${APPLICATION_COMMAND}
   src/window/orion_webview_tabview_widgets/scripts/certificate_warning_scripts.cpp
   src/window/orion_webview_tabview_widgets/scripts/orion_internals_scripts.cpp
   src/window/orion_webview_tabview_widgets/scripts/markdown_viewer_scripts.cpp
+  src/window/orion_webview_tabview_widgets/scripts/store_install_scripts.cpp
 
   src/window/tab_switcher.cpp
   src/window/set_default_search_engine_dialog.cpp
@@ -1006,4 +1010,30 @@ if(DEW_BUILD_TESTS)
         -fno-exceptions
     )
     add_test(NAME cirrus_markdown_viewer_tests COMMAND cirrus_markdown_viewer_tests)
+
+    add_executable(cirrus_extension_host_tests
+        tests/extension_host_tests.cpp
+        src/window/orion_webview_tabview_widgets/scripts/store_install_scripts.cpp
+        src/platform/linux_notification_provider.cpp
+    )
+    target_include_directories(cirrus_extension_host_tests PRIVATE
+        src
+        src/core_module
+        src/core_module/common
+    )
+    set_property(TARGET cirrus_extension_host_tests PROPERTY CXX_STANDARD 20)
+    target_compile_options(cirrus_extension_host_tests PRIVATE
+        -Wall
+        -Wextra
+        -Wpedantic
+        -Werror
+        -Wno-unused-parameter
+        -fno-exceptions
+    )
+    target_link_libraries(cirrus_extension_host_tests PRIVATE
+        orion_core
+        orion_common
+        PkgConfig::GTK4
+    )
+    add_test(NAME cirrus_extension_host_tests COMMAND cirrus_extension_host_tests)
 endif()

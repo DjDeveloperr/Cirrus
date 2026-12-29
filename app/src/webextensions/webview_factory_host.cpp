@@ -24,6 +24,8 @@
 #if defined(ENABLE_WEBKIT) && ENABLE_WEBKIT
 #   include "util/activity_monitor_reporter.h"
 #   include "window/main_window/main_window.h"
+#   include "window/main_window/js_sidebar/js_sidebar.h"
+#   include "window/extension_permission_prompt.h"
 #   include "window/orion_webview_tabview_widgets/orion_webview_tab_content.h"
 #   include "window/orion_webview_tabview_widgets/orion_webkit_webview.h"
 #   include <jsc/jsc.h>
@@ -136,6 +138,8 @@ private:
     orion::ObserverId m_spellcheck_setting_observer{};
     ContentFilterStore m_filter_store{};
     std::map<orion::ExtensionId, WebViewRef> m_background_web_views;
+    std::map<orion::ExtensionId, WebViewRef> m_offscreen_web_views;
+    std::map<orion::ExtensionId, WebViewRef> m_side_panel_web_views;
 };
 
 WebExtensionWebViewFactoryImpl::WebExtensionWebViewFactoryImpl(
@@ -169,6 +173,8 @@ WebExtensionWebViewFactoryImpl::~WebExtensionWebViewFactoryImpl()
     global_webview_factory_count.fetch_sub(1, std::memory_order_relaxed);
 
     m_background_web_views.clear();
+    m_offscreen_web_views.clear();
+    m_side_panel_web_views.clear();
     for(auto& [id, filter] : m_dnr_filters) {
         if(filter) {
             webkit_user_content_filter_unref(filter);
@@ -233,6 +239,25 @@ find_tab_content_by_id(
         }
     }
     return {nullptr, nullptr};
+}
+
+MainWindow*
+find_active_or_first_main_window(
+    orion::ProfileId profile_id,
+    orion::PrivateMode private_mode)
+{
+    auto wins = matching_main_windows(profile_id, private_mode);
+    if(wins.empty()) return nullptr;
+    if(GApplication* app = g_application_get_default(); app && GTK_IS_APPLICATION(app)) {
+        GtkWindow* active = gtk_application_get_active_window(GTK_APPLICATION(app));
+        if(active && MAIN_IS_WINDOW(active)) {
+            MainWindow* active_mw = MAIN_WINDOW(active);
+            for(MainWindow* w : wins) {
+                if(w == active_mw) return w;
+            }
+        }
+    }
+    return wins.front();
 }
 
 WebExtensionCookie
@@ -959,6 +984,505 @@ WebExtensionWebViewFactoryImpl::initialize_platform()
         }
     };
 
+    bridge.open_side_panel = [weak_factory, pid, pmode](
+        const std::string& extension_id,
+        const std::string& title,
+        const std::string& uri,
+        std::optional<int64_t> tab_id,
+        std::function<void(std::optional<std::string>)> completion)
+    {
+        auto factory = weak_factory.lock();
+        if(!factory) {
+            if(completion) completion(std::string("Factory unavailable"));
+            return;
+        }
+        auto* impl = static_cast<WebExtensionWebViewFactoryImpl*>(factory.get());
+        MainWindow* win = nullptr;
+        if(tab_id.has_value()) {
+            win = find_tab_content_by_id(pid, pmode, *tab_id).first;
+        }
+        if(!win) {
+            win = find_active_or_first_main_window(pid, pmode);
+        }
+        if(!win) {
+            if(completion) completion(std::string("No browser window available for side panel"));
+            return;
+        }
+        AdwOverlaySplitView* split = main_window_get_js_sidebar_split_view(win);
+        GtkWidget* sidebar_widget = split ? adw_overlay_split_view_get_sidebar(split) : nullptr;
+        if(!split || !sidebar_widget || !APP_IS_JS_SIDEBAR(sidebar_widget)) {
+            if(completion) completion(std::string("Sidebar container unavailable"));
+            return;
+        }
+
+        const orion::ExtensionId ext_id(extension_id);
+        auto it = impl->m_side_panel_web_views.find(ext_id);
+        WebKitWebView* panel_wv = nullptr;
+        if(it != impl->m_side_panel_web_views.end() && it->second) {
+            panel_wv = WEBKIT_WEB_VIEW(it->second.get());
+            const char* cur = webkit_web_view_get_uri(panel_wv);
+            if(!cur || uri != cur) {
+                webkit_web_view_load_uri(panel_wv, uri.c_str());
+            }
+        } else {
+            WebViewRef wv = impl->sync_web_view_common(nullptr, /*is_background_view=*/false);
+            if(!wv) {
+                if(completion) completion(std::string("Failed to create side panel view"));
+                return;
+            }
+            panel_wv = WEBKIT_WEB_VIEW(wv.get());
+            g_object_set_data(
+                G_OBJECT(panel_wv),
+                "orion-extension-view-kind",
+                const_cast<char*>("side_panel"));
+            webkit_web_view_load_uri(panel_wv, uri.c_str());
+            impl->m_side_panel_web_views[ext_id] = std::move(wv);
+        }
+
+        js_sidebar_show_extension_panel(
+            APP_JS_SIDEBAR(sidebar_widget),
+            extension_id.c_str(),
+            title.c_str(),
+            GTK_WIDGET(panel_wv));
+        adw_overlay_split_view_set_show_sidebar(split, TRUE);
+        if(completion) completion(std::nullopt);
+    };
+
+    bridge.close_side_panel = [weak_factory, pid, pmode](const std::string& extension_id) {
+        for(MainWindow* win : matching_main_windows(pid, pmode)) {
+            AdwOverlaySplitView* split = main_window_get_js_sidebar_split_view(win);
+            GtkWidget* sidebar_widget = split ? adw_overlay_split_view_get_sidebar(split) : nullptr;
+            if(split && sidebar_widget && APP_IS_JS_SIDEBAR(sidebar_widget)) {
+                JsSidebar* sb = APP_JS_SIDEBAR(sidebar_widget);
+                const char* active_id = js_sidebar_get_active_extension_id(sb);
+                if(active_id && extension_id == active_id) {
+                    js_sidebar_clear_extension_panel(sb, extension_id.c_str());
+                    adw_overlay_split_view_set_show_sidebar(split, FALSE);
+                }
+            }
+        }
+        if(auto factory = weak_factory.lock()) {
+            auto* impl = static_cast<WebExtensionWebViewFactoryImpl*>(factory.get());
+            impl->m_side_panel_web_views.erase(orion::ExtensionId(extension_id));
+        }
+    };
+
+    bridge.create_offscreen_document = [weak_factory](
+        const std::string& extension_id,
+        const std::string& uri,
+        const std::vector<std::string>& /*reasons*/,
+        const std::string& /*justification*/,
+        std::function<void(std::optional<std::string>)> completion)
+    {
+        auto factory = weak_factory.lock();
+        if(!factory) {
+            if(completion) completion(std::string("Factory unavailable"));
+            return;
+        }
+        auto* impl = static_cast<WebExtensionWebViewFactoryImpl*>(factory.get());
+        const orion::ExtensionId ext_id(extension_id);
+        if(impl->m_offscreen_web_views.contains(ext_id)) {
+            if(completion) completion(std::string("Only a single offscreen document may be created."));
+            return;
+        }
+        WebViewRef wv = impl->sync_web_view_common(nullptr, /*is_background_view=*/true);
+        if(!wv) {
+            if(completion) completion(std::string("Failed to create offscreen document"));
+            return;
+        }
+        g_object_set_data(
+            G_OBJECT(wv.get()),
+            "orion-extension-view-kind",
+            const_cast<char*>("offscreen"));
+        webkit_web_view_load_uri(WEBKIT_WEB_VIEW(wv.get()), uri.c_str());
+        impl->m_offscreen_web_views[ext_id] = std::move(wv);
+        if(completion) completion(std::nullopt);
+    };
+
+    bridge.close_offscreen_document = [weak_factory](
+        const std::string& extension_id,
+        std::function<void(std::optional<std::string>)> completion)
+    {
+        auto factory = weak_factory.lock();
+        if(!factory) {
+            if(completion) completion(std::string("Factory unavailable"));
+            return;
+        }
+        auto* impl = static_cast<WebExtensionWebViewFactoryImpl*>(factory.get());
+        const orion::ExtensionId ext_id(extension_id);
+        auto it = impl->m_offscreen_web_views.find(ext_id);
+        if(it == impl->m_offscreen_web_views.end()) {
+            if(completion) completion(std::string("No current offscreen document."));
+            return;
+        }
+        impl->m_offscreen_web_views.erase(it);
+        if(completion) completion(std::nullopt);
+    };
+
+    bridge.has_offscreen_document = [weak_factory](const std::string& extension_id) -> bool {
+        auto factory = weak_factory.lock();
+        if(!factory) return false;
+        auto* impl = static_cast<WebExtensionWebViewFactoryImpl*>(factory.get());
+        return impl->m_offscreen_web_views.contains(orion::ExtensionId(extension_id));
+    };
+
+    bridge.request_permissions = [pid, pmode](
+        const std::string& /*extension_id*/,
+        const std::string& extension_name,
+        const std::vector<std::string>& permissions,
+        const std::vector<std::string>& origins,
+        std::function<void(bool)> completion)
+    {
+        MainWindow* win = find_active_or_first_main_window(pid, pmode);
+        if(!win) {
+            if(completion) completion(false);
+            return;
+        }
+        orion::gtk::show_extension_permission_prompt(
+            GTK_WIDGET(win),
+            extension_name,
+            permissions,
+            origins,
+            std::move(completion));
+    };
+
+    bridge.start_download = [pid](
+        const std::string& url,
+        const std::optional<std::string>& filename,
+        bool /*save_as*/,
+        std::function<void(std::optional<int64_t>, std::optional<std::string>)> completion)
+    {
+        orion::Uri parsed = orion::Uri::parse_strict(url.c_str());
+        if(parsed.known_scheme() != orion::Uri::Scheme::http
+            && parsed.known_scheme() != orion::Uri::Scheme::https) {
+            if(completion) completion(std::nullopt, std::string("Unsupported download URL scheme"));
+            return;
+        }
+        orion::CreateDownloadQuery query{};
+        query.timestamp = orion::tm::unix_time_utc64_now();
+        query.operation_state = orion::DownloadOperationState::downloading;
+        query.origin_uri = url;
+        query.profile_id = pid;
+        if(filename.has_value() && !filename->empty()) {
+            query.name = orion::sanitize_download_filename(*filename);
+        }
+
+        global_core_api->create_download(
+            query,
+            [pid, url, filename, completion = std::move(completion)](
+                orion::CreateDownloadReply reply) mutable {
+                if(reply.err) {
+                    if(completion) completion(std::nullopt, reply.err.message());
+                    return;
+                }
+                const orion::DownloadId download_id = reply.id;
+                std::shared_ptr<orion::Downloader> downloader = global_core_api->create_downloader();
+                if(!downloader) {
+                    if(completion) completion(std::nullopt, std::string("Downloader unavailable"));
+                    return;
+                }
+                struct ProgressState {
+                    size_t received = 0;
+                    size_t total = 0;
+                };
+                auto progress = std::make_shared<ProgressState>();
+                downloader->set_uri(url);
+                downloader->set_progress_cb([progress](const orion::Downloader::Progress& p) {
+                    progress->received = p.total_received;
+                    progress->total = p.content_length;
+                });
+                downloader->set_finished_cb([download_id, progress](orion::Error err) {
+                    auto* id_ptr = new orion::DownloadId(download_id);
+                    g_idle_add_full(
+                        G_PRIORITY_DEFAULT,
+                        [](gpointer ud) -> gboolean {
+                            auto* idp = static_cast<orion::DownloadId*>(ud);
+                            if(OrionApp* app = ORION_APP(g_application_get_default())) {
+                                orion_app_remove_download_for_id(app, *idp);
+                            }
+                            return G_SOURCE_REMOVE;
+                        },
+                        id_ptr,
+                        [](gpointer ud) { delete static_cast<orion::DownloadId*>(ud); });
+
+                    orion::UpdateDownloadQuery upd{};
+                    upd.id = download_id;
+                    upd.update_operation_state = true;
+                    upd.operation_state = err
+                        ? (err.code() == orion::ErrorCode::cancelled
+                            ? orion::DownloadOperationState::cancelled
+                            : orion::DownloadOperationState::failed)
+                        : orion::DownloadOperationState::finished;
+                    upd.update_current_size = true;
+                    upd.current_size = progress->received;
+                    upd.update_total_size = true;
+                    upd.total_size = std::max(progress->total, progress->received);
+                    global_core_api->update_downloads({upd}, [](orion::Error){});
+                });
+
+                auto start_to_dest = [download_id, pid, downloader](const std::string& rec_name) {
+                    orion::get_download_destination(
+                        pid,
+                        rec_name,
+                        [download_id, downloader](bool ok, std::filesystem::path target) {
+                            if(!ok) {
+                                downloader->cancel();
+                                return;
+                            }
+                            downloader->set_overwrite_existing(true);
+                            downloader->set_target_path(target);
+                            orion::UpdateDownloadQuery upd{};
+                            upd.id = download_id;
+                            upd.update_name = true;
+                            upd.name = target.filename().string();
+                            upd.update_path = true;
+                            upd.path = target.parent_path().string();
+                            global_core_api->update_downloads({upd}, [](orion::Error){});
+                        });
+                };
+
+                if(filename.has_value() && !filename->empty()) {
+                    const std::string explicit_name = orion::sanitize_download_filename(*filename);
+                    downloader->set_recommended_filename_cb(
+                        [start_to_dest, explicit_name](const std::string&) {
+                            start_to_dest(explicit_name);
+                        });
+                } else {
+                    downloader->set_recommended_filename_cb(start_to_dest);
+                }
+
+                downloader->start_download();
+                if(OrionApp* app = ORION_APP(g_application_get_default())) {
+                    orion_app_add_download_with_id(app, downloader, download_id);
+                }
+                if(completion) completion(download_id.value, std::nullopt);
+            });
+    };
+
+    bridge.open_download = [](int64_t download_id) -> bool {
+        if(!global_core_api || download_id <= 0) return false;
+        global_core_api->get_downloads({orion::DownloadId(download_id)}, [](orion::GetDownloadsReply reply) {
+            if(reply.err || reply.downloads.empty()) return;
+            const auto& dl = reply.downloads.front();
+            if(dl.operation_state == orion::DownloadOperationState::finished) {
+                std::filesystem::path path = std::filesystem::path(dl.path) / dl.name;
+                UNIQUE_PTR(GFile, g_object_unref) file(g_file_new_for_path(path.c_str()));
+                UNIQUE_PTR(GtkFileLauncher, g_object_unref) launcher(gtk_file_launcher_new(file.get()));
+                gtk_file_launcher_launch(launcher.get(), nullptr, nullptr, nullptr, nullptr);
+            } else if(dl.operation_state == orion::DownloadOperationState::downloading) {
+                if(OrionApp* app = ORION_APP(g_application_get_default())) {
+                    orion_app_schedule_download_for_opening(app, dl.id);
+                }
+            }
+        });
+        return true;
+    };
+
+    bridge.show_download = [](int64_t download_id) -> bool {
+        if(!global_core_api || download_id <= 0) return false;
+        global_core_api->get_downloads({orion::DownloadId(download_id)}, [](orion::GetDownloadsReply reply) {
+            if(reply.err || reply.downloads.empty()) return;
+            const auto& dl = reply.downloads.front();
+            std::filesystem::path path = std::filesystem::path(dl.path) / dl.name;
+            std::error_code ec;
+            if(std::filesystem::exists(path, ec) && !ec) {
+                UNIQUE_PTR(GFile, g_object_unref) file(g_file_new_for_path(path.c_str()));
+                UNIQUE_PTR(GtkFileLauncher, g_object_unref) launcher(gtk_file_launcher_new(file.get()));
+                gtk_file_launcher_open_containing_folder(launcher.get(), nullptr, nullptr, nullptr, nullptr);
+            } else if(std::filesystem::is_directory(path.parent_path(), ec) && !ec) {
+                UNIQUE_PTR(GFile, g_object_unref) file(g_file_new_for_path(path.parent_path().c_str()));
+                UNIQUE_PTR(GtkFileLauncher, g_object_unref) launcher(gtk_file_launcher_new(file.get()));
+                gtk_file_launcher_launch(launcher.get(), nullptr, nullptr, nullptr, nullptr);
+            }
+        });
+        return true;
+    };
+
+    bridge.show_default_download_folder = []() -> bool {
+        const gchar* path = g_get_user_special_dir(G_USER_DIRECTORY_DOWNLOAD);
+        if(!path || !*path) return false;
+        UNIQUE_PTR(GFile, g_object_unref) file(g_file_new_for_path(path));
+        UNIQUE_PTR(GtkFileLauncher, g_object_unref) launcher(gtk_file_launcher_new(file.get()));
+        gtk_file_launcher_launch(launcher.get(), nullptr, nullptr, nullptr, nullptr);
+        return true;
+    };
+
+    bridge.cancel_download = [](int64_t download_id) -> bool {
+        OrionApp* app = ORION_APP(g_application_get_default());
+        if(!app || download_id <= 0) return false;
+        const orion::DownloadId id(download_id);
+        auto dl = orion_app_get_downloader_for_id(app, id);
+        if(auto* downloader = std::get_if<std::shared_ptr<orion::Downloader>>(&dl)) {
+            (*downloader)->cancel();
+            return true;
+        }
+        if(auto* wk_weak = std::get_if<orion::gtk::WeakRefWrapper>(&dl)) {
+            if(auto wk_strong = wk_weak->lock()) {
+                webkit_download_cancel(WEBKIT_DOWNLOAD(wk_strong.get()));
+                return true;
+            }
+        }
+        return false;
+    };
+
+    bridge.launch_web_auth_flow = [weak_factory, pid, pmode](
+        const std::string& url,
+        bool interactive,
+        const std::string& redirect_prefix,
+        std::function<void(std::optional<std::string>, std::optional<std::string>)> completion)
+    {
+        auto factory = weak_factory.lock();
+        if(!factory) {
+            if(completion) completion(std::nullopt, std::string("Factory unavailable"));
+            return;
+        }
+        orion::Uri parsed = orion::Uri::parse_strict(url.c_str());
+        const bool is_https = parsed.known_scheme() == orion::Uri::Scheme::https;
+        const bool is_loopback_http = parsed.known_scheme() == orion::Uri::Scheme::http
+            && (parsed.authority() == "localhost"
+                || parsed.authority().starts_with("localhost:")
+                || parsed.authority() == "127.0.0.1"
+                || parsed.authority().starts_with("127.0.0.1:"));
+        if(!is_https && !is_loopback_http) {
+            if(completion) completion(std::nullopt, std::string("Auth URL must use https://"));
+            return;
+        }
+
+        auto* impl = static_cast<WebExtensionWebViewFactoryImpl*>(factory.get());
+        WebKitNetworkSession* session = impl->sync_network_session();
+        WebKitWebView* auth_wv = WEBKIT_WEB_VIEW(g_object_new(
+            WEBKIT_TYPE_WEB_VIEW,
+            "network-session", session,
+            nullptr));
+
+        GtkWindow* popup = GTK_WINDOW(gtk_window_new());
+        gtk_window_set_title(popup, "Sign In");
+        gtk_window_set_default_size(popup, 540, 680);
+        gtk_window_set_destroy_with_parent(popup, TRUE);
+        if(MainWindow* parent_win = find_active_or_first_main_window(pid, pmode)) {
+            gtk_window_set_transient_for(popup, GTK_WINDOW(parent_win));
+        }
+        gtk_window_set_child(popup, GTK_WIDGET(auth_wv));
+
+        struct AuthFlowState {
+            std::string redirect_prefix;
+            std::function<void(std::optional<std::string>, std::optional<std::string>)> cb;
+            orion::gtk::WeakRefWrapper window_weak;
+            guint timeout_id = 0;
+            bool settled = false;
+
+            void settle(std::optional<std::string> redirect_url, std::optional<std::string> error) {
+                if(settled) return;
+                settled = true;
+                if(timeout_id != 0) {
+                    g_source_remove(timeout_id);
+                    timeout_id = 0;
+                }
+                auto callback = std::move(cb);
+                if(auto win = window_weak.lock()) {
+                    gtk_window_destroy(GTK_WINDOW(win.get()));
+                }
+                if(callback) callback(std::move(redirect_url), std::move(error));
+            }
+        };
+
+        auto state = std::make_shared<AuthFlowState>();
+        state->redirect_prefix = redirect_prefix;
+        state->cb = std::move(completion);
+        state->window_weak = orion::gtk::WeakRefWrapper(G_OBJECT(popup));
+
+        auto* policy_state = new std::shared_ptr<AuthFlowState>(state);
+        g_signal_connect_data(
+            auth_wv,
+            "decide-policy",
+            G_CALLBACK(+[](WebKitWebView* /*wv*/, WebKitPolicyDecision* decision, WebKitPolicyDecisionType type, gpointer ud) -> gboolean {
+                auto& st = *static_cast<std::shared_ptr<AuthFlowState>*>(ud);
+                if(st->settled || type != WEBKIT_POLICY_DECISION_TYPE_NAVIGATION_ACTION) {
+                    return FALSE;
+                }
+                WebKitNavigationAction* action = webkit_navigation_policy_decision_get_navigation_action(
+                    WEBKIT_NAVIGATION_POLICY_DECISION(decision));
+                WebKitURIRequest* req = action ? webkit_navigation_action_get_request(action) : nullptr;
+                const char* req_uri = req ? webkit_uri_request_get_uri(req) : nullptr;
+                if(req_uri && !st->redirect_prefix.empty()
+                    && std::string_view(req_uri).starts_with(st->redirect_prefix)) {
+                    webkit_policy_decision_ignore(decision);
+                    st->settle(std::string(req_uri), std::nullopt);
+                    return TRUE;
+                }
+                return FALSE;
+            }),
+            policy_state,
+            [](gpointer ud, GClosure*) { delete static_cast<std::shared_ptr<AuthFlowState>*>(ud); },
+            G_CONNECT_DEFAULT);
+
+        auto* uri_state = new std::shared_ptr<AuthFlowState>(state);
+        g_signal_connect_data(
+            auth_wv,
+            "notify::uri",
+            G_CALLBACK(+[](WebKitWebView* wv, GParamSpec*, gpointer ud) {
+                auto& st = *static_cast<std::shared_ptr<AuthFlowState>*>(ud);
+                if(st->settled || st->redirect_prefix.empty()) return;
+                const char* cur = webkit_web_view_get_uri(wv);
+                if(cur && std::string_view(cur).starts_with(st->redirect_prefix)) {
+                    st->settle(std::string(cur), std::nullopt);
+                }
+            }),
+            uri_state,
+            [](gpointer ud, GClosure*) { delete static_cast<std::shared_ptr<AuthFlowState>*>(ud); },
+            G_CONNECT_DEFAULT);
+
+        auto* close_state = new std::shared_ptr<AuthFlowState>(state);
+        g_signal_connect_data(
+            popup,
+            "close-request",
+            G_CALLBACK(+[](GtkWindow*, gpointer ud) -> gboolean {
+                auto& st = *static_cast<std::shared_ptr<AuthFlowState>*>(ud);
+                if(!st->settled) {
+                    st->settle(std::nullopt, std::string("The user did not approve access."));
+                }
+                return FALSE;
+            }),
+            close_state,
+            [](gpointer ud, GClosure*) { delete static_cast<std::shared_ptr<AuthFlowState>*>(ud); },
+            G_CONNECT_DEFAULT);
+
+        if(!interactive) {
+            auto* load_state = new std::shared_ptr<AuthFlowState>(state);
+            g_signal_connect_data(
+                auth_wv,
+                "load-changed",
+                G_CALLBACK(+[](WebKitWebView*, WebKitLoadEvent ev, gpointer ud) {
+                    auto& st = *static_cast<std::shared_ptr<AuthFlowState>*>(ud);
+                    if(!st->settled && ev == WEBKIT_LOAD_FINISHED) {
+                        st->settle(std::nullopt, std::string("User interaction required."));
+                    }
+                }),
+                load_state,
+                [](gpointer ud, GClosure*) { delete static_cast<std::shared_ptr<AuthFlowState>*>(ud); },
+                G_CONNECT_DEFAULT);
+
+            auto* timeout_state = new std::shared_ptr<AuthFlowState>(state);
+            state->timeout_id = g_timeout_add_seconds_full(
+                G_PRIORITY_DEFAULT,
+                10,
+                +[](gpointer ud) -> gboolean {
+                    auto& st = *static_cast<std::shared_ptr<AuthFlowState>*>(ud);
+                    st->timeout_id = 0;
+                    if(!st->settled) {
+                        st->settle(std::nullopt, std::string("User interaction required."));
+                    }
+                    return G_SOURCE_REMOVE;
+                },
+                timeout_state,
+                [](gpointer ud) { delete static_cast<std::shared_ptr<AuthFlowState>*>(ud); });
+        } else {
+            gtk_window_present(popup);
+        }
+
+        webkit_web_view_load_uri(auth_wv, url.c_str());
+    };
+
     runtime->set_platform_bridge(std::move(bridge));
 }
 
@@ -967,6 +1491,8 @@ WebExtensionWebViewFactoryImpl::update_background_pages(const WebExtensionBackgr
 {
     for(const orion::ExtensionId& extension_id : change.deleted) {
         m_background_web_views.erase(extension_id);
+        m_offscreen_web_views.erase(extension_id);
+        m_side_panel_web_views.erase(extension_id);
     }
     for(const WebExtensionBackgroundPage& background_page : change.created) {
         WebViewRef web_view = sync_web_view_common(nullptr, /*is_background_view=*/true);

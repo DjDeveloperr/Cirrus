@@ -20,6 +20,7 @@
 #include <core/webextensions/private/i18n.h>
 #include <core/webextensions/private/test.h>
 #include <core/webextensions/private/extra_apis.h>
+#include <core/webextensions/private/extended_apis.h>
 
 namespace WebExtensions {
 
@@ -99,6 +100,10 @@ class WebExtensionsRuntimeImpl :
         StorageAreaManagedV2Impl, StorageAreaSessionV2Impl,
         I18nImpl, WindowsImpl, ScriptingV2Impl,
         CommandsImpl, CookiesImpl, DeclarativeNetRequestImpl,
+        BookmarksApiImpl, HistoryApiImpl, DownloadsApiImpl,
+        SidePanelApiImpl, OffscreenApiImpl, UserScriptsApiImpl,
+        ManagementApiImpl, SessionsApiImpl, IdentityApiImpl,
+        PrivacyProxyApiImpl,
         PageAction, TestImpl>
 {
 public:
@@ -147,6 +152,22 @@ public:
         const std::optional<std::string>& status,
         const std::optional<std::string>& url,
         const std::optional<std::string>& title) override;
+    void notify_web_request(
+        const std::string& phase,
+        int64_t tab_id,
+        const std::string& url,
+        const std::string& method,
+        const std::string& resource_type,
+        int status_code = 0,
+        const std::string& error = {}) override;
+    WebExtensionWebRequestDecision evaluate_web_request_navigation(
+        int64_t tab_id,
+        const std::string& url,
+        const std::string& method,
+        bool is_main_frame) override;
+    void trigger_side_panel_open(
+        orion::ExtensionId extension_id,
+        std::optional<int64_t> tab_id = std::nullopt) override;
 protected:
     detached_task dispatch_action_clicked(
         std::weak_ptr<orion::bridge::ProfileWorld> profile_world,

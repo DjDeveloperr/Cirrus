@@ -2,6 +2,8 @@
 #include <common/src/zipper.h>
 #include <core/webextensions/extension.h>
 #include <core/webextensions/package_inspector.h>
+#include <core/webextensions/private/extended_apis.h>
+#include <core/webextensions/private/webrequest_v2.h>
 #include <core/webextensions/private/context_menus_v2.h>
 #include <core/webextensions/private/extension_api.h>
 #include <core/webextensions/private/i18n.h>
@@ -643,6 +645,60 @@ test_real_crx_dir_if_configured()
     CHECK(tested > 0);
 }
 
+void
+test_extended_webextension_apis_and_webrequest()
+{
+    using namespace WebExtensions;
+    const std::string script = extended_apis_script_source(
+        {
+            "bookmarks",
+            "history",
+            "downloads",
+            "sidePanel",
+            "offscreen",
+            "userScripts",
+            "management",
+            "sessions",
+            "identity",
+            "privacy",
+            "proxy",
+            "webRequest",
+            "webRequestBlocking",
+        },
+        R"({"manifest_version":3,"name":"TestExt","version":"1.0"})",
+        v2::SecurityProfile::BackgroundScript);
+    CHECK(!script.empty());
+    CHECK(extended_apis_script_source({"bookmarks"}, "{}", v2::SecurityProfile::ContentScript).empty());
+    CHECK(script.find("bookmarks") != std::string::npos);
+    CHECK(script.find("history") != std::string::npos);
+    CHECK(script.find("downloads") != std::string::npos);
+    CHECK(script.find("sidePanel") != std::string::npos);
+    CHECK(script.find("sidebarAction") != std::string::npos);
+    CHECK(script.find("offscreen") != std::string::npos);
+    CHECK(script.find("userScripts") != std::string::npos);
+    CHECK(script.find("management") != std::string::npos);
+    CHECK(script.find("sessions") != std::string::npos);
+    CHECK(script.find("identity") != std::string::npos);
+    CHECK(script.find("privacy") != std::string::npos);
+    CHECK(script.find("proxy") != std::string::npos);
+
+    WebRequestV2Impl wr;
+    wr.on_listener_event(
+        "ext-test-1",
+        "onBeforeRequest",
+        "add",
+        1,
+        "world-1",
+        R"({"filter":{"urls":["*://ads.example.com/*"],"types":["main_frame"]},"extraInfoSpec":["blocking"]})");
+    auto blocked = wr.evaluate_web_request_navigation(1, "https://ads.example.com/banner", "GET", true);
+    CHECK(blocked.cancel);
+    auto allowed = wr.evaluate_web_request_navigation(1, "https://safe.example.com/home", "GET", true);
+    CHECK(!allowed.cancel);
+    wr.clear_extension("ext-test-1");
+    auto after_clear = wr.evaluate_web_request_navigation(1, "https://ads.example.com/banner", "GET", true);
+    CHECK(!after_clear.cancel);
+}
+
 } // namespace
 
 int
@@ -656,6 +712,7 @@ main()
     test_crx2_crx3_and_malformed_archives(tmp_dir);
     test_chrome_mv2_and_webstore_urls(tmp_dir);
     test_safari_webextensions_and_native_rejection(tmp_dir);
+    test_extended_webextension_apis_and_webrequest();
     test_real_crx_dir_if_configured();
 
     std::filesystem::remove_all(tmp_dir, ec);

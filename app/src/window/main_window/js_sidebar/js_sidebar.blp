@@ -19,8 +19,9 @@ template $JsSidebar: Box {
       margin-bottom: 8;
       [center]
       Label title_label {
-        //this will be set programatically to the title of the programmable button last triggering an action
+        //this will be set programatically to the title of the programmable button or extension side panel
         label: _("Programmable Button");
+        ellipsize: end;
       }
 
       [end]
@@ -29,16 +30,34 @@ template $JsSidebar: Box {
 
         clicked => $on_close_clicked();
         accessibility {
-          label: _("Close programmable button output sidebar");
+          label: _("Close sidebar");
         }
       }
     }
 
-    content: ScrolledWindow {
-      TextView text_view {
-        editable: false;
-        hexpand:true;
-        vexpand:true;
+    content: Gtk.Stack content_stack {
+      hexpand: true;
+      vexpand: true;
+      transition-type: none;
+
+      Gtk.StackPage {
+        name: "text";
+        child: ScrolledWindow {
+          TextView text_view {
+            editable: false;
+            hexpand: true;
+            vexpand: true;
+          }
+        };
+      }
+
+      Gtk.StackPage {
+        name: "extension";
+        child: Gtk.Box extension_panel_box {
+          orientation: vertical;
+          hexpand: true;
+          vexpand: true;
+        };
       }
     };
   }

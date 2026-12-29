@@ -1,10 +1,12 @@
 #include <algorithm>
 #include <cmath>
 #include <optional>
+#include <vector>
+
+#include <common/src/dispatch.h>
 #include <core/webextensions/private/alarms.h>
 #include <core/webextensions/runtime_impl.h>
-#include <common/src/dispatch.h>
-#include <common/src/cast.h>
+#include <rfl/json.hpp>
 
 namespace WebExtensions {
 
@@ -14,6 +16,16 @@ namespace {
 constexpr double kMinRepeatingPeriodMinutes = 0.5;
 constexpr double kMinAlarmDelayMs = 1000.0;
 constexpr double kMaxAlarmDelayMs = 1e15;
+
+constexpr const char* kAlarmsStorageId = "__internal_alarms";
+constexpr const char* kAlarmsStorageKey = "alarms";
+
+struct PersistedAlarm {
+    std::string name;
+    double scheduledTime = 0.0;
+    std::optional<double> periodInMinutes;
+    bool persistAcrossSessions = true;
+};
 
 double
 clamp_repeating_period_minutes(double period_minutes)
@@ -32,18 +44,165 @@ AlarmsImpl::set_profile_world(
     m_profile_world = profile_world;
 }
 
+async_task<void>
+AlarmsImpl::load_extension(const std::string& extension_id)
+{
+    auto profile_world = m_profile_world;
+    auto world = profile_world.lock();
+    if(!world) co_return;
+
+    orion::ExtensionStorageAreas::GetQuery query;
+    query.extension_id = orion::ExtensionId(extension_id);
+    query.storage_id = kAlarmsStorageId;
+    query.key_values.push_back({.key = kAlarmsStorageKey, .value = std::nullopt});
+    auto* api = &world->core_api();
+    world.reset();
+
+    const auto reply = co_await async(
+        invoke(api, &orion::CoreApi::extension_storage_areas_get), query);
+    world = profile_world.lock();
+    auto* runtime = world
+        ? static_cast<WebExtensionsRuntimeImpl*>(world->runtime())
+        : nullptr;
+    if(!runtime || reply.err) {
+        co_return;
+    }
+
+    auto* self = static_cast<AlarmsImpl*>(runtime);
+    bool restored_any = false;
+    self->updateNowTime();
+    const double now_ms = static_cast<double>(self->m_now.count());
+
+    for(const auto& kv : reply.key_values) {
+        if(kv.key != kAlarmsStorageKey || !kv.value || kv.value->empty()) {
+            continue;
+        }
+        auto parsed = rfl::json::read<std::vector<PersistedAlarm>>(*kv.value);
+        if(!parsed) {
+            continue;
+        }
+        auto& ext_alarms = self->m_extensions_alarms_map[extension_id].alarms;
+        for(const auto& item : *parsed) {
+            if(!item.persistAcrossSessions || !std::isfinite(item.scheduledTime)) {
+                continue;
+            }
+            // Don't clobber an alarm already created during startup before load completed.
+            if(ext_alarms.contains(item.name)) {
+                continue;
+            }
+            auto alarm = std::make_shared<AlarmImpl>();
+            alarm->extension_id = extension_id;
+            alarm->name = item.name;
+            alarm->scheduledTime = std::max(item.scheduledTime, now_ms + kMinAlarmDelayMs);
+            if(item.periodInMinutes) {
+                alarm->periodInMinutes = clamp_repeating_period_minutes(*item.periodInMinutes);
+            }
+            alarm->persistAcrossSessions = true;
+            alarm->valid = true;
+            ext_alarms[item.name] = std::move(alarm);
+            restored_any = true;
+        }
+    }
+
+    if(restored_any) {
+        self->scheduleTimer();
+    }
+    co_return;
+}
+
+void
+AlarmsImpl::clear_extension(const std::string& extension_id)
+{
+    auto it = m_extensions_alarms_map.find(extension_id);
+    if(it == m_extensions_alarms_map.end()) {
+        return;
+    }
+    for(auto& [name, alarm] : it->second.alarms) {
+        alarm->valid = false;
+    }
+    m_extensions_alarms_map.erase(it);
+}
+
+void
+AlarmsImpl::clear_all()
+{
+    for(auto& [ext_id, ext_alarms] : m_extensions_alarms_map) {
+        for(auto& [name, alarm] : ext_alarms.alarms) {
+            alarm->valid = false;
+        }
+    }
+    m_extensions_alarms_map.clear();
+}
+
+void
+AlarmsImpl::persistExtensionAlarms(const std::string& extension_id)
+{
+    auto world = m_profile_world.lock();
+    if(!world) {
+        return;
+    }
+
+    std::vector<PersistedAlarm> payload;
+    if(auto it = m_extensions_alarms_map.find(extension_id); it != m_extensions_alarms_map.end()) {
+        for(const auto& [name, alarm] : it->second.alarms) {
+            if(!alarm || !alarm->valid) {
+                continue;
+            }
+            const bool persist = alarm->persistAcrossSessions;
+            if(!persist) {
+                continue;
+            }
+            PersistedAlarm item;
+            item.name = alarm->name;
+            item.scheduledTime = alarm->scheduledTime;
+            item.periodInMinutes = alarm->periodInMinutes;
+            item.persistAcrossSessions = true;
+            payload.push_back(std::move(item));
+        }
+    }
+
+    if(payload.empty()) {
+        orion::ExtensionStorageAreas::ClearQuery clear_query;
+        clear_query.extension_id = orion::ExtensionId(extension_id);
+        clear_query.storage_id = kAlarmsStorageId;
+        world->core_api().extension_storage_areas_clear(
+            std::move(clear_query),
+            [](orion::ExtensionStorageAreas::MutationReply) {});
+        return;
+    }
+
+    orion::ExtensionStorageAreas::SetQuery set_query;
+    set_query.extension_id = orion::ExtensionId(extension_id);
+    set_query.storage_id = kAlarmsStorageId;
+    set_query.key_values.push_back({
+        .key = kAlarmsStorageKey,
+        .value = rfl::json::write(payload),
+    });
+    world->core_api().extension_storage_areas_set(
+        std::move(set_query),
+        [](orion::ExtensionStorageAreas::MutationReply) {});
+}
+
 void
 AlarmsImpl::clear(v2::Promise<bool> promise, const std::string* name)
 {
     const std::string& extension_id = promise.extension_id();
-    ExtensionAlarms& extension_alarms = m_extensions_alarms_map[extension_id];
-    auto it = extension_alarms.alarms.find(name ? *name : "");
-    if(it == extension_alarms.alarms.end()) {
+    auto ext_it = m_extensions_alarms_map.find(extension_id);
+    if(ext_it == m_extensions_alarms_map.end()) {
+        promise.resolve(false);
+        return;
+    }
+    auto it = ext_it->second.alarms.find(name ? *name : "");
+    if(it == ext_it->second.alarms.end()) {
         promise.resolve(false);
         return;
     }
     it->second->valid = false;
-    extension_alarms.alarms.erase(it);
+    ext_it->second.alarms.erase(it);
+    if(ext_it->second.alarms.empty()) {
+        m_extensions_alarms_map.erase(ext_it);
+    }
+    persistExtensionAlarms(extension_id);
     promise.resolve(true);
 }
 
@@ -51,11 +210,16 @@ void
 AlarmsImpl::clearAll(v2::Promise<bool> promise)
 {
     const std::string& extension_id = promise.extension_id();
-    ExtensionAlarms& extension_alarms = m_extensions_alarms_map[extension_id];
-    for(auto& [name, alarm] : extension_alarms.alarms) {
+    auto it = m_extensions_alarms_map.find(extension_id);
+    if(it == m_extensions_alarms_map.end() || it->second.alarms.empty()) {
+        promise.resolve(false);
+        return;
+    }
+    for(auto& [name, alarm] : it->second.alarms) {
         alarm->valid = false;
     }
-    m_extensions_alarms_map.erase(extension_id);
+    m_extensions_alarms_map.erase(it);
+    persistExtensionAlarms(extension_id);
     promise.resolve(true);
 }
 
@@ -96,6 +260,9 @@ AlarmsImpl::create(
     const std::string& extension_id = promise.extension_id();
     ExtensionAlarms& extension_alarms = m_extensions_alarms_map[extension_id];
     const std::string alarm_name = name ? *name : "";
+    if(auto existing = extension_alarms.alarms.find(alarm_name); existing != extension_alarms.alarms.end()) {
+        existing->second->valid = false;
+    }
     auto& alarm = *(extension_alarms.alarms[alarm_name] = std::make_shared<AlarmImpl>());
     alarm.extension_id = extension_id;
     alarm.name = alarm_name;
@@ -107,6 +274,7 @@ AlarmsImpl::create(
         ? *alarm_info.persistAcrossSessions
         : true;
     alarm.valid = true;
+    persistExtensionAlarms(extension_id);
     scheduleTimer();
     promise.resolve();
 }
@@ -115,9 +283,13 @@ void
 AlarmsImpl::get(v2::Promise<v2::Alarm> promise, const std::string* name)
 {
     const std::string& extension_id = promise.extension_id();
-    ExtensionAlarms& extension_alarms = m_extensions_alarms_map[extension_id];
-    auto it = extension_alarms.alarms.find(name ? *name : "");
-    if(it == extension_alarms.alarms.end()) {
+    auto ext_it = m_extensions_alarms_map.find(extension_id);
+    if(ext_it == m_extensions_alarms_map.end()) {
+        promise.resolve();
+        return;
+    }
+    auto it = ext_it->second.alarms.find(name ? *name : "");
+    if(it == ext_it->second.alarms.end()) {
         promise.resolve();
         return;
     }
@@ -130,9 +302,11 @@ AlarmsImpl::getAll(v2::Promise<std::vector<v2::Alarm>> promise)
 {
     const std::string& extension_id = promise.extension_id();
     std::vector<v2::Alarm> alarms;
-    ExtensionAlarms& extension_alarms = m_extensions_alarms_map[extension_id];
-    for(const auto& [name, alarm] : extension_alarms.alarms) {
-        alarms.push_back(v2::from_storage(*alarm));
+    auto ext_it = m_extensions_alarms_map.find(extension_id);
+    if(ext_it != m_extensions_alarms_map.end()) {
+        for(const auto& [name, alarm] : ext_it->second.alarms) {
+            alarms.push_back(v2::from_storage(*alarm));
+        }
     }
     promise.resolve(alarms);
 }
@@ -214,9 +388,11 @@ AlarmsImpl::scheduleTimer()
             : nullptr;
         if(!runtime) return;
         auto* alarms = static_cast<AlarmsImpl*>(runtime);
+        const std::string ext_id = alarm->extension_id;
         alarms->updateNowTime();
         alarms->triggerAlarm(alarm);
         alarms->pruneAlarms();
+        alarms->persistExtensionAlarms(ext_id);
         alarms->scheduleTimer();
     });
 }

@@ -72,6 +72,11 @@ enum class WebExtensionNavigationPhase {
     error_occurred,
 };
 
+struct WebExtensionWebRequestDecision {
+    bool cancel = false;
+    std::optional<std::string> redirect_url;
+};
+
 struct WebExtensionPlatformBridge {
     std::function<bool(int64_t tab_id, bool bypass_cache)> reload_tab;
     std::function<bool(int64_t tab_id, const std::string& url)> load_tab_url;
@@ -160,6 +165,58 @@ struct WebExtensionPlatformBridge {
     )> apply_dnr_filter;
 
     std::function<void(const std::string& filter_id)> remove_dnr_filter;
+
+    std::function<void(
+        const std::string& extension_id,
+        const std::string& title,
+        const std::string& uri,
+        std::optional<int64_t> tab_id,
+        std::function<void(std::optional<std::string> error)> completion
+    )> open_side_panel;
+
+    std::function<void(const std::string& extension_id)> close_side_panel;
+
+    std::function<void(
+        const std::string& extension_id,
+        const std::string& uri,
+        const std::vector<std::string>& reasons,
+        const std::string& justification,
+        std::function<void(std::optional<std::string> error)> completion
+    )> create_offscreen_document;
+
+    std::function<void(
+        const std::string& extension_id,
+        std::function<void(std::optional<std::string> error)> completion
+    )> close_offscreen_document;
+
+    std::function<bool(const std::string& extension_id)> has_offscreen_document;
+
+    std::function<void(
+        const std::string& extension_id,
+        const std::string& extension_name,
+        const std::vector<std::string>& permissions,
+        const std::vector<std::string>& origins,
+        std::function<void(bool granted)> completion
+    )> request_permissions;
+
+    std::function<void(
+        const std::string& url,
+        const std::optional<std::string>& filename,
+        bool save_as,
+        std::function<void(std::optional<int64_t> download_id, std::optional<std::string> error)> completion
+    )> start_download;
+
+    std::function<bool(int64_t download_id)> open_download;
+    std::function<bool(int64_t download_id)> show_download;
+    std::function<bool()> show_default_download_folder;
+    std::function<bool(int64_t download_id)> cancel_download;
+
+    std::function<void(
+        const std::string& url,
+        bool interactive,
+        const std::string& redirect_prefix,
+        std::function<void(std::optional<std::string> redirect_url, std::optional<std::string> error)> completion
+    )> launch_web_auth_flow;
 };
 
 class WebExtensionsRuntime {
@@ -223,6 +280,27 @@ public:
         const std::optional<std::string>& url,
         const std::optional<std::string>& title) {}
 
+    virtual void notify_web_request(
+        const std::string& phase,
+        int64_t tab_id,
+        const std::string& url,
+        const std::string& method,
+        const std::string& resource_type,
+        int status_code = 0,
+        const std::string& error = {}) {}
+
+    virtual WebExtensionWebRequestDecision evaluate_web_request_navigation(
+        int64_t tab_id,
+        const std::string& url,
+        const std::string& method,
+        bool is_main_frame) {
+        return {};
+    }
+
+    virtual void trigger_side_panel_open(
+        orion::ExtensionId extension_id,
+        std::optional<int64_t> tab_id = std::nullopt) {}
+
 protected:
     static std::shared_ptr<WebExtension> make_extension(
         orion::ExtensionId extension_id,
@@ -244,6 +322,7 @@ using WebExtensions::WebExtensionCommandInfo;
 using WebExtensions::WebExtensionCookie;
 using WebExtensions::WebExtensionNavigationPhase;
 using WebExtensions::WebExtensionPlatformBridge;
+using WebExtensions::WebExtensionWebRequestDecision;
 using WebExtensions::WebExtensionWindowGeometry;
 using WebExtensions::WebExtensionsRuntime;
 using WebExtensions::WebExtensionList;

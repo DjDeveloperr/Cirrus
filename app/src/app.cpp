@@ -52,6 +52,7 @@
 
 #include "platform/libsecret/libsecret.h"
 #include "platform/icp/icp_client.h"
+#include "platform/linux_notification_provider.h"
 #include "content_block/filter_store.h"
 #include "content_block/embedded_filter_lists.h"
 #include "window/orion_webview_tabview_widgets/scripts/certificate_warning_scripts.h"
@@ -122,6 +123,7 @@ namespace {
         std::string pending_focus_activation_token;
         orion::ProfileId default_profile_id = orion::ProfileId{0};
         guint deferred_startup_cleanup_id = 0;
+        std::unique_ptr<cirrus::LinuxNotificationProvider> notification_provider;
     };
 }
 
@@ -1757,6 +1759,10 @@ orion_app_startup(OrionApp* self)
 
     orion_app_setup_profile_observer(self);
 
+    self->cpp_data.notification_provider =
+        std::make_unique<cirrus::LinuxNotificationProvider>(global_core_api.get());
+    global_core_api->set_notification_provider(self->cpp_data.notification_provider.get());
+
     global_core_api->set_filter_list_auto_update_handler(
         [self](std::vector<orion::FilterListDto> filter_lists) {
             if (!self->is_running || filter_lists.empty()) return;
@@ -2405,6 +2411,8 @@ orion_app_cleanup(OrionApp* self)
     orion::icp::shutdown_managed_daemon();
 
     global_core_api->set_filter_list_auto_update_handler({});
+    global_core_api->set_notification_provider(nullptr);
+    self->cpp_data.notification_provider.reset();
 
     for(auto& pair : self->cpp_data.downloads)
     {

@@ -1,7 +1,11 @@
 #pragma once
 
+#include <chrono>
+#include <map>
 #include <memory>
+#include <string>
 
+#include <common/src/coroutine.h>
 #include <core/core_api.h>
 
 namespace WebExtensions {
@@ -11,11 +15,17 @@ class WebExtensionsRuntimeImpl;
 class AlarmsImpl : public v2::Alarms {
 public:
     void set_profile_world(std::weak_ptr<orion::bridge::ProfileWorld> profile_world);
+
+    async_task<void> load_extension(const std::string& extension_id);
+    void clear_extension(const std::string& extension_id);
+    void clear_all();
+
     void clear(v2::Promise<bool> promise, const std::string* name) override;
     void clearAll(v2::Promise<bool> promise) override;
     void create(v2::Promise<void> promise, const std::string* name, const v2::AlarmCreateInfo& alarm_info) override;
     void get(v2::Promise<v2::Alarm> promise, const std::string* name) override;
     void getAll(v2::Promise<std::vector<v2::Alarm>> promise) override;
+
 private:
     struct AlarmImpl : v2::AlarmStorage {
         std::string extension_id;
@@ -26,6 +36,8 @@ private:
     void pruneAlarms();
     void scheduleTimer();
     void updateNowTime();
+    void persistExtensionAlarms(const std::string& extension_id);
+
 private:
     typedef std::map<std::string, std::shared_ptr<AlarmImpl>> Alarms;
     struct ExtensionAlarms {
@@ -33,7 +45,7 @@ private:
     };
     typedef std::map<std::string, ExtensionAlarms> ExtensionsAlarmMap;
     ExtensionsAlarmMap m_extensions_alarms_map;
-    std::chrono::milliseconds m_now;
+    std::chrono::milliseconds m_now{};
     std::weak_ptr<orion::bridge::ProfileWorld> m_profile_world;
 };
 
