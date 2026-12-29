@@ -1,10 +1,12 @@
 <!-- LOCALIZERS: Each localizable piece of the page is marked with a comment -->
 <!DOCTYPE html>
-<html>
+<html data-theme="{{Theme}}">
 
 <head>
 	<meta charset="utf-8">
 	<meta name="viewport" content="width=device-width, initial-scale=1">
+	<meta name="color-scheme" content="{{Theme}}">
+	<meta name="theme-color" content="{{ThemeColor}}">
 	<link rel="icon" href="data:,">
 	<style>
 	:root {
@@ -25,27 +27,26 @@
 		--badge-bg: rgba(239, 68, 68, 0.12);
 	}
 
-	@media (prefers-color-scheme: dark) {
-		:root {
-			--danger: #ff5732;
-			--bg-base: #131114;
-			--bg-glow-1: rgba(255, 87, 50, 0.18);
-			--bg-glow-2: rgba(239, 68, 68, 0.12);
-			--card-bg: rgba(34, 28, 32, 0.94);
-			--card-border: rgba(255, 255, 255, 0.14);
-			--card-outline: rgba(0, 0, 0, 0.45);
-			--card-shadow: 0 28px 72px rgba(0, 0, 0, 0.50), 0 4px 18px rgba(0, 0, 0, 0.30);
-			--title-color: #f3f4f6;
-			--body-color: #a1a1aa;
-			--btn-secondary-bg: rgba(255, 255, 255, 0.10);
-			--btn-secondary-hover: rgba(255, 255, 255, 0.16);
-			--btn-secondary-border: rgba(255, 255, 255, 0.16);
-			--btn-secondary-text: #f3f4f6;
-			--badge-bg: rgba(255, 87, 50, 0.16);
-		}
+	:root[data-theme="dark"] {
+		--danger: #ff5732;
+		--bg-base: #131114;
+		--bg-glow-1: rgba(255, 87, 50, 0.18);
+		--bg-glow-2: rgba(239, 68, 68, 0.12);
+		--card-bg: rgba(34, 28, 32, 0.94);
+		--card-border: rgba(255, 255, 255, 0.14);
+		--card-outline: rgba(0, 0, 0, 0.45);
+		--card-shadow: 0 28px 72px rgba(0, 0, 0, 0.50), 0 4px 18px rgba(0, 0, 0, 0.30);
+		--title-color: #f3f4f6;
+		--body-color: #a1a1aa;
+		--btn-secondary-bg: rgba(255, 255, 255, 0.10);
+		--btn-secondary-hover: rgba(255, 255, 255, 0.16);
+		--btn-secondary-border: rgba(255, 255, 255, 0.16);
+		--btn-secondary-text: #f3f4f6;
+		--badge-bg: rgba(255, 87, 50, 0.16);
 	}
 
 	* { box-sizing: border-box; }
+	html { background: var(--bg-base); }
 	html, body { margin: 0; min-height: 100vh; }
 
 	body {

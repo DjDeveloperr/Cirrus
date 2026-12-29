@@ -1,5 +1,6 @@
 #if defined(ENABLE_WEBKIT) && ENABLE_WEBKIT
 #include "error_page_helper.h"
+#include "orion_webkit_webview.h"
 #include <gtk/gtk.h>
 #include <webkit/webkit.h>
 #include "../util/html_injector.h"
@@ -48,12 +49,31 @@ ErrorPageBuilder::load()
     gchar* html = orion::load_text_from_resource(GRESOURCE_PREFIX "/internalHTML/loading.html");
     defer([html]{ g_free(html); });
 
+    bool is_dark = false;
+    if (AdwStyleManager* style_mgr = adw_style_manager_get_default();
+        style_mgr && adw_style_manager_get_dark(style_mgr)) {
+        is_dark = true;
+    } else if (GtkRoot* root = gtk_widget_get_root(GTK_WIDGET(webView));
+               root && GTK_IS_WIDGET(root) &&
+               gtk_widget_has_css_class(GTK_WIDGET(root), "orion-dark")) {
+        is_dark = true;
+    }
+
     orion::HtmlInjector injector;
     injector.set("Title", orion::text::escape_html_text(title))
             .set("Description", orion::text::escape_html_text(description))
             .set("URL", orion::text::escape_html_text(url))
             .set("reloadWithoutCB-style", hide_adblocker_btn ? "style=\"display:none\"" : "")
-            .set("appkit-accent-color", get_accent_color_hex(GTK_WIDGET(webView)));
+            .set("appkit-accent-color", get_accent_color_hex(GTK_WIDGET(webView)))
+            .set("Theme", is_dark ? "dark" : "light")
+            .set("ThemeColor", is_dark ? "#111318" : "#eef2f7");
+
+    const GdkRGBA bg = is_dark
+        ? GdkRGBA{17.0f / 255.0f, 19.0f / 255.0f, 24.0f / 255.0f, 1.0f}
+        : GdkRGBA{238.0f / 255.0f, 242.0f / 255.0f, 247.0f / 255.0f, 1.0f};
+    if (ORION_IS_WEBKIT_WEBVIEW(webView)) {
+        orion_webkit_webview_prepare_internal_error_page(ORION_WEBKIT_WEBVIEW(webView), &bg);
+    }
 
     std::string result = injector.process(html);
     webkit_web_view_load_alternate_html(webView, result.c_str(), url.c_str(), "about:blank");

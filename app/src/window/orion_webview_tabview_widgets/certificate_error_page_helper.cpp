@@ -2,7 +2,9 @@
 #include <common/src/defer.h>
 
 #include "certificate_error_page_helper.h"
+#include "orion_webkit_webview.h"
 #include "window/main_window/main_window.h"
+#include <adwaita.h>
 #include "util/html_injector.h"
 #include "util/text_util.h"
 #include "util/file_util.h"
@@ -62,10 +64,29 @@ CertificateErrorPageBuilder::load()
     replace_all(safe_warning, "&#x1f;", "<a href='javascript:CertificateWarningHandler.showCertificate()' role='button'>");
     replace_all(safe_warning, "&#x1d;", "</a>.");
 
+    bool is_dark = false;
+    if (AdwStyleManager* style_mgr = adw_style_manager_get_default();
+        style_mgr && adw_style_manager_get_dark(style_mgr)) {
+        is_dark = true;
+    } else if (GtkRoot* root = gtk_widget_get_root(GTK_WIDGET(web_view));
+               root && GTK_IS_WIDGET(root) &&
+               gtk_widget_has_css_class(GTK_WIDGET(root), "orion-dark")) {
+        is_dark = true;
+    }
+
     orion::HtmlInjector injector;
     injector.set("TitleText", orion::text::escape_html_text(_("This connection is not private")))
             .set("WarningText", safe_warning)
-            .set("SkipButton", button_text);
+            .set("SkipButton", button_text)
+            .set("Theme", is_dark ? "dark" : "light")
+            .set("ThemeColor", is_dark ? "#131114" : "#f5f0f0");
+
+    const GdkRGBA bg = is_dark
+        ? GdkRGBA{19.0f / 255.0f, 17.0f / 255.0f, 20.0f / 255.0f, 1.0f}
+        : GdkRGBA{245.0f / 255.0f, 240.0f / 255.0f, 240.0f / 255.0f, 1.0f};
+    if (ORION_IS_WEBKIT_WEBVIEW(web_view)) {
+        orion_webkit_webview_prepare_internal_error_page(ORION_WEBKIT_WEBVIEW(web_view), &bg);
+    }
 
     std::string result = injector.process(html);
     g_object_set_data(G_OBJECT(web_view), "orion-tls-error-page-pending", GINT_TO_POINTER(1));

@@ -33,6 +33,7 @@ gboolean orion_webkit_webview_get_last_edge_backgrounds(
 
 const char* orion_webkit_webview_get_crashed_uri(OrionWebkitWebview* self);
 void orion_webkit_webview_clear_crashed_uri(OrionWebkitWebview* self);
+void orion_webkit_webview_prepare_internal_error_page(OrionWebkitWebview* self, const GdkRGBA* bg);
 
 gboolean orion_webkit_webview_get_is_capturing_camera(OrionWebkitWebview* self);
 gboolean orion_webkit_webview_get_is_capturing_microphone(OrionWebkitWebview* self);

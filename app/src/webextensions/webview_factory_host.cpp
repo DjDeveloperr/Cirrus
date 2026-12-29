@@ -3009,25 +3009,15 @@ create_memory_pressure_settings(bool is_network_process)
     const bool compact_apple_uma =
         apple.is_apple_silicon && total_mb > 0 && total_mb <= 8ULL * 1024ULL;
 
-    guint limit_mb = 768U;
+    guint limit_mb = 3072U;
+    double conservative_threshold = 0.25;
+    double strict_threshold = 0.50;
+    constexpr double kill_threshold = 0.95;
+
     if (is_network_process) {
-        if (compact_apple_uma) {
-            limit_mb = 160U;
-        } else if (total_mb > 0 && total_mb <= 8ULL * 1024ULL) {
-            limit_mb = 192U;
-        } else if (total_mb == 0 || total_mb <= 16ULL * 1024ULL ||
-                   (apple.is_apple_silicon && total_mb <= 24ULL * 1024ULL)) {
-            limit_mb = 256U;
-        } else {
-            limit_mb = 384U;
-        }
-    } else {
-        // Tight per-WebProcess budgets so idle JS/image caches are reclaimed early:
-        // 448 MiB (<= 8 GiB Apple Silicon UMA), 512 MiB (<= 8 GiB RAM),
-        // 768 MiB (<= 16 GiB or Apple Silicon UMA <= 24 GiB), 1024 MiB (> 16 GiB).
-        if (compact_apple_uma) {
-            limit_mb = 448U;
-        } else if (total_mb > 0 && total_mb <= 8ULL * 1024ULL) {
+        conservative_threshold = 0.30;
+        strict_threshold = 0.55;
+        if (total_mb > 0 && total_mb <= 8ULL * 1024ULL) {
             limit_mb = 512U;
         } else if (total_mb == 0 || total_mb <= 16ULL * 1024ULL ||
                    (apple.is_apple_silicon && total_mb <= 24ULL * 1024ULL)) {
@@ -3035,19 +3025,32 @@ create_memory_pressure_settings(bool is_network_process)
         } else {
             limit_mb = 1024U;
         }
+    } else {
+        // Keep conservative/strict GC & cache reclamation early (512 MiB / 921 MiB on 8 GiB UMA)
+        // while keeping the hard OOM-kill ceiling high enough (2–4 GiB) that real heavy sites
+        // like GitHub, Figma, and YouTube on Retina HiDPI / 16 KiB pages are never falsely killed.
+        if (total_mb > 0 && total_mb <= 8ULL * 1024ULL) {
+            limit_mb = 2048U;
+            conservative_threshold = 0.25; // ~512 MiB gentle reclaim
+            strict_threshold = 0.45;       // ~921 MiB strict reclaim
+        } else if (total_mb == 0 || total_mb <= 16ULL * 1024ULL ||
+                   (apple.is_apple_silicon && total_mb <= 24ULL * 1024ULL)) {
+            limit_mb = 3072U;
+            conservative_threshold = 0.25; // ~768 MiB gentle reclaim
+            strict_threshold = 0.50;       // ~1536 MiB strict reclaim
+        } else {
+            limit_mb = 4096U;
+            conservative_threshold = 0.25; // ~1024 MiB gentle reclaim
+            strict_threshold = 0.50;       // ~2048 MiB strict reclaim
+        }
     }
-
-    constexpr double conservative_threshold = 0.50;
-    constexpr double strict_threshold = 0.75;
-    constexpr double kill_threshold = 0.98;
 
     MemoryPressureSettingsPtr settings(webkit_memory_pressure_settings_new());
     webkit_memory_pressure_settings_set_memory_limit(settings.get(), limit_mb);
-    // Strict threshold must be raised before setting conservative threshold above the default 0.50 strict limit,
-    // and kill threshold must remain strictly greater than strict_threshold (<= 1.0).
-    webkit_memory_pressure_settings_set_strict_threshold(settings.get(), strict_threshold);
+    // Conservative threshold (< default strict 0.50) is set first, then strict, then kill.
     webkit_memory_pressure_settings_set_conservative_threshold(settings.get(), conservative_threshold);
-    // Reclaim runaway leaking processes before they trigger a system-wide desktop OOM kill.
+    webkit_memory_pressure_settings_set_strict_threshold(settings.get(), strict_threshold);
+    // Only terminate genuinely runaway multi-GB leaks before they trigger a system-wide OOM kill.
     webkit_memory_pressure_settings_set_kill_threshold(settings.get(), kill_threshold);
     // 30s poll on <= 8 GiB UMA (faster reclaim without swap); 60s on >= 16 GiB to halve wakeups.
     webkit_memory_pressure_settings_set_poll_interval(settings.get(), compact_apple_uma ? 30.0 : 60.0);

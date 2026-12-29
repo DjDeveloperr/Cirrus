@@ -86,11 +86,12 @@ namespace {
         GdkRGBA last_side_bg{0.0f, 0.0f, 0.0f, 1.0f};
         bool has_last_edge_backgrounds = false;
 
-        // Crash recovery state
+        // Crash recovery & internal error page state
         std::string last_committed_uri;
         std::string crashed_uri;
         bool is_showing_crash_page = false;
         bool loading_crash_page_now = false;
+        bool loading_internal_error_page_now = false;
 
         // Latest text selection reported by isolated-world selection observer
         std::string last_selected_text;
@@ -3138,12 +3139,29 @@ orion_webkit_webview_web_process_terminated(WebKitWebView* self, WebKitWebProces
     std::string escaped_uri = escape_html_text(original_uri);
     std::string reload_label = escape_html_text(_("Reload Page"));
 
+    bool is_dark = false;
+    if (AdwStyleManager* style_mgr = adw_style_manager_get_default();
+        style_mgr && adw_style_manager_get_dark(style_mgr)) {
+        is_dark = true;
+    } else if (GtkRoot* root = gtk_widget_get_root(GTK_WIDGET(self));
+               root && GTK_IS_WIDGET(root) &&
+               gtk_widget_has_css_class(GTK_WIDGET(root), "orion-dark")) {
+        is_dark = true;
+    }
+
+    const GdkRGBA crash_bg = is_dark
+        ? GdkRGBA{20.0f / 255.0f, 20.0f / 255.0f, 22.0f / 255.0f, 1.0f}
+        : GdkRGBA{246.0f / 255.0f, 246.0f / 255.0f, 247.0f / 255.0f, 1.0f};
+    const char* theme_attr = is_dark ? "dark" : "light";
+    const char* theme_hex = is_dark ? "#141416" : "#f6f6f7";
+
     std::string html = std::format(R"HTML(<!DOCTYPE html>
-<html lang="en">
+<html lang="en" data-theme="{}">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<meta name="color-scheme" content="light dark">
+<meta name="color-scheme" content="{}">
+<meta name="theme-color" content="{}">
 <title>{}</title>
 <style>
   :root {{
@@ -3155,18 +3173,19 @@ orion_webkit_webview_web_process_terminated(WebKitWebView* self, WebKitWebProces
     --accent: #0a84ff;
     --accent-hover: #0070e0;
   }}
-  @media (prefers-color-scheme: dark) {{
-    :root {{
-      --bg: #141416;
-      --card: #1e1e22;
-      --fg: #f5f5f7;
-      --muted: #98989d;
-      --border: rgba(255,255,255,0.1);
-      --accent: #0a84ff;
-      --accent-hover: #3399ff;
-    }}
+  :root[data-theme="dark"] {{
+    --bg: #141416;
+    --card: #1e1e22;
+    --fg: #f5f5f7;
+    --muted: #98989d;
+    --border: rgba(255,255,255,0.1);
+    --accent: #0a84ff;
+    --accent-hover: #3399ff;
   }}
   * {{ box-sizing: border-box; }}
+  html {{
+    background: var(--bg);
+  }}
   body {{
     margin: 0;
     min-height: 100vh;
@@ -3275,6 +3294,9 @@ orion_webkit_webview_web_process_terminated(WebKitWebView* self, WebKitWebProces
   </script>
 </body>
 </html>)HTML",
+        theme_attr,
+        theme_attr,
+        theme_hex,
         escaped_heading,
         escaped_heading,
         escaped_subtitle,
@@ -3285,6 +3307,7 @@ orion_webkit_webview_web_process_terminated(WebKitWebView* self, WebKitWebProces
     const char* content_uri = original_uri.empty() ? "about:blank" : original_uri.c_str();
 
     orion_self->cpp_data.loading_crash_page_now = true;
+    orion_webkit_webview_prepare_internal_error_page(orion_self, &crash_bg);
     webkit_web_view_load_alternate_html(self, html.c_str(), content_uri, "about:blank");
 }
 
@@ -4766,6 +4789,38 @@ register_link_strip_setting_observer(OrionWebkitWebview* self)
     gtk_expression_unref(private_mode_expression);
 }
 
+void
+orion_webkit_webview_prepare_internal_error_page(OrionWebkitWebview* self, const GdkRGBA* bg)
+{
+    if (!self || !ORION_IS_WEBKIT_WEBVIEW(self) || !bg) {
+        return;
+    }
+    self->cpp_data.loading_internal_error_page_now = true;
+    self->cpp_data.last_top_bg = *bg;
+    self->cpp_data.last_bottom_bg = *bg;
+    self->cpp_data.last_side_bg = *bg;
+    self->cpp_data.has_last_edge_backgrounds = true;
+
+    WebKitWebView* webview = WEBKIT_WEB_VIEW(self);
+    webkit_web_view_set_background_color(webview, bg);
+#ifdef WEBKIT_HAS_OBSCURED_CONTENT_INSETS
+    webkit_web_view_set_under_page_background_color(webview, bg);
+#endif
+    GtkRoot* root = gtk_widget_get_root(GTK_WIDGET(self));
+    if (root && MAIN_IS_WINDOW(root)) {
+        main_window_apply_webview_edge_backgrounds(
+            MAIN_WINDOW(root),
+            webview,
+            bg,
+            bg,
+            bg,
+            TRUE,
+            TRUE,
+            TRUE,
+            FALSE);
+    }
+}
+
 static void
 on_orion_webkit_webview_load_changed(WebKitWebView* webview, WebKitLoadEvent load_event, gpointer)
 {
@@ -4774,14 +4829,31 @@ on_orion_webkit_webview_load_changed(WebKitWebView* webview, WebKitLoadEvent loa
         self->cpp_data.page_tweaks_epoch.clear();
         self->cpp_data.sticky_headers_disabled_on_page = false;
         self->cpp_data.last_selected_text.clear();
+        const bool is_internal_err =
+            self->cpp_data.loading_crash_page_now || self->cpp_data.loading_internal_error_page_now;
         if (!self->cpp_data.loading_crash_page_now) {
             self->cpp_data.crashed_uri.clear();
             self->cpp_data.is_showing_crash_page = false;
         }
 #ifdef WEBKIT_HAS_OBSCURED_CONTENT_INSETS
-        webkit_web_view_set_under_page_background_color(webview, nullptr);
+        if (!is_internal_err) {
+            bool dark = false;
+            if (AdwStyleManager* mgr = adw_style_manager_get_default(); mgr && adw_style_manager_get_dark(mgr)) {
+                dark = true;
+            } else if (GtkRoot* root = gtk_widget_get_root(GTK_WIDGET(self));
+                       root && GTK_IS_WIDGET(root) &&
+                       gtk_widget_has_css_class(GTK_WIDGET(root), "orion-dark")) {
+                dark = true;
+            }
+            const GdkRGBA default_bg = dark
+                ? GdkRGBA{0.0f, 0.0f, 0.0f, 1.0f}
+                : GdkRGBA{1.0f, 1.0f, 1.0f, 1.0f};
+            webkit_web_view_set_under_page_background_color(webview, &default_bg);
+        }
 #endif
     } else if (load_event == WEBKIT_LOAD_COMMITTED) {
+        const bool was_internal_err =
+            self->cpp_data.loading_crash_page_now || self->cpp_data.loading_internal_error_page_now;
         if (self->cpp_data.loading_crash_page_now) {
             self->cpp_data.loading_crash_page_now = false;
         } else {
@@ -4790,6 +4862,27 @@ on_orion_webkit_webview_load_changed(WebKitWebView* webview, WebKitLoadEvent loa
             const gchar* uri = webkit_web_view_get_uri(webview);
             if (uri && *uri && g_strcmp0(uri, "about:blank") != 0) {
                 self->cpp_data.last_committed_uri = uri;
+            }
+        }
+        self->cpp_data.loading_internal_error_page_now = false;
+        if (was_internal_err && self->cpp_data.has_last_edge_backgrounds) {
+            const GdkRGBA bg = self->cpp_data.last_top_bg;
+            webkit_web_view_set_background_color(webview, &bg);
+#ifdef WEBKIT_HAS_OBSCURED_CONTENT_INSETS
+            webkit_web_view_set_under_page_background_color(webview, &bg);
+#endif
+            GtkRoot* root = gtk_widget_get_root(GTK_WIDGET(self));
+            if (root && MAIN_IS_WINDOW(root)) {
+                main_window_apply_webview_edge_backgrounds(
+                    MAIN_WINDOW(root),
+                    webview,
+                    &bg,
+                    &bg,
+                    &bg,
+                    TRUE,
+                    TRUE,
+                    TRUE,
+                    FALSE);
             }
         }
     }
