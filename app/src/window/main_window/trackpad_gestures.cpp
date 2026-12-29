@@ -173,15 +173,32 @@ constexpr guint kZoomHudHideDelayMs = 1100;
 // iOS / macOS UIScrollView rubberband, pull-to-refresh & critically-damped spring tuning
 constexpr double kRubberbandCoeff = 0.55;
 constexpr double kRubberbandMaxOffsetPx = 150.0;
-constexpr double kPullRefreshRevealStartPx = 16.0;
-constexpr double kPullRefreshThresholdPx = 88.0;
+constexpr double kPullRefreshRevealStartPx = 44.0;
+constexpr double kPullRefreshThresholdPx = 114.0;
 constexpr int kPullRefreshTopPaddingPx = 12;
-constexpr double kPullRefreshDegPerRawPx = 2.1;
-constexpr double kPullRefreshReleaseSpinVelDegPerSec = 780.0;
+constexpr double kPullRefreshMaxPullDeg = 270.0;
+constexpr double kPullRefreshOverpullMaxDeg = 30.0;
+constexpr double kPullRefreshReleaseSpinVelDegPerSec = 320.0;
 constexpr double kRubberSpringOmega = 16.5;       // rad/s (~340ms crisp settle)
 constexpr double kRubberSettleEpsPx = 0.25;
 constexpr double kRubberSettleVelEps = 4.0;
 constexpr gint64 kEdgeReprobeIntervalUs = 60000;  // 60ms mid-scroll edge refresh
+
+double compute_pull_refresh_angle(double visual_y)
+{
+    if (visual_y <= kPullRefreshRevealStartPx) {
+        return 0.0;
+    }
+    const double span = std::max(1.0, kPullRefreshThresholdPx - kPullRefreshRevealStartPx);
+    if (visual_y <= kPullRefreshThresholdPx) {
+        const double progress = (visual_y - kPullRefreshRevealStartPx) / span;
+        return progress * kPullRefreshMaxPullDeg;
+    }
+    // Past the arm threshold, asymptotically damp rotation so holding or pulling further
+    // never spins the icon frantically (hard-capped under 300 degrees).
+    const double excess = visual_y - kPullRefreshThresholdPx;
+    return kPullRefreshMaxPullDeg + kPullRefreshOverpullMaxDeg * std::tanh(excess / 36.0);
+}
 
 // Three-finger vertical swipe between tabs tuning
 constexpr double kThreeFingerDeadzonePx = 8.0;
@@ -797,6 +814,8 @@ void TrackpadGestures::begin_scroll_gesture(double widget_x, double widget_y, bo
     // of a pull-down at scrollTop==0 or pull-up at bottom engages rubberband with 0ms latency,
     // while the cursor-targeted probe still verifies nested scrollers & horizontal scrollability.
     m_horiz_probe_ready = false;
+    m_pull_refresh_eligible = false;
+    m_pull_refresh_probe_pending = false;
     const bool seeded_from_passive =
         !orion_webview_tab_content_is_on_custom_widget(content) && m_passive_edge_valid;
     if (seeded_from_passive) {
@@ -807,6 +826,11 @@ void TrackpadGestures::begin_scroll_gesture(double widget_x, double widget_y, bo
         m_probe_can_scroll_right = false;
         m_probe_overscroll_blocked = false;
         m_probe_ready = true;
+        // Only allow pull-to-refresh when the gesture deliberately begins at scrollTop==0
+        // (never when scrolling up from mid-page into the top edge, and never when catching a bounce).
+        m_pull_refresh_eligible = !m_rubber_active && !m_probe_can_scroll_up && !m_probe_overscroll_y_blocked;
+    } else if (!m_rubber_active) {
+        m_pull_refresh_probe_pending = true;
     }
 
     start_scroll_edge_probe(px, py, !seeded_from_passive);
@@ -1039,6 +1063,13 @@ void TrackpadGestures::on_scroll_edge_probe_finished(
     }
     self->m_probe_ready = true;
     self->m_horiz_probe_ready = true;
+    if (self->m_pull_refresh_probe_pending) {
+        self->m_pull_refresh_probe_pending = false;
+        self->m_pull_refresh_eligible =
+            !self->m_probe_can_scroll_up && !self->m_probe_overscroll_y_blocked;
+    } else if (self->m_probe_can_scroll_up || self->m_probe_overscroll_y_blocked) {
+        self->m_pull_refresh_eligible = false;
+    }
 
     // If we speculatively entered vertical rubberband from passive document edge state
     // and the cursor-targeted probe discovers a nested scrollable container (or y_blocked),
@@ -1178,12 +1209,15 @@ void TrackpadGestures::update_pull_refresh_visuals()
     GtkWidget* pill = m_widgets.pull_refresh_pill;
     if (!pill) return;
 
-    // Only track pull-to-refresh when actively pulling down from top edge (or fading out
-    // during spring-back after such a pull; never on momentum deceleration bounces).
-    if (m_rubber_active && m_rubber_edge_sign == 1) {
-        m_pull_refresh_active = true;
+    // Only track pull-to-refresh when a gesture deliberately started at scrollTop==0
+    // and is actively pulling down past the reveal threshold (never on mid-page scroll-to-top
+    // overshoot or momentum deceleration bounces).
+    if (m_rubber_active && m_rubber_edge_sign == 1 && m_pull_refresh_eligible) {
+        if (m_rubber_y > kPullRefreshRevealStartPx) {
+            m_pull_refresh_active = true;
+        }
         m_refresh_spin_out = false;
-        m_refresh_angle_deg = std::max(0.0, m_rubber_raw_y * kPullRefreshDegPerRawPx);
+        m_refresh_angle_deg = compute_pull_refresh_angle(m_rubber_y);
     }
 
     if (!m_pull_refresh_active || m_rubber_y <= kPullRefreshRevealStartPx) {
@@ -1203,14 +1237,14 @@ void TrackpadGestures::update_pull_refresh_visuals()
 
     const double span = std::max(1.0, kPullRefreshThresholdPx - kPullRefreshRevealStartPx);
     const double progress = std::clamp((m_rubber_y - kPullRefreshRevealStartPx) / span, 0.0, 1.0);
-    const double opacity = std::clamp(progress * 2.2, 0.0, 1.0);
+    const double opacity = std::clamp(progress * 1.65, 0.0, 1.0);
     gtk_widget_set_opacity(pill, opacity);
 
     if (m_pull_refresh_icon) {
         orion_refresh_icon_set_angle(m_pull_refresh_icon, m_refresh_angle_deg);
     }
 
-    if (m_rubber_active && m_rubber_edge_sign == 1) {
+    if (m_rubber_active && m_rubber_edge_sign == 1 && m_pull_refresh_eligible) {
         const bool armed = (m_rubber_y >= kPullRefreshThresholdPx);
         m_pull_refresh_armed = armed;
         if (armed) {
@@ -1254,6 +1288,8 @@ void TrackpadGestures::reset_rubberband_immediately()
     m_rubber_active = false;
     m_rubber_speculative = false;
     m_rubber_edge_sign = 0;
+    m_pull_refresh_eligible = false;
+    m_pull_refresh_probe_pending = false;
     m_rubber_raw_y = 0.0;
     m_rubber_vel_y = 0.0;
     m_last_scroll_vel_y = 0.0;
@@ -1331,8 +1367,7 @@ gboolean TrackpadGestures::on_rubber_spring_tick(
         if (self->m_refresh_spin_out) {
             self->m_refresh_angle_deg += self->m_refresh_spin_vel_deg * dt;
         } else {
-            double equiv_raw = inverse_apple_rubberband(std::max(0.0, x1), self->viewport_height());
-            self->m_refresh_angle_deg = std::max(0.0, equiv_raw * kPullRefreshDegPerRawPx);
+            self->m_refresh_angle_deg = compute_pull_refresh_angle(std::max(0.0, x1));
         }
     }
 
@@ -1614,6 +1649,8 @@ void TrackpadGestures::finish_scroll_gesture()
     m_last_swipe_vel_x = 0.0;
     m_last_swipe_event_us = 0;
     m_pull_refresh_armed = false;
+    m_pull_refresh_eligible = false;
+    m_pull_refresh_probe_pending = false;
 
     if (was_rubber || (std::abs(m_rubber_y) > kRubberSettleEpsPx && m_rubber_tick_id == 0)) {
         m_rubber_active = false;

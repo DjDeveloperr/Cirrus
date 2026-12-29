@@ -723,6 +723,11 @@ parse_query_reply(const RpcResult& rpc)
             if (const auto* v = item.get("totp_expires")) cred.totp_expires = v->as_int64();
             if (const auto* v = item.get("totp_period")) cred.totp_period = v->as_int32();
             if (const auto* v = item.get("has_totp")) cred.has_totp = v->as_bool();
+            if (cred.url.empty() && !cred.domain.empty()) {
+                cred.url = "https://" + cred.domain;
+            } else if (!cred.url.empty() && cred.url.find("://") == std::string::npos) {
+                cred.url = "https://" + cred.url;
+            }
             if (!cred.url.empty()) {
                 out.credentials.push_back(std::move(cred));
             }
@@ -1148,7 +1153,32 @@ get_status(const std::string& socket_path)
 QueryReply
 query(const std::string& authority, const std::string& socket_path)
 {
-    std::string req = R"({"op":"query","authority":)";
+    std::string domain = authority;
+    for (char& ch : domain) {
+        if (ch >= 'A' && ch <= 'Z') {
+            ch = static_cast<char>(ch - 'A' + 'a');
+        }
+    }
+    if (!domain.empty() && domain.front() == '[') {
+        const auto close = domain.find(']');
+        if (close != std::string::npos) {
+            domain.resize(close + 1);
+        }
+    } else {
+        const auto colon = domain.find(':');
+        if (colon != std::string::npos && domain.rfind(':') == colon) {
+            domain.resize(colon);
+        }
+    }
+    while (!domain.empty() && domain.back() == '.') {
+        domain.pop_back();
+    }
+
+    // Native Rust icp-keychaind expects "domain", while older Python daemons accepted "authority".
+    // Sending both ensures full compatibility across both daemons.
+    std::string req = R"({"op":"query","domain":)";
+    append_json_string(req, domain);
+    req.append(R"(,"authority":)");
     append_json_string(req, authority);
     req.push_back('}');
     return parse_query_reply(rpc_call(req, socket_path, kAuthIoTimeoutMs));

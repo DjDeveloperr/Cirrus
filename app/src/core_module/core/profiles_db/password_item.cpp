@@ -380,7 +380,12 @@ ProfilesDb::get_password_item_ids(GetPasswordItemIdsQuery query, std::vector<Pas
         // filter by authority (supports exact match, www. alias, and safe subdomain match)
         if (!query.authority.empty()) {
             Uri uri = Uri::parse_strict(item.url.c_str());
-            if (!authority_hosts_match(uri.authority(), query.authority)) {
+            std::string item_authority = uri.authority();
+            if (item_authority.empty() && !item.url.empty() && item.url.find("://") == std::string::npos) {
+                Uri synthesized = Uri::parse_strict(("https://" + item.url).c_str());
+                item_authority = synthesized.authority();
+            }
+            if (!authority_hosts_match(item_authority, query.authority)) {
                 continue;
             }
         }

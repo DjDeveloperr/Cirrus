@@ -206,6 +206,8 @@ private:
     bool m_rubber_active = false;
     bool m_rubber_speculative = false;
     int m_rubber_edge_sign = 0; // +1 = top edge (content pulled down), -1 = bottom edge (content pulled up)
+    bool m_pull_refresh_eligible = false;
+    bool m_pull_refresh_probe_pending = false;
     bool m_pull_refresh_active = false;
     bool m_pull_refresh_armed = false;
     bool m_refresh_spin_out = false;

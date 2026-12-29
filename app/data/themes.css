@@ -4871,8 +4871,130 @@ popover.menu > contents > scrolledwindow > viewport > stack > box,
   padding: var(--cirrus-menu-pad);
 }
 
+#main-window popover.orion-autofill-popover {
+  margin: 0;
+  padding: 0;
+}
+
 #main-window popover.orion-autofill-popover > contents {
-  padding: var(--cirrus-menu-pad);
+  padding: 4px;
+  min-width: 0;
+  min-height: 0;
+  border-radius: 12px;
+  margin: 0;
+}
+
+#main-window:not(.orion-compositor-glass):not(.orion-hc) popover.orion-autofill-popover > contents {
+  background-color: rgba(248, 248, 250, 0.985);
+  border: 1px solid rgba(0, 0, 0, 0.11);
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.16);
+}
+
+#main-window.orion-dark:not(.orion-compositor-glass):not(.orion-hc) popover.orion-autofill-popover > contents {
+  background-color: rgba(20, 20, 23, 0.985);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  box-shadow: 0 8px 22px rgba(0, 0, 0, 0.54);
+}
+
+#main-window popover.orion-autofill-popover .orion-autofill-list {
+  padding: 0;
+  margin: 0;
+}
+
+#main-window popover.orion-autofill-popover .orion-autofill-list:focus,
+#main-window popover.orion-autofill-popover .orion-autofill-list:focus-visible {
+  outline: none;
+  box-shadow: none;
+}
+
+#main-window popover.orion-autofill-popover button.orion-autofill-row {
+  min-height: 40px;
+  padding: 5px 9px;
+  border-radius: 8px;
+  border: none;
+  background-color: transparent;
+  background-image: none;
+  box-shadow: none;
+  transition: background-color 80ms ease-out;
+}
+
+#main-window popover.orion-autofill-popover button.orion-autofill-action {
+  min-height: 28px;
+  padding: 3px 9px;
+  border-radius: 8px;
+  border: none;
+  background-color: transparent;
+  background-image: none;
+  box-shadow: none;
+  transition: background-color 80ms ease-out;
+}
+
+#main-window popover.orion-autofill-popover.orion-autofill-compact button.orion-autofill-action {
+  min-height: 26px;
+  padding: 2px 10px;
+}
+
+#main-window popover.orion-autofill-popover button.orion-autofill-row:focus,
+#main-window popover.orion-autofill-popover button.orion-autofill-row:focus-visible,
+#main-window popover.orion-autofill-popover button.orion-autofill-action:focus,
+#main-window popover.orion-autofill-popover button.orion-autofill-action:focus-visible {
+  outline: none;
+  outline-color: transparent;
+  box-shadow: none;
+}
+
+#main-window popover.orion-autofill-popover:not(.orion-autofill-hover-ready) button.orion-autofill-row:hover,
+#main-window popover.orion-autofill-popover:not(.orion-autofill-hover-ready) button.orion-autofill-action:hover {
+  background-color: transparent;
+  background-image: none;
+  box-shadow: none;
+}
+
+#main-window.orion-dark popover.orion-autofill-popover.orion-autofill-hover-ready button.orion-autofill-row:hover,
+#main-window.orion-dark popover.orion-autofill-popover.orion-autofill-kb-nav button.orion-autofill-row:focus-visible,
+#main-window.orion-dark popover.orion-autofill-popover.orion-autofill-hover-ready button.orion-autofill-action:hover,
+#main-window.orion-dark popover.orion-autofill-popover.orion-autofill-kb-nav button.orion-autofill-action:focus-visible {
+  background-color: rgba(255, 255, 255, 0.12);
+  color: #ffffff;
+}
+
+#main-window:not(.orion-dark) popover.orion-autofill-popover.orion-autofill-hover-ready button.orion-autofill-row:hover,
+#main-window:not(.orion-dark) popover.orion-autofill-popover.orion-autofill-kb-nav button.orion-autofill-row:focus-visible,
+#main-window:not(.orion-dark) popover.orion-autofill-popover.orion-autofill-hover-ready button.orion-autofill-action:hover,
+#main-window:not(.orion-dark) popover.orion-autofill-popover.orion-autofill-kb-nav button.orion-autofill-action:focus-visible {
+  background-color: rgba(0, 0, 0, 0.07);
+  color: #111114;
+}
+
+#main-window popover.orion-autofill-popover .orion-autofill-icon {
+  opacity: 0.72;
+}
+
+#main-window popover.orion-autofill-popover .orion-autofill-primary {
+  font-size: 13px;
+  font-weight: 500;
+}
+
+#main-window popover.orion-autofill-popover .orion-autofill-secondary {
+  font-size: 11px;
+  opacity: 0.62;
+}
+
+#main-window popover.orion-autofill-popover .orion-autofill-action-label {
+  font-size: 12.5px;
+  font-weight: 450;
+}
+
+#main-window.orion-dark popover.orion-autofill-popover separator.orion-autofill-sep {
+  background-color: rgba(255, 255, 255, 0.10);
+  min-height: 1px;
+  margin: 3px 6px;
+}
+
+#main-window:not(.orion-dark) popover.orion-autofill-popover separator.orion-autofill-sep {
+  background-color: rgba(0, 0, 0, 0.08);
+  min-height: 1px;
+  margin: 3px 6px;
 }
 
 popover.menu modelbutton,

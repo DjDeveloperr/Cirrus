@@ -368,6 +368,8 @@ struct _OrionWebviewTabContent
     gboolean is_login_pending;
     std::string login_url;
     bool is_autofill_popover_showing;
+    GtkPopover* autofill_popover;
+    uint64_t autofill_request_gen;
     bool is_initial_load;
     bool reader_mode_enabled;
 
@@ -2813,67 +2815,6 @@ fill_username_password(const AutofillQuery& data)
     );
 }
 
-// user-data struct for the idle callback
-struct RepositionAutofillPopoverData
-{
-    GtkPopover* popover;
-    GtkWidget* webview; // parent
-    int widget_x; // left edge of input (widget coords)
-    int widget_y; // bottom of input (widget coords)
-};
-
-// idle callback: measure and reposition popover
-static gboolean
-reposition_autofill_popover_later(gpointer user_data)
-{
-    auto ad = static_cast<RepositionAutofillPopoverData*>(user_data);
-
-    GtkPopover* popover = ad->popover;
-    GtkWidget* pw = GTK_WIDGET(popover);
-
-    if (!gtk_widget_get_parent(pw)) {
-        // the popover was already unparented/destroyed
-        return G_SOURCE_REMOVE;
-    }
-
-    // Measure the popover's natural width
-    int min, nat, min_h, nat_h;
-    gtk_widget_measure(
-        pw,
-        GTK_ORIENTATION_HORIZONTAL,
-        -1,
-        &min, &nat, &min_h, &nat_h);
-
-    if (nat <= 0) {
-        // not ready yet, try again later
-        return G_SOURCE_CONTINUE; // try again on next idle iteration
-    }
-
-    int popover_w = nat;
-
-    // This is a quick workaround so that the popover is left-aligned with the input field
-    const int offset = 0;
-
-    // Compute anchor such that popover_left == widget_x:
-    // default behavior: popover_left = anchor_x - popover_w/2
-    // so anchor_x = widget_x + popover_w/2
-
-    int anchor_x = (int)(ad->widget_x + (popover_w / 2.0)) + offset;
-    GdkRectangle anchor = {
-        .x = anchor_x,
-        .y = (int) ad->widget_y,
-        .width = 1,
-        .height = 1
-    };
-
-    // Apply anchor and show (popover already shown, but update placement)
-    gtk_popover_set_pointing_to(popover, &anchor);
-    gtk_popover_set_position(popover, GTK_POS_BOTTOM);
-    gtk_widget_queue_draw(GTK_WIDGET(popover));
-
-    return G_SOURCE_REMOVE;
-}
-
 static gboolean
 unparent_widget_later(gpointer user_data)
 {
@@ -2886,22 +2827,48 @@ unparent_widget_later(gpointer user_data)
 }
 
 static void
+dismiss_autofill_popover(OrionWebviewTabContent* tab_content, bool immediate_unparent = false)
+{
+    if (!tab_content) {
+        return;
+    }
+    tab_content->autofill_request_gen++;
+    GtkPopover* popover = tab_content->autofill_popover;
+    tab_content->autofill_popover = nullptr;
+    tab_content->is_autofill_popover_showing = false;
+    if (!popover) {
+        return;
+    }
+    gtk_popover_popdown(popover);
+    if (immediate_unparent) {
+        if (gtk_widget_get_parent(GTK_WIDGET(popover))) {
+            gtk_widget_unparent(GTK_WIDGET(popover));
+        }
+    } else {
+        g_idle_add_full(
+            G_PRIORITY_LOW,
+            unparent_widget_later,
+            g_object_ref(popover),
+            g_object_unref
+        );
+    }
+}
+
+static void
 on_autofill_popover_closed(GtkPopover* popover, gpointer user_data)
 {
     OrionWebviewTabContent* tab_content = ORION_WEBVIEW_TAB_CONTENT(user_data);
-    if (!tab_content->is_autofill_popover_showing) {
-        orion::log_warning("on_autofill_popover_closed: popover closed but is_autofill_popover_showing is already false");
+    if (tab_content && tab_content->autofill_popover == popover) {
+        tab_content->autofill_popover = nullptr;
+        tab_content->is_autofill_popover_showing = false;
     }
-    tab_content->is_autofill_popover_showing = false;
-    
-    // Note that we cannot unparent the popover here directly, it would break
-    // the menu action (it would never fire). Instead, we have to unparent it
-    // later using idle callback.
+
+    // Unparent on idle so button click callbacks complete cleanly before teardown.
     g_idle_add_full(
         G_PRIORITY_LOW,
         unparent_widget_later,
-        g_object_ref(popover), // user_data: keep alive until idle runs
-        g_object_unref // destroy notify
+        g_object_ref(popover),
+        g_object_unref
     );
 }
 
@@ -3056,58 +3023,57 @@ generate_csprng_password(size_t length, std::string* out_password)
 }
 
 static void
-on_fill_username_password_from_popover_menu(GSimpleAction* action, GVariant* param, gpointer user_data)
+fill_username_password_from_item_id(MainWindow* win, orion::TabId tab_id, orion::PasswordItemId item_id)
 {
-    AutofillCbData* data = static_cast<AutofillCbData*>(user_data);
-    defer([data]{ delete data; });
+    if (!win) {
+        return;
+    }
 
-    auto item_id = orion::PasswordItemId(g_variant_get_int64(param));
-    
     orion::log_debug(
-        "on_fill_username_password_from_popover_menu action activated: tab_id=%lld password_item_id=%lld",
-        data->tab_id.value,
+        "fill_username_password_from_item_id: tab_id=%lld password_item_id=%lld",
+        tab_id.value,
         item_id.value
     );
 
-    OrionWebviewTabContent* tab_content = main_window_get_orion_webview_tab_content_by_tab_id(data->win, data->tab_id);
+    OrionWebviewTabContent* tab_content = main_window_get_orion_webview_tab_content_by_tab_id(win, tab_id);
     if (!tab_content || !tab_content->content_webview) {
         orion::log_warning(
-            "on_fill_username_password_from_popover_menu: cannot find tab content for tab_id=%lld",
-            data->tab_id.value
+            "fill_username_password_from_item_id: cannot find tab content for tab_id=%lld",
+            tab_id.value
         );
         return;
     }
 
     if (webview_has_tls_error(tab_content->content_webview)) {
-        orion::log_warning("on_fill_username_password_from_popover_menu: refusing autofill on page with TLS error");
+        orion::log_warning("fill_username_password_from_item_id: refusing autofill on page with TLS error");
         return;
     }
 
     const std::string expected_origin = webview_canonical_origin(tab_content->content_webview);
     if (expected_origin.empty()) {
-        orion::log_warning("on_fill_username_password_from_popover_menu: refusing autofill on page without valid origin");
+        orion::log_warning("fill_username_password_from_item_id: refusing autofill on page without valid origin");
         return;
     }
     const char* initial_uri_cstr = webkit_web_view_get_uri(tab_content->content_webview);
     orion::Uri initial_uri = orion::Uri::parse_strict(initial_uri_cstr ? initial_uri_cstr : "");
-    
+
     orion::gtk::WeakRefWrapper webview_weak = tab_content->content_webview;
-    orion::gtk::WeakRefWrapper win_weak = data->win;
-    orion::ProfileId profile_id = main_window_get_current_profile_id(data->win);
+    orion::gtk::WeakRefWrapper win_weak = win;
+    orion::ProfileId profile_id = main_window_get_current_profile_id(win);
 
     global_core_api->get_password_items({item_id},
     [item_id, webview_weak, win_weak, profile_id, expected_origin, initial_uri](orion::GetPasswordItemsReply reply){
         VERIFY_LOG(reply.err);
 
         if (reply.items.empty()) {
-            orion::log_warning("on_fill_username_password_from_popover_menu: cannot find password item id %lld",
+            orion::log_warning("fill_username_password_from_item_id: cannot find password item id %lld",
                 item_id.value
             );
             return;
         }
         orion::PasswordItemDto item = reply.items[0];
         if (!password_item_allowed_for_page(initial_uri, item)) {
-            orion::log_warning("on_fill_username_password_from_popover_menu: refusing scheme-incompatible password autofill");
+            orion::log_warning("fill_username_password_from_item_id: refusing scheme-incompatible password autofill");
             return;
         }
 
@@ -3146,13 +3112,13 @@ on_fill_username_password_from_popover_menu(GSimpleAction* action, GVariant* par
 
                     // Re-verify origin and TLS state after async authentication to prevent TOCTOU autofill.
                     if (webview_has_tls_error(webview)) {
-                        orion::log_warning("on_fill_username_password_from_popover_menu: aborting autofill due to TLS error after auth");
+                        orion::log_warning("fill_username_password_from_item_id: aborting autofill due to TLS error after auth");
                         return;
                     }
                     const std::string current_origin = webview_canonical_origin(webview);
                     if (current_origin != expected_origin) {
                         orion::log_warning(
-                            "on_fill_username_password_from_popover_menu: origin changed after auth (%s -> %s); aborting autofill",
+                            "fill_username_password_from_item_id: origin changed after auth (%s -> %s); aborting autofill",
                             expected_origin.c_str(),
                             current_origin.c_str()
                         );
@@ -3172,18 +3138,19 @@ on_fill_username_password_from_popover_menu(GSimpleAction* action, GVariant* par
 }
 
 static void
-on_suggest_new_password(GSimpleAction* action, GVariant* param, gpointer user_data)
+suggest_new_password_for_webview(WebKitWebView* webview, bool copy_to_clipboard)
 {
-    WebKitWebView* webview = WEBKIT_WEB_VIEW(user_data);
-    gboolean copy_to_clipboard = g_variant_get_boolean(param);
-
-    std::string password;
-    if (!generate_csprng_password(16, &password)) {
-        orion::log_error("on_suggest_new_password: failed to generate cryptographic random password");
+    if (!webview) {
         return;
     }
 
-    orion::log_debug("on_suggest_new_password: generated CSPRNG password of length %zu", password.size());
+    std::string password;
+    if (!generate_csprng_password(16, &password)) {
+        orion::log_error("suggest_new_password_for_webview: failed to generate cryptographic random password");
+        return;
+    }
+
+    orion::log_debug("suggest_new_password_for_webview: generated CSPRNG password of length %zu", password.size());
 
     if (copy_to_clipboard) {
         GdkDisplay* display = gdk_display_get_default();
@@ -3201,15 +3168,16 @@ on_suggest_new_password(GSimpleAction* action, GVariant* param, gpointer user_da
 }
 
 static void
-on_open_fill_password_dialog(GSimpleAction* action, GVariant* param, gpointer user_data)
+open_fill_password_dialog_for_tab(MainWindow* win, orion::TabId tab_id)
 {
-    AutofillCbData* data = static_cast<AutofillCbData*>(user_data);
-    defer([data]{ delete data; });
+    if (!win) {
+        return;
+    }
 
-    OrionWebviewTabContent* initial_content = main_window_get_orion_webview_tab_content_by_tab_id(data->win, data->tab_id);
+    OrionWebviewTabContent* initial_content = main_window_get_orion_webview_tab_content_by_tab_id(win, tab_id);
     if (!initial_content || !initial_content->content_webview ||
         webview_has_tls_error(initial_content->content_webview)) {
-        orion::log_warning("on_open_fill_password_dialog: refusing to open password dialog for tab with missing webview or TLS error");
+        orion::log_warning("open_fill_password_dialog_for_tab: refusing to open password dialog for tab with missing webview or TLS error");
         return;
     }
     const std::string expected_origin = webview_canonical_origin(initial_content->content_webview);
@@ -3268,13 +3236,13 @@ on_open_fill_password_dialog(GSimpleAction* action, GVariant* param, gpointer us
     };
 
     AutofillCbData* cb_data = new AutofillCbData{
-        .tab_id = data->tab_id,
-        .win = data->win,
+        .tab_id = tab_id,
+        .win = win,
         .expected_origin = expected_origin,
     };
 
     FillPasswordDialog* dialog = APP_FILL_PASSWORD_DIALOG(fill_password_dialog_new(result_cb, cb_data));
-    adw_dialog_present(ADW_DIALOG(dialog), GTK_WIDGET(data->win));
+    adw_dialog_present(ADW_DIALOG(dialog), GTK_WIDGET(win));
 }
 
 enum class AutofillType
@@ -3289,184 +3257,365 @@ struct AutofillPopoverParams
     OrionWebviewTabContent* tab_content;
     int widget_x;
     int widget_y;
+    int input_width;
     AutofillType type;
 };
 
-static void
-populate_autofill_menu(GMenu* menu, WebKitWebView* webview, AutofillType type)
+struct AutofillButtonActionData
 {
-    const char* uri_string = webkit_web_view_get_uri(WEBKIT_WEB_VIEW(webview));
-    orion::Uri uri = orion::Uri::parse_strict(uri_string ? uri_string : "");
+    orion::gtk::WeakRefWrapper popover_weak;
+    orion::gtk::WeakRefWrapper win_weak;
+    orion::gtk::WeakRefWrapper webview_weak;
+    orion::TabId tab_id{};
+    orion::PasswordItemId item_id{};
+    bool copy_to_clipboard = false;
+};
 
-    MainWindow* main_window = MAIN_WINDOW(gtk_widget_get_root(GTK_WIDGET(webview)));
-    if (!main_window) {
-        orion::log_debug("populate_autofill_menu: cannot find main window");
+static void
+destroy_autofill_button_data(gpointer data, GClosure* /*closure*/)
+{
+    delete static_cast<AutofillButtonActionData*>(data);
+}
+
+static void
+on_autofill_credential_row_clicked(GtkButton* /*btn*/, gpointer user_data)
+{
+    auto* data = static_cast<AutofillButtonActionData*>(user_data);
+    if (auto pop = data->popover_weak.lock()) {
+        gtk_popover_popdown(GTK_POPOVER(pop.get()));
+    }
+    if (auto win = data->win_weak.lock()) {
+        fill_username_password_from_item_id(MAIN_WINDOW(win.get()), data->tab_id, data->item_id);
+    }
+}
+
+static void
+on_autofill_open_passwords_clicked(GtkButton* /*btn*/, gpointer user_data)
+{
+    auto* data = static_cast<AutofillButtonActionData*>(user_data);
+    if (auto pop = data->popover_weak.lock()) {
+        gtk_popover_popdown(GTK_POPOVER(pop.get()));
+    }
+    if (auto win = data->win_weak.lock()) {
+        open_fill_password_dialog_for_tab(MAIN_WINDOW(win.get()), data->tab_id);
+    }
+}
+
+static void
+on_autofill_suggest_password_clicked(GtkButton* /*btn*/, gpointer user_data)
+{
+    auto* data = static_cast<AutofillButtonActionData*>(user_data);
+    if (auto pop = data->popover_weak.lock()) {
+        gtk_popover_popdown(GTK_POPOVER(pop.get()));
+    }
+    if (auto wv = data->webview_weak.lock()) {
+        suggest_new_password_for_webview(WEBKIT_WEB_VIEW(wv.get()), data->copy_to_clipboard);
+    }
+}
+
+static GtkWidget*
+build_autofill_action_row(const char* icon_name, const char* label_text)
+{
+    GtkWidget* btn = gtk_button_new();
+    gtk_widget_add_css_class(btn, "flat");
+    gtk_widget_add_css_class(btn, "orion-autofill-action");
+    gtk_widget_set_hexpand(btn, TRUE);
+    gtk_widget_set_focus_on_click(btn, FALSE);
+
+    GtkWidget* row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    gtk_widget_set_valign(row, GTK_ALIGN_CENTER);
+
+    GtkWidget* icon = gtk_image_new_from_icon_name(icon_name);
+    gtk_image_set_pixel_size(GTK_IMAGE(icon), 14);
+    gtk_widget_add_css_class(icon, "orion-autofill-icon");
+    gtk_box_append(GTK_BOX(row), icon);
+
+    GtkWidget* label = gtk_label_new(label_text);
+    gtk_label_set_xalign(GTK_LABEL(label), 0.0f);
+    gtk_label_set_ellipsize(GTK_LABEL(label), PANGO_ELLIPSIZE_END);
+    gtk_widget_set_hexpand(label, TRUE);
+    gtk_widget_add_css_class(label, "orion-autofill-action-label");
+    gtk_box_append(GTK_BOX(row), label);
+
+    gtk_button_set_child(GTK_BUTTON(btn), row);
+    return btn;
+}
+
+static GtkWidget*
+build_autofill_credential_row(const orion::PasswordItemDto& item)
+{
+    GtkWidget* btn = gtk_button_new();
+    gtk_widget_add_css_class(btn, "flat");
+    gtk_widget_add_css_class(btn, "orion-autofill-row");
+    gtk_widget_set_hexpand(btn, TRUE);
+    gtk_widget_set_focus_on_click(btn, FALSE);
+
+    GtkWidget* row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
+    gtk_widget_set_valign(row, GTK_ALIGN_CENTER);
+
+    GtkWidget* icon = gtk_image_new_from_icon_name("key4-symbolic");
+    gtk_image_set_pixel_size(GTK_IMAGE(icon), 15);
+    gtk_widget_add_css_class(icon, "orion-autofill-icon");
+    gtk_box_append(GTK_BOX(row), icon);
+
+    GtkWidget* text_col = gtk_box_new(GTK_ORIENTATION_VERTICAL, 1);
+    gtk_widget_set_hexpand(text_col, TRUE);
+    gtk_widget_set_valign(text_col, GTK_ALIGN_CENTER);
+
+    const std::string primary = item.username.empty() ? std::string(_("Saved Password")) : item.username;
+    GtkWidget* primary_lbl = gtk_label_new(primary.c_str());
+    gtk_label_set_xalign(GTK_LABEL(primary_lbl), 0.0f);
+    gtk_label_set_ellipsize(GTK_LABEL(primary_lbl), PANGO_ELLIPSIZE_END);
+    gtk_label_set_max_width_chars(GTK_LABEL(primary_lbl), 30);
+    gtk_widget_add_css_class(primary_lbl, "orion-autofill-primary");
+    gtk_box_append(GTK_BOX(text_col), primary_lbl);
+
+    orion::Uri item_uri = orion::Uri::parse_strict(item.url.c_str());
+    std::string secondary = item_uri.authority();
+    if (secondary.empty()) {
+        secondary = item.url;
+    }
+    if (!item.verification_code.empty()) {
+        secondary += " · 2FA";
+    }
+    if (!secondary.empty()) {
+        GtkWidget* secondary_lbl = gtk_label_new(secondary.c_str());
+        gtk_label_set_xalign(GTK_LABEL(secondary_lbl), 0.0f);
+        gtk_label_set_ellipsize(GTK_LABEL(secondary_lbl), PANGO_ELLIPSIZE_END);
+        gtk_label_set_max_width_chars(GTK_LABEL(secondary_lbl), 34);
+        gtk_widget_add_css_class(secondary_lbl, "orion-autofill-secondary");
+        gtk_box_append(GTK_BOX(text_col), secondary_lbl);
+    }
+
+    gtk_box_append(GTK_BOX(row), text_col);
+    gtk_button_set_child(GTK_BUTTON(btn), row);
+    return btn;
+}
+
+static void
+on_autofill_popover_motion(
+    GtkEventControllerMotion* /*controller*/,
+    double /*x*/,
+    double /*y*/,
+    gpointer user_data)
+{
+    GtkWidget* popover = GTK_WIDGET(user_data);
+    if (popover && !gtk_widget_has_css_class(popover, "orion-autofill-hover-ready")) {
+        gtk_widget_add_css_class(popover, "orion-autofill-hover-ready");
+    }
+}
+
+static gboolean
+on_autofill_popover_key_pressed(
+    GtkEventControllerKey* /*controller*/,
+    guint keyval,
+    guint /*keycode*/,
+    GdkModifierType /*state*/,
+    gpointer user_data)
+{
+    GtkWidget* popover = GTK_WIDGET(user_data);
+    if (!popover) {
+        return FALSE;
+    }
+    if (keyval == GDK_KEY_Down || keyval == GDK_KEY_Up ||
+        keyval == GDK_KEY_Tab || keyval == GDK_KEY_ISO_Left_Tab) {
+        gtk_widget_add_css_class(popover, "orion-autofill-kb-nav");
+    }
+    return FALSE;
+}
+
+static void
+present_populated_autofill_popover(
+    OrionWebviewTabContent* tab_content,
+    MainWindow* win,
+    WebKitWebView* webview,
+    orion::TabId tab_id,
+    int widget_x,
+    int widget_y,
+    int input_width,
+    AutofillType type,
+    const std::vector<orion::PasswordItemDto>& filtered_items)
+{
+    if (!tab_content || !win || !webview) {
+        return;
+    }
+    if (!orion::gtk::is_widget_safe_for_popover_parent(GTK_WIDGET(webview))) {
         return;
     }
 
-    if (webview_has_tls_error(webview)) {
-        orion::log_warning("populate_autofill_menu: refusing to offer credentials on page with TLS error");
-        return;
+    // Dismiss any prior popover without invalidating our generation counter
+    if (tab_content->autofill_popover) {
+        GtkPopover* old_popover = tab_content->autofill_popover;
+        tab_content->autofill_popover = nullptr;
+        tab_content->is_autofill_popover_showing = false;
+        gtk_popover_popdown(old_popover);
+        g_idle_add_full(G_PRIORITY_LOW, unparent_widget_later, g_object_ref(old_popover), g_object_unref);
     }
 
-    const auto page_scheme = uri.known_scheme();
-    if (page_scheme != orion::Uri::Scheme::https && page_scheme != orion::Uri::Scheme::http) {
-        orion::log_debug("populate_autofill_menu: skipping autofill for non-HTTP(S) scheme");
-        return;
+    GtkPopover* popover = GTK_POPOVER(gtk_popover_new());
+    gtk_widget_add_css_class(GTK_WIDGET(popover), "orion-autofill-popover");
+    if (filtered_items.empty() && type != AutofillType::password) {
+        gtk_widget_add_css_class(GTK_WIDGET(popover), "orion-autofill-compact");
     }
 
-    const std::string expected_origin = webview_canonical_origin(webview);
-    if (expected_origin.empty()) {
-        return;
-    }
+    GtkWidget* container = gtk_box_new(GTK_ORIENTATION_VERTICAL, 2);
+    gtk_widget_add_css_class(container, "orion-autofill-list");
 
-    orion::ProfileId profile_id = main_window_get_current_profile_id(main_window);
-    orion::GetPasswordItemIdsQuery query{
-        .profile_id = profile_id,
-        .authority = uri.authority(),
-    };
-    orion::TabId tab_id = main_window_get_current_tab_id(main_window);
-
-    orion::gtk::WeakRefWrapper menu_weak(menu);
-    orion::gtk::WeakRefWrapper win_weak(main_window);
-    orion::gtk::WeakRefWrapper webview_weak(webview);
-
-    global_core_api->get_password_item_ids(query,
-    [menu_weak, win_weak, tab_id, type, webview_weak, uri, expected_origin](orion::GetPasswordItemIdsReply reply){
-        VERIFY_LOG(reply.err);
-
-        global_core_api->get_password_items(reply.ids,
-        [menu_weak, win_weak, tab_id, type, webview_weak, uri, expected_origin](orion::GetPasswordItemsReply reply){
-            VERIFY_LOG(reply.err);
-
-            auto menu_strong = menu_weak.lock();
-            if (!menu_strong) return;
-            GMenu* menu = G_MENU(menu_strong.get());
-
-            auto win_strong = win_weak.lock();
-            if (!win_strong) return;
-            MainWindow* win = MAIN_WINDOW(win_strong.get());
-
-            auto webview_strong = webview_weak.lock();
-            if (!webview_strong) return;
-            WebKitWebView* webview = WEBKIT_WEB_VIEW(webview_strong.get());
-
-            if (webview_has_tls_error(webview) || webview_canonical_origin(webview) != expected_origin) {
-                return;
-            }
-
-            std::vector<orion::PasswordItemDto> filtered_items;
-            filtered_items.reserve(reply.items.size());
-            for (const orion::PasswordItemDto& item : reply.items) {
-                if (password_item_allowed_for_page(uri, item)) {
-                    filtered_items.push_back(item);
-                }
-            }
-
-            GSimpleAction* action = g_simple_action_new("open-fill-password-dialog", NULL);
-            AutofillCbData* cb_data = new AutofillCbData{
+    const bool has_matches = !filtered_items.empty();
+    if (has_matches) {
+        GtkWidget* creds_box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 2);
+        for (const orion::PasswordItemDto& item : filtered_items) {
+            GtkWidget* btn = build_autofill_credential_row(item);
+            auto* cb_data = new AutofillButtonActionData{
+                .popover_weak = orion::gtk::WeakRefWrapper(popover),
+                .win_weak = orion::gtk::WeakRefWrapper(win),
+                .webview_weak = orion::gtk::WeakRefWrapper(webview),
                 .tab_id = tab_id,
-                .win = win,
+                .item_id = item.id,
             };
-            g_signal_connect(action, "activate", G_CALLBACK(on_open_fill_password_dialog), cb_data);
+            g_signal_connect_data(
+                btn,
+                "clicked",
+                G_CALLBACK(on_autofill_credential_row_clicked),
+                cb_data,
+                destroy_autofill_button_data,
+                static_cast<GConnectFlags>(0)
+            );
+            gtk_box_append(GTK_BOX(creds_box), btn);
+        }
 
-            // the possibly existing action is dropped automatically if it exists with this
-            // action name already
-            g_action_map_add_action(G_ACTION_MAP(win), G_ACTION(action));
+        if (filtered_items.size() > 5) {
+            GtkWidget* scrolled = gtk_scrolled_window_new();
+            gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scrolled), GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
+            gtk_scrolled_window_set_propagate_natural_height(GTK_SCROLLED_WINDOW(scrolled), TRUE);
+            gtk_scrolled_window_set_propagate_natural_width(GTK_SCROLLED_WINDOW(scrolled), TRUE);
+            gtk_scrolled_window_set_max_content_height(GTK_SCROLLED_WINDOW(scrolled), 240);
+            gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scrolled), creds_box);
+            gtk_box_append(GTK_BOX(container), scrolled);
+        } else {
+            gtk_box_append(GTK_BOX(container), creds_box);
+        }
 
-            if (filtered_items.empty()) {
-                // no saved passwords for this particular website
-                GMenu* section = g_menu_new();
-                defer([section]{ g_object_unref(section); });
-                g_menu_append_section(menu, NULL, G_MENU_MODEL(section));
-                GMenuItem* menu_item = g_menu_item_new(_("Passwords…"), "win.open-fill-password-dialog");
-                defer([menu_item]{ g_object_unref(menu_item); });
-                g_menu_append_item(section, menu_item);
-            } else {
-                // at least one saved password for this website
-                {
-                    GMenu* section = g_menu_new();
-                    defer([section]{ g_object_unref(section); });
-                    g_menu_append_section(menu, NULL, G_MENU_MODEL(section));
+        GtkWidget* sep = gtk_separator_new(GTK_ORIENTATION_HORIZONTAL);
+        gtk_widget_add_css_class(sep, "orion-autofill-sep");
+        gtk_box_append(GTK_BOX(container), sep);
+    }
 
-                    for (const orion::PasswordItemDto& item : filtered_items) {
-                        std::string action_name = "on-fill-username-password-from-popover-menu";
-                        GSimpleAction* action = g_simple_action_new(
-                            action_name.c_str(), G_VARIANT_TYPE_INT64
-                        );
-                        AutofillCbData* cb_data = new AutofillCbData{
-                            .tab_id = tab_id,
-                            .win = win,
-                            .item_id = item.id,
-                        };
-                        g_signal_connect(action, "activate", G_CALLBACK(on_fill_username_password_from_popover_menu), cb_data);
+    if (type == AutofillType::password) {
+        GtkWidget* suggest_btn = build_autofill_action_row("ph-sparkle-symbolic", _("Suggest Strong Password"));
+        auto* suggest_data = new AutofillButtonActionData{
+            .popover_weak = orion::gtk::WeakRefWrapper(popover),
+            .win_weak = orion::gtk::WeakRefWrapper(win),
+            .webview_weak = orion::gtk::WeakRefWrapper(webview),
+            .tab_id = tab_id,
+            .copy_to_clipboard = false,
+        };
+        g_signal_connect_data(
+            suggest_btn,
+            "clicked",
+            G_CALLBACK(on_autofill_suggest_password_clicked),
+            suggest_data,
+            destroy_autofill_button_data,
+            static_cast<GConnectFlags>(0)
+        );
+        gtk_box_append(GTK_BOX(container), suggest_btn);
 
-                        // the possibly existing action is dropped automatically if it exists with this
-                        // action_name already
-                        g_action_map_add_action(G_ACTION_MAP(win), G_ACTION(action));
-                        
-                        orion::Uri item_uri = orion::Uri::parse_strict(item.url.c_str());
-                        std::string label = item.username + " (" + item_uri.authority() + ")";
-                        GMenuItem* menu_item = g_menu_item_new(label.c_str(), NULL);
-                        defer([menu_item]{ g_object_unref(menu_item); });
-                        g_menu_item_set_action_and_target(
-                            menu_item, ("win." + action_name).c_str(),
-                            (const gchar*)G_VARIANT_TYPE_INT64, item.id.value
-                        );
-                        g_menu_append_item(section, menu_item);
-                    }
-                }
-                {
-                    GMenu* section = g_menu_new();
-                    defer([section]{ g_object_unref(section); });
-                    g_menu_append_section(menu, NULL, G_MENU_MODEL(section));
-                    GMenuItem* menu_item = g_menu_item_new(_("Other Passwords…"), "win.open-fill-password-dialog");
-                    defer([menu_item]{ g_object_unref(menu_item); });
-                    g_menu_append_item(section, menu_item);
-                }
-            }
+        GtkWidget* suggest_copy_btn = build_autofill_action_row("edit-copy-symbolic", _("Suggest & Copy Password"));
+        auto* suggest_copy_data = new AutofillButtonActionData{
+            .popover_weak = orion::gtk::WeakRefWrapper(popover),
+            .win_weak = orion::gtk::WeakRefWrapper(win),
+            .webview_weak = orion::gtk::WeakRefWrapper(webview),
+            .tab_id = tab_id,
+            .copy_to_clipboard = true,
+        };
+        g_signal_connect_data(
+            suggest_copy_btn,
+            "clicked",
+            G_CALLBACK(on_autofill_suggest_password_clicked),
+            suggest_copy_data,
+            destroy_autofill_button_data,
+            static_cast<GConnectFlags>(0)
+        );
+        gtk_box_append(GTK_BOX(container), suggest_copy_btn);
 
-            if (type == AutofillType::password) {
-                GMenu* section = g_menu_new();
-                defer([section]{ g_object_unref(section); });
-                g_menu_append_section(menu, NULL, G_MENU_MODEL(section));
+        GtkWidget* sep = gtk_separator_new(GTK_ORIENTATION_HORIZONTAL);
+        gtk_widget_add_css_class(sep, "orion-autofill-sep");
+        gtk_box_append(GTK_BOX(container), sep);
+    }
 
-                std::string action_name = "on-suggest-new-password";
-                GSimpleAction* action = g_simple_action_new(action_name.c_str(), G_VARIANT_TYPE_BOOLEAN);
-                g_signal_connect(action, "activate", G_CALLBACK(on_suggest_new_password), webview);
-                g_action_map_add_action(G_ACTION_MAP(win), G_ACTION(action));
+    GtkWidget* passwords_btn = build_autofill_action_row(
+        "key4-symbolic",
+        has_matches ? _("Other Passwords…") : _("Passwords…")
+    );
+    auto* open_data = new AutofillButtonActionData{
+        .popover_weak = orion::gtk::WeakRefWrapper(popover),
+        .win_weak = orion::gtk::WeakRefWrapper(win),
+        .webview_weak = orion::gtk::WeakRefWrapper(webview),
+        .tab_id = tab_id,
+    };
+    g_signal_connect_data(
+        passwords_btn,
+        "clicked",
+        G_CALLBACK(on_autofill_open_passwords_clicked),
+        open_data,
+        destroy_autofill_button_data,
+        static_cast<GConnectFlags>(0)
+    );
+    gtk_box_append(GTK_BOX(container), passwords_btn);
 
-                {
-                    GMenuItem* menu_item = g_menu_item_new(_("Suggest New Password"), NULL);
-                    defer([menu_item]{ g_object_unref(menu_item); });
-                    g_menu_item_set_action_and_target(
-                        menu_item, ("win." + action_name).c_str(),
-                        (const gchar*)G_VARIANT_TYPE_BOOLEAN, FALSE // do not copy to clipboard
-                    );
-                    g_menu_append_item(section, menu_item);
-                }
-                {
-                    GMenuItem* menu_item = g_menu_item_new(_("Suggest and Copy New Password"), NULL);
-                    defer([menu_item]{ g_object_unref(menu_item); });
-                    g_menu_item_set_action_and_target(
-                        menu_item, ("win." + action_name).c_str(),
-                        (const gchar*)G_VARIANT_TYPE_BOOLEAN, TRUE // copy to clipboard
-                    );
-                    g_menu_append_item(section, menu_item);
-                }
-            }
-        });
-    });
+    // Match matched-credentials popover width gracefully to the input width (clamped to a refined range).
+    if (has_matches) {
+        const int target_w = std::clamp(input_width, 220, 320);
+        gtk_widget_set_size_request(container, target_w, -1);
+    }
+
+    gtk_popover_set_child(popover, container);
+    gtk_widget_set_parent(GTK_WIDGET(popover), GTK_WIDGET(webview));
+
+    g_signal_connect(popover, "closed", G_CALLBACK(on_autofill_popover_closed), tab_content);
+
+    GtkEventController* key_ctrl = gtk_event_controller_key_new();
+    gtk_event_controller_set_propagation_phase(key_ctrl, GTK_PHASE_CAPTURE);
+    g_signal_connect(key_ctrl, "key-pressed", G_CALLBACK(on_autofill_popover_key_pressed), popover);
+    gtk_widget_add_controller(GTK_WIDGET(popover), key_ctrl);
+
+    GtkEventController* motion_ctrl = gtk_event_controller_motion_new();
+    gtk_event_controller_set_propagation_phase(motion_ctrl, GTK_PHASE_CAPTURE);
+    g_signal_connect(motion_ctrl, "motion", G_CALLBACK(on_autofill_popover_motion), popover);
+    gtk_widget_add_controller(GTK_WIDGET(popover), motion_ctrl);
+
+    // Clamp anchor inside the webview bounds so off-screen inputs cannot misplace the popup.
+    const int wv_w = gtk_widget_get_width(GTK_WIDGET(webview));
+    const int wv_h = gtk_widget_get_height(GTK_WIDGET(webview));
+    const int clamped_x = (wv_w > 0) ? std::clamp(widget_x, 4, std::max(4, wv_w - 4)) : std::max(0, widget_x);
+    const int clamped_y = (wv_h > 0) ? std::clamp(widget_y, 4, std::max(4, wv_h - 4)) : std::max(0, widget_y);
+
+    GdkRectangle anchor = {
+        .x = clamped_x,
+        .y = clamped_y,
+        .width = 1,
+        .height = 1,
+    };
+
+    gtk_widget_set_halign(GTK_WIDGET(popover), GTK_ALIGN_START);
+    gtk_popover_set_position(popover, GTK_POS_BOTTOM);
+    gtk_popover_set_has_arrow(popover, FALSE);
+    gtk_popover_set_autohide(popover, TRUE);
+    gtk_popover_set_offset(popover, 0, 4);
+    gtk_popover_set_pointing_to(popover, &anchor);
+    gtk_popover_set_default_widget(popover, nullptr);
+
+    tab_content->autofill_popover = popover;
+    tab_content->is_autofill_popover_showing = true;
+    gtk_popover_popup(popover);
 }
 
 static void
 show_autofill_popover(AutofillPopoverParams params)
 {
     OrionWebviewTabContent* tab_content = params.tab_content;
-    GtkWidget* webview = GTK_WIDGET(params.tab_content->content_webview);
-
-    if (tab_content->is_autofill_popover_showing) {
-        orion::log_debug("show_autofill_popover: popover is already showing, not showing another");
+    WebKitWebView* webview = tab_content ? tab_content->content_webview : nullptr;
+    if (!tab_content || !webview) {
         return;
     }
 
@@ -3475,51 +3624,109 @@ show_autofill_popover(AutofillPopoverParams params)
         return;
     }
 
-    GMenu* menu = g_menu_new();
-    defer([menu]{ g_object_unref(menu); });
+    MainWindow* main_window = MAIN_WINDOW(gtk_widget_get_root(GTK_WIDGET(webview)));
+    if (!main_window) {
+        orion::log_debug("show_autofill_popover: cannot find main window");
+        return;
+    }
 
-    populate_autofill_menu(menu, WEBKIT_WEB_VIEW(webview), params.type);
+    if (webview_has_tls_error(webview)) {
+        orion::log_warning("show_autofill_popover: refusing to offer credentials on page with TLS error");
+        return;
+    }
 
-    GtkPopoverMenu* popover = GTK_POPOVER_MENU(gtk_popover_menu_new_from_model(G_MENU_MODEL(menu)));
-    gtk_widget_add_css_class(GTK_WIDGET(popover), "orion-autofill-popover");
+    const char* uri_string = webkit_web_view_get_uri(webview);
+    orion::Uri uri = orion::Uri::parse_strict(uri_string ? uri_string : "");
+    const auto page_scheme = uri.known_scheme();
+    if (page_scheme != orion::Uri::Scheme::https && page_scheme != orion::Uri::Scheme::http) {
+        orion::log_debug("show_autofill_popover: skipping autofill for non-HTTP(S) scheme");
+        return;
+    }
 
-    gtk_widget_set_parent(GTK_WIDGET(popover), webview);
+    const std::string expected_origin = webview_canonical_origin(webview);
+    if (expected_origin.empty()) {
+        return;
+    }
 
-    // We have to unparent the popover when closed to avoid dangling references
-    g_signal_connect(popover, "closed", G_CALLBACK(on_autofill_popover_closed), tab_content);
+    // Supersede any in-flight request and dismiss any currently visible popover cleanly
+    // (e.g., when moving focus from Username to Password input).
+    dismiss_autofill_popover(tab_content);
+    const uint64_t request_gen = tab_content->autofill_request_gen;
 
-    // initial anchor (1px at input left bottom)
-    GdkRectangle initial = {
-        .x = params.widget_x,
-        .y = params.widget_y,
-        .width = 1,
-        .height = 1
+    orion::ProfileId profile_id = main_window_get_current_profile_id(main_window);
+    orion::GetPasswordItemIdsQuery query{
+        .profile_id = profile_id,
+        .authority = uri.authority(),
     };
+    orion::TabId tab_id = main_window_get_current_tab_id(main_window);
 
-    gtk_popover_set_pointing_to(GTK_POPOVER(popover), &initial);
-    gtk_popover_set_has_arrow(GTK_POPOVER(popover), FALSE);
-    gtk_popover_set_autohide(GTK_POPOVER(popover), TRUE);
+    orion::gtk::WeakRefWrapper tab_weak(tab_content);
+    orion::gtk::WeakRefWrapper win_weak(main_window);
+    orion::gtk::WeakRefWrapper webview_weak(webview);
 
-    gtk_popover_popup(GTK_POPOVER(popover));
-    tab_content->is_autofill_popover_showing = true;
+    const int widget_x = params.widget_x;
+    const int widget_y = params.widget_y;
+    const int input_width = params.input_width;
+    const AutofillType type = params.type;
 
-    // schedule adjust in idle so we can measure after layout
-    auto data = new RepositionAutofillPopoverData {
-        .popover = GTK_POPOVER(popover),
-        .webview = webview,
-        .widget_x = params.widget_x,
-        .widget_y = params.widget_y,
-    };
+    // Fetch matching credentials FIRST so the popover is constructed at its exact final size
+    // before popping up on Wayland (preventing empty-surface height bloat & stale alignment).
+    global_core_api->get_password_item_ids(query,
+    [tab_weak, win_weak, webview_weak, tab_id, widget_x, widget_y, input_width, type, uri, expected_origin, request_gen](orion::GetPasswordItemIdsReply reply){
+        VERIFY_LOG(reply.err);
 
-    // run after current events so measurement returns correct natural size
-    g_idle_add_full(
-        G_PRIORITY_DEFAULT,
-        reposition_autofill_popover_later,
-        data,
-        [](gpointer user_data){
-            delete static_cast<RepositionAutofillPopoverData*>(user_data);
+        auto present_with_items = [tab_weak, win_weak, webview_weak, tab_id, widget_x, widget_y, input_width, type, uri, expected_origin, request_gen](const std::vector<orion::PasswordItemDto>& raw_items) {
+            auto tab_strong = tab_weak.lock();
+            if (!tab_strong) return;
+            OrionWebviewTabContent* tc = ORION_WEBVIEW_TAB_CONTENT(tab_strong.get());
+            if (tc->autofill_request_gen != request_gen) {
+                return;
+            }
+
+            auto win_strong = win_weak.lock();
+            if (!win_strong) return;
+            MainWindow* win = MAIN_WINDOW(win_strong.get());
+
+            auto webview_strong = webview_weak.lock();
+            if (!webview_strong) return;
+            WebKitWebView* wv = WEBKIT_WEB_VIEW(webview_strong.get());
+
+            if (webview_has_tls_error(wv) || webview_canonical_origin(wv) != expected_origin) {
+                return;
+            }
+
+            std::vector<orion::PasswordItemDto> filtered_items;
+            filtered_items.reserve(raw_items.size());
+            for (const orion::PasswordItemDto& item : raw_items) {
+                if (password_item_allowed_for_page(uri, item)) {
+                    filtered_items.push_back(item);
+                }
+            }
+
+            present_populated_autofill_popover(
+                tc,
+                win,
+                wv,
+                tab_id,
+                widget_x,
+                widget_y,
+                input_width,
+                type,
+                filtered_items
+            );
+        };
+
+        if (reply.ids.empty()) {
+            present_with_items({});
+            return;
         }
-    );
+
+        global_core_api->get_password_items(reply.ids,
+        [present_with_items = std::move(present_with_items)](orion::GetPasswordItemsReply items_reply){
+            VERIFY_LOG(items_reply.err);
+            present_with_items(items_reply.items);
+        });
+    });
 }
 
 static void
@@ -3558,20 +3765,33 @@ on_input_focus_message(WebKitUserContentManager* mgr, JSCValue* message, gpointe
     std::string type_str = orion::jsc::value_to_string(type);
     std::string html_type_str = orion::jsc::value_to_string(html_type);
 
-    int page_x = (int)jsc_value_to_double(x_val);
-    int page_y = (int)jsc_value_to_double(y_val);
-    int scroll_x = (int)jsc_value_to_double(scroll_x_val);
-    int scroll_y = (int)jsc_value_to_double(scroll_y_val);
-    int width = (int)jsc_value_to_double(width_val);
-    int height = (int)jsc_value_to_double(height_val);
+    const double page_x = jsc_value_to_double(x_val);
+    const double page_y = jsc_value_to_double(y_val);
+    const double scroll_x = jsc_value_to_double(scroll_x_val);
+    const double scroll_y = jsc_value_to_double(scroll_y_val);
+    const double width = jsc_value_to_double(width_val);
+    const double height = jsc_value_to_double(height_val);
 
-    orion::log_debug("focused input: page_xy=(%d,%d) scroll_xy=(%d,%d) w=%d h=%d htmlType=%s type=%s",
-        page_x, page_y, scroll_x, scroll_y, width, height, html_type_str.c_str(), type_str.c_str()
+    double zoom = tab_content->content_webview ? webkit_web_view_get_zoom_level(tab_content->content_webview) : 1.0;
+    if (!(zoom > 0.1 && zoom < 10.0)) {
+        zoom = 1.0;
+    }
+
+    double top_inset = 0.0;
+#if defined(WEBKIT_HAS_OBSCURED_CONTENT_INSETS)
+    if (tab_content->content_webview) {
+        top_inset = webkit_web_view_get_top_content_inset(tab_content->content_webview);
+    }
+#endif
+
+    // Convert CSS viewport coordinates to WebView widget coordinates (accounting for obscured top inset).
+    const int widget_x = static_cast<int>(std::lround((page_x - scroll_x) * zoom));
+    const int widget_y = static_cast<int>(std::lround(top_inset + ((page_y - scroll_y) + height) * zoom));
+    const int input_width = static_cast<int>(std::lround(width * zoom));
+
+    orion::log_debug("focused input: page_xy=(%.1f,%.1f) scroll_xy=(%.1f,%.1f) w=%.1f h=%.1f zoom=%.2f widget_xy=(%d,%d) htmlType=%s type=%s",
+        page_x, page_y, scroll_x, scroll_y, width, height, zoom, widget_x, widget_y, html_type_str.c_str(), type_str.c_str()
     );
-
-    // Convert to widget (WebView) coordinates
-    int widget_x = page_x - scroll_x;
-    int widget_y = (page_y - scroll_y) + height; // below the input
 
     AutofillType autofill_type = AutofillType::unknown;
     if (g_strcmp0(type_str.c_str(), "username") == 0) {
@@ -3586,12 +3806,15 @@ on_input_focus_message(WebKitUserContentManager* mgr, JSCValue* message, gpointe
     }
 
     MainWindow* main_window = MAIN_WINDOW(gtk_widget_get_root(GTK_WIDGET(tab_content)));
+    if (!main_window) {
+        return;
+    }
     orion::ProfileId profile_id = main_window_get_current_profile_id(main_window);
     orion::gtk::WeakRefWrapper tab_content_weak(tab_content);
 
     global_core_api->get_setting(
         profile_id, orion::settings::passwords::offer_to_autofill_passwords_from_orion_keychain,
-    [tab_content_weak,widget_x,widget_y,autofill_type](orion::GetSettingReply<bool> reply){
+    [tab_content_weak, widget_x, widget_y, input_width, autofill_type](orion::GetSettingReply<bool> reply){
         VERIFY_LOG(reply.err);
 
         if (!reply.value) {
@@ -3607,6 +3830,7 @@ on_input_focus_message(WebKitUserContentManager* mgr, JSCValue* message, gpointe
             .tab_content = tab_content,
             .widget_x = widget_x,
             .widget_y = widget_y,
+            .input_width = input_width,
             .type = autofill_type,
         };
         
@@ -6479,6 +6703,7 @@ orion_webview_tab_content_dispose(GObject* gobject)
     }
     g_clear_pointer(&content->current_widget, orion::gtk::widget_unparent_wrapper);
 #if defined(ENABLE_WEBKIT) && ENABLE_WEBKIT
+    dismiss_autofill_popover(content, /*immediate_unparent=*/true);
     const bool had_webview = (content->content_webview != nullptr || content->reader_mode_webview != nullptr);
     g_clear_pointer(&content->content_webview, orion::gtk::widget_unparent_wrapper);
     g_clear_pointer(&content->reader_mode_webview, orion::gtk::widget_unparent_wrapper);

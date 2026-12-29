@@ -213,6 +213,60 @@ test_write_rpcs_and_record_metadata()
     CHECK(pk.transports.size() == 2 && pk.transports[0] == "internal" && pk.transports[1] == "hybrid");
 }
 
+void
+test_query_rpc_sends_domain_and_normalizes_urls()
+{
+    const std::string sock_path = "/tmp/cirrus-icp-query-test-" + std::to_string(::getpid()) + ".sock";
+    ::unlink(sock_path.c_str());
+
+    int server_fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    CHECK(server_fd >= 0);
+
+    struct sockaddr_un addr{};
+    addr.sun_family = AF_UNIX;
+    std::snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", sock_path.c_str());
+    CHECK(::bind(server_fd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) == 0);
+    CHECK(::chmod(sock_path.c_str(), 0600) == 0);
+    CHECK(::listen(server_fd, 4) == 0);
+
+    std::atomic<bool> ready{false};
+    std::string received_req;
+    std::thread srv([&]() {
+        ready.store(true);
+        int client_fd = ::accept(server_fd, nullptr, nullptr);
+        CHECK(client_fd >= 0);
+        char req_buf[1024];
+        const ssize_t n = ::recv(client_fd, req_buf, sizeof(req_buf) - 1, 0);
+        CHECK(n > 0);
+        req_buf[n] = '\0';
+        received_req = req_buf;
+        const char* resp =
+            "{\"ok\":true,\"credentials\":["
+            "{\"url\":\"https://github.com\",\"domain\":\"github.com\",\"username\":\"octocat\",\"password\":\"secret1\"},"
+            "{\"url\":\"\",\"domain\":\"github.com\",\"username\":\"alt\",\"password\":\"secret2\"}"
+            "]}\n";
+        const ssize_t sent = ::send(client_fd, resp, std::strlen(resp), 0);
+        CHECK(sent == static_cast<ssize_t>(std::strlen(resp)));
+        ::close(client_fd);
+    });
+
+    while (!ready.load()) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+
+    const auto reply = orion::icp::query("GitHub.com:443", sock_path);
+    srv.join();
+    ::close(server_fd);
+    ::unlink(sock_path.c_str());
+
+    CHECK(received_req.find("\"op\":\"query\"") != std::string::npos);
+    CHECK(received_req.find("\"domain\":\"github.com\"") != std::string::npos);
+    CHECK(received_req.find("\"authority\":\"GitHub.com:443\"") != std::string::npos);
+    CHECK(reply.connected && reply.ok && reply.credentials.size() == 2);
+    CHECK(reply.credentials[0].url == "https://github.com");
+    CHECK(reply.credentials[1].url == "https://github.com");
+}
+
 } // namespace
 
 int
@@ -221,5 +275,6 @@ main()
     test_format_security_summary();
     test_status_rpc_hardware_security_fields();
     test_write_rpcs_and_record_metadata();
+    test_query_rpc_sends_domain_and_normalizes_urls();
     return 0;
 }
