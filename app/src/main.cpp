@@ -25,6 +25,7 @@
 #include <malloc.h>
 #endif
 
+#include "util/activity_monitor_reporter.h"
 #include "util/adaptive_refresh.h"
 #include "util/adaptive_refresh_gtk.h"
 #include "util/apple_silicon.h"
@@ -751,6 +752,7 @@ init(int argc, char** argv, char** envp, int* exit_status)
 
         dew::adaptive_refresh::detach_from_application(GTK_APPLICATION(app));
         orion_app_cleanup(ORION_APP(app));
+        cirrus::activity_monitor::shutdown();
         cirrus::power::shutdown();
     }
 

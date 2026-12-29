@@ -122,6 +122,15 @@ jobs:
             echo "ERROR: unresolved shared library in $pkg_dir/bin/cirrus" >&2
             exit 1
           fi
+          ext_so="$pkg_dir/lib/cirrus/web-extensions/libcirrus_proc_reporter.so"
+          if [ ! -f "$ext_so" ]; then
+            echo "ERROR: missing WebKit process reporter extension: $ext_so" >&2
+            exit 1
+          fi
+          if ldd "$ext_so" | grep -q 'not found'; then
+            echo "ERROR: unresolved shared library in $ext_so" >&2
+            exit 1
+          fi
           cp LICENSE NOTICE "$pkg_dir/"
           cat > "$pkg_dir/INSTALL.txt" <<'EOF'
           Cirrus Browser (Native Linux Binary)

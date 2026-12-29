@@ -22,6 +22,7 @@
 #include <dlfcn.h>
 
 #if defined(ENABLE_WEBKIT) && ENABLE_WEBKIT
+#   include "util/activity_monitor_reporter.h"
 #   include "window/main_window/main_window.h"
 #   include "window/orion_webview_tabview_widgets/orion_webview_tab_content.h"
 #   include "window/orion_webview_tabview_widgets/orion_webkit_webview.h"
@@ -3268,6 +3269,7 @@ WebExtensionWebViewFactoryImpl::sync_web_context()
             NULL
         )));
         track_web_context(m_context.get());
+        cirrus::activity_monitor::attach_web_context(m_context.get());
         if (const char* fc_file = std::getenv("FONTCONFIG_FILE"); fc_file && fc_file[0] != '\0') {
             webkit_web_context_add_path_to_sandbox(m_context.get(), fc_file, TRUE);
         }
@@ -3621,6 +3623,7 @@ WebExtensionWebViewFactoryImpl::sync_web_view_common(WebViewRef related_view, bo
             "orion-extension-view-kind",
             const_cast<char*>("background"));
     } else {
+        cirrus::activity_monitor::track_web_view(WEBKIT_WEB_VIEW(orion_webkit_webview));
         g_signal_connect(
             orion_webkit_webview,
             "notify::is-playing-audio",

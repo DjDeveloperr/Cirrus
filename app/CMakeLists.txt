@@ -37,6 +37,7 @@ add_executable(${APPLICATION_COMMAND}
   src/app_profile_data_holder.cpp
   src/platform/libsecret/libsecret.cpp
   src/accel/accel.cpp
+  src/util/activity_monitor_reporter.cpp
   src/util/adaptive_refresh.cpp
   src/util/adaptive_refresh_gtk.cpp
   src/util/power_efficiency.cpp
@@ -369,6 +370,43 @@ if(WebKit_FOUND)
     target_link_libraries(${APPLICATION_COMMAND}
         PRIVATE ${LIBSOUP_LIBRARIES}
         PRIVATE WebKit
+    )
+
+    # WebKitWebProcess extension for Activity Monitor process attribution.
+    # Placed in its own web-extensions/ directory so WebKit only dlopens this module.
+    pkg_check_modules(WEBKITGTK_WEB_PROCESS_EXTENSION QUIET IMPORTED_TARGET webkitgtk-web-process-extension-6.0)
+    add_library(cirrus_proc_reporter MODULE
+        src/webextensions/proc_reporter_extension.cpp
+    )
+    set_target_properties(cirrus_proc_reporter PROPERTIES
+        PREFIX "lib"
+        OUTPUT_NAME "cirrus_proc_reporter"
+        CXX_STANDARD 20
+        LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/web-extensions"
+    )
+    target_compile_options(cirrus_proc_reporter PRIVATE
+        -Wall
+        -Wextra
+        -Wpedantic
+        -Werror
+        -Wno-unused-parameter
+        -fno-exceptions
+        $<$<CONFIG:Release>:-ffunction-sections>
+        $<$<CONFIG:Release>:-fdata-sections>
+    )
+    target_link_options(cirrus_proc_reporter PRIVATE
+        -Wl,--as-needed
+        $<$<CONFIG:Release>:-Wl,--gc-sections>
+    )
+    if(WEBKITGTK_WEB_PROCESS_EXTENSION_FOUND)
+        target_link_libraries(cirrus_proc_reporter PRIVATE PkgConfig::WEBKITGTK_WEB_PROCESS_EXTENSION)
+    else()
+        target_link_libraries(cirrus_proc_reporter PRIVATE WebKit)
+    endif()
+    cirrus_apply_arm64_tuning(cirrus_proc_reporter)
+    add_dependencies(${APPLICATION_COMMAND} cirrus_proc_reporter)
+    install(TARGETS cirrus_proc_reporter
+        LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}/cirrus/web-extensions
     )
 else()
     pkg_check_modules(LIBSOUP REQUIRED IMPORTED_TARGET libsoup-3.0>=3.6)
@@ -911,4 +949,23 @@ if(DEW_BUILD_TESTS)
         -fno-exceptions
     )
     add_test(NAME cirrus_libglass_tests COMMAND cirrus_libglass_tests)
+
+    add_executable(cirrus_activity_monitor_tests
+        tests/activity_monitor_tests.cpp
+        src/util/activity_monitor_reporter.cpp
+    )
+    target_include_directories(cirrus_activity_monitor_tests PRIVATE src)
+    target_compile_definitions(cirrus_activity_monitor_tests PRIVATE
+        CIRRUS_ACTIVITY_MONITOR_UNIT_TEST=1
+    )
+    set_property(TARGET cirrus_activity_monitor_tests PROPERTY CXX_STANDARD 20)
+    target_compile_options(cirrus_activity_monitor_tests PRIVATE
+        -Wall
+        -Wextra
+        -Wpedantic
+        -Werror
+        -Wno-unused-parameter
+        -fno-exceptions
+    )
+    add_test(NAME cirrus_activity_monitor_tests COMMAND cirrus_activity_monitor_tests)
 endif()
