@@ -267,6 +267,7 @@ add_executable(${APPLICATION_COMMAND}
   src/window/orion_webview_tabview_widgets/scripts/find_selection_scripts.cpp
   src/window/orion_webview_tabview_widgets/scripts/certificate_warning_scripts.cpp
   src/window/orion_webview_tabview_widgets/scripts/orion_internals_scripts.cpp
+  src/window/orion_webview_tabview_widgets/scripts/markdown_viewer_scripts.cpp
 
   src/window/tab_switcher.cpp
   src/window/set_default_search_engine_dialog.cpp
@@ -989,4 +990,20 @@ if(DEW_BUILD_TESTS)
     )
     target_link_libraries(cirrus_keyboard_shortcuts_tests PRIVATE PkgConfig::GTK4)
     add_test(NAME cirrus_keyboard_shortcuts_tests COMMAND cirrus_keyboard_shortcuts_tests)
+
+    add_executable(cirrus_markdown_viewer_tests
+        tests/markdown_viewer_tests.cpp
+        src/window/orion_webview_tabview_widgets/scripts/markdown_viewer_scripts.cpp
+    )
+    target_include_directories(cirrus_markdown_viewer_tests PRIVATE src)
+    set_property(TARGET cirrus_markdown_viewer_tests PROPERTY CXX_STANDARD 20)
+    target_compile_options(cirrus_markdown_viewer_tests PRIVATE
+        -Wall
+        -Wextra
+        -Wpedantic
+        -Werror
+        -Wno-unused-parameter
+        -fno-exceptions
+    )
+    add_test(NAME cirrus_markdown_viewer_tests COMMAND cirrus_markdown_viewer_tests)
 endif()

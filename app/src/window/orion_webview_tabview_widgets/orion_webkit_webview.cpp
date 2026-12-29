@@ -52,6 +52,7 @@
 
 #include "window/orion_webview_tabview_widgets/scripts/safeguard_scripts.h"
 #include "window/orion_webview_tabview_widgets/scripts/page_tweaks_scripts.h"
+#include "window/orion_webview_tabview_widgets/scripts/markdown_viewer_scripts.h"
 #include "certificate_error_page_helper.h"
 #include "error_page_helper.h"
 #include "context_menu_helper.h"
@@ -4082,6 +4083,27 @@ register_orion_internals_handler(OrionWebkitWebview* self)
     g_signal_connect(mgr, "script-message-with-reply-received::orionInternalsAsync", G_CALLBACK(on_orion_internals_async_call_received), self);
 }
 
+static constexpr const char* kMarkdownViewerWorld = "orion-markdown-viewer-world";
+
+static void
+register_markdown_viewer(OrionWebkitWebview* self)
+{
+    WebKitUserContentManager* mgr = webkit_web_view_get_user_content_manager(WEBKIT_WEB_VIEW(self));
+    if (!mgr) return;
+
+    static WebKitUserScript* const kCachedMarkdownViewerScript = []() {
+        const std::string script = orion::gtk::get_markdown_viewer_script();
+        return webkit_user_script_new_for_world(
+            script.c_str(),
+            WEBKIT_USER_CONTENT_INJECT_TOP_FRAME,
+            WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_END,
+            kMarkdownViewerWorld,
+            nullptr,
+            nullptr);
+    }();
+    webkit_user_content_manager_add_script(mgr, kCachedMarkdownViewerScript);
+}
+
 static constexpr const char* kTopBarColorWorld = "orion-top-bar-color-world";
 
 static void
@@ -4184,6 +4206,7 @@ register_top_bar_color_observer(OrionWebkitWebview* self)
         "let hasDynamicChrome=false;"
         "let raf=0,timer=0,pendingFromMutation=false;"
         "let moUnchanged=0,moBackoffUntil=0;"
+        "let canvasBgCacheKey='',canvasBgCache=null;"
         "const clamp=(v,lo,hi)=>v<lo?lo:(v>hi?hi:v);"
         "const parseAlpha=(s)=>{"
         "if(s===undefined||s===null||s==='')return 1;"
@@ -4279,6 +4302,21 @@ register_top_bar_color_observer(OrionWebkitWebview* self)
         "if(msg!==lastSent){lastSent=msg;handler.postMessage(msg);return true;}"
         "return false;"
         "};"
+        "const getCanvasBg=(cs,darkMedia)=>{"
+        "const key=cs+'|'+(darkMedia?1:0);"
+        "if(key===canvasBgCacheKey&&canvasBgCache)return canvasBgCache;"
+        "try{"
+        "const host=document.body||document.documentElement;"
+        "if(!host)return null;"
+        "const probe=document.createElement('div');"
+        "probe.style.cssText='position:fixed;width:0;height:0;visibility:hidden;pointer-events:none;background-color:Canvas;';"
+        "host.appendChild(probe);"
+        "const c=parse(getComputedStyle(probe).backgroundColor);"
+        "probe.remove();"
+        "if(c){canvasBgCacheKey=key;canvasBgCache=[Math.round(c[0]),Math.round(c[1]),Math.round(c[2])];return canvasBgCache;}"
+        "}catch(_){}"
+        "return null;"
+        "};"
         "const sample=(fromMutation)=>{"
         "try{"
         "if(!document.URL||document.URL==='about:blank')return;"
@@ -4294,7 +4332,8 @@ register_top_bar_color_observer(OrionWebkitWebview* self)
         "const tc=parse(bcs&&bcs.color);"
         "const tluma=tc?(0.2126*tc[0]+0.7152*tc[1]+0.0722*tc[2]):0;"
         "const isDark=(cs.includes('dark')&&!cs.includes('light'))||darkMedia||tluma>130;"
-        "const fb=(cs.includes('light')&&!cs.includes('dark')&&tluma<=130)?[255,255,255]:(isDark?[0,0,0]:[255,255,255]);"
+        "const needFb=!((hb&&hb[3]>=0.98)||(bb&&bb[3]>=0.98));"
+        "const fb=(needFb&&getCanvasBg(cs,darkMedia))||((cs.includes('light')&&!cs.includes('dark')&&tluma<=130)?[255,255,255]:(isDark?[30,30,30]:[255,255,255]));"
         "const mkBase=(edge)=>{"
         "const bl=[];"
         "const bc=bb||parseGrad(bcs&&bcs.backgroundImage,edge);"
@@ -4415,15 +4454,17 @@ register_top_bar_color_observer(OrionWebkitWebview* self)
         "}catch(_){}"
         "}"
         "if(typeof MutationObserver!=='undefined'){"
-        "const mo=new MutationObserver(()=>{"
+        "const mo=new MutationObserver((records)=>{"
         "if(document.hidden)return;"
+        "for(const r of records){if(r.attributeName==='data-cirrus-markdown'){moUnchanged=0;schedule(30,false);return;}}"
         "if(moUnchanged>=3){const now=Date.now();if(now<moBackoffUntil)return;moBackoffUntil=now+15000;}"
         "if(!timer)schedule(650,true);"
         "});"
-        "const opts={attributes:true,attributeFilter:['class','style','data-color-mode','data-theme','data-dark-theme','data-light-theme']};"
+        "const opts={attributes:true,attributeFilter:['class','style','data-color-mode','data-theme','data-dark-theme','data-light-theme','data-cirrus-markdown']};"
         "if(document.documentElement)mo.observe(document.documentElement,opts);"
         "if(document.body)mo.observe(document.body,opts);"
         "}"
+        "runSample(false);"
         "schedule(120,false);"
         "})();";
 
@@ -4654,6 +4695,7 @@ orion_webview_constructed(GObject* object)
 
     register_page_tweaks_disable_sticky_handlers(self);
     register_orion_internals_handler(self);
+    register_markdown_viewer(self);
     register_top_bar_color_observer(self);
     register_selection_observer(self);
     register_crash_recovery_handler(self);
