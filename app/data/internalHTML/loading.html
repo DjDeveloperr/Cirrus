@@ -12,14 +12,11 @@
 	:root {
 		--accent: {{appkit-accent-color}};
 		--bg-base: #f6f6f7;
-		--card-bg: #ffffff;
-		--card-border: rgba(0, 0, 0, 0.08);
-		--card-shadow: 0 12px 36px rgba(0, 0, 0, 0.06);
 		--title-color: #1d1d1f;
 		--body-color: #6e6e73;
-		--btn-secondary-bg: rgba(0, 0, 0, 0.05);
-		--btn-secondary-hover: rgba(0, 0, 0, 0.09);
-		--btn-secondary-border: rgba(0, 0, 0, 0.10);
+		--btn-secondary-bg: rgba(0, 0, 0, 0.06);
+		--btn-secondary-hover: rgba(0, 0, 0, 0.10);
+		--btn-secondary-border: rgba(0, 0, 0, 0.08);
 		--btn-secondary-text: #1d1d1f;
 		--icon-bg: rgba(0, 0, 0, 0.06);
 		--icon-stroke: #475569;
@@ -27,14 +24,11 @@
 
 	:root[data-theme="dark"] {
 		--bg-base: #141416;
-		--card-bg: #1e1e22;
-		--card-border: rgba(255, 255, 255, 0.10);
-		--card-shadow: 0 20px 56px rgba(0, 0, 0, 0.42);
 		--title-color: #f5f5f7;
 		--body-color: #98989d;
 		--btn-secondary-bg: rgba(255, 255, 255, 0.08);
 		--btn-secondary-hover: rgba(255, 255, 255, 0.14);
-		--btn-secondary-border: rgba(255, 255, 255, 0.12);
+		--btn-secondary-border: rgba(255, 255, 255, 0.10);
 		--btn-secondary-text: #f5f5f7;
 		--icon-bg: rgba(255, 255, 255, 0.08);
 		--icon-stroke: #cbd5e1;
@@ -60,7 +54,7 @@
 		display: flex;
 		align-items: center;
 		justify-content: center;
-		padding: 28px;
+		padding: 32px;
 		font-family: system-ui, -apple-system, 'Inter', 'SF Pro Display', 'Cantarell', sans-serif;
 		-webkit-font-smoothing: antialiased;
 		-webkit-user-select: none;
@@ -69,15 +63,14 @@
 
 	.content-container {
 		width: 100%;
-		max-width: 540px;
+		max-width: 500px;
 	}
 
 	.glass-card {
-		background: var(--card-bg);
-		border-radius: 22px;
-		padding: 32px 34px;
-		border: 1px solid var(--card-border);
-		box-shadow: var(--card-shadow);
+		background: transparent;
+		padding: 0;
+		border: none;
+		box-shadow: none;
 	}
 
 	.header-row {

@@ -3166,7 +3166,7 @@ orion_webkit_webview_web_process_terminated(WebKitWebView* self, WebKitWebProces
 <style>
   :root {{
     --bg: #f6f6f7;
-    --card: #ffffff;
+    --surface: rgba(0,0,0,0.04);
     --fg: #1d1d1f;
     --muted: #6e6e73;
     --border: rgba(0,0,0,0.08);
@@ -3175,10 +3175,10 @@ orion_webkit_webview_web_process_terminated(WebKitWebView* self, WebKitWebProces
   }}
   :root[data-theme="dark"] {{
     --bg: #141416;
-    --card: #1e1e22;
+    --surface: rgba(255,255,255,0.05);
     --fg: #f5f5f7;
     --muted: #98989d;
-    --border: rgba(255,255,255,0.1);
+    --border: rgba(255,255,255,0.10);
     --accent: #0a84ff;
     --accent-hover: #3399ff;
   }}
@@ -3195,28 +3195,28 @@ orion_webkit_webview_web_process_terminated(WebKitWebView* self, WebKitWebProces
     background: var(--bg);
     color: var(--fg);
     font-family: -apple-system, BlinkMacSystemFont, "Inter", "Cantarell", system-ui, sans-serif;
-    padding: 24px;
+    -webkit-font-smoothing: antialiased;
+    padding: 32px;
   }}
   .card {{
     width: 100%;
     max-width: 480px;
-    background: var(--card);
-    border: 1px solid var(--border);
-    border-radius: 16px;
-    padding: 32px;
-    box-shadow: 0 12px 32px rgba(0,0,0,0.12);
+    background: transparent;
+    border: none;
+    padding: 0;
+    box-shadow: none;
   }}
   .icon {{
-    width: 48px;
-    height: 48px;
+    width: 44px;
+    height: 44px;
     border-radius: 12px;
     display: flex;
     align-items: center;
     justify-content: center;
     background: rgba(255,69,58,0.14);
     color: #ff453a;
-    margin-bottom: 20px;
-    font-size: 24px;
+    margin-bottom: 18px;
+    font-size: 22px;
     font-weight: 700;
   }}
   h1 {{
@@ -3227,15 +3227,15 @@ orion_webkit_webview_web_process_terminated(WebKitWebView* self, WebKitWebProces
   }}
   p {{
     margin: 0 0 16px 0;
-    font-size: 14px;
-    line-height: 1.5;
+    font-size: 14.5px;
+    line-height: 1.55;
     color: var(--muted);
   }}
   .url {{
     font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
     font-size: 12px;
     color: var(--muted);
-    background: var(--bg);
+    background: var(--surface);
     border: 1px solid var(--border);
     border-radius: 8px;
     padding: 8px 10px;
@@ -3250,10 +3250,10 @@ orion_webkit_webview_web_process_terminated(WebKitWebView* self, WebKitWebProces
   button {{
     appearance: none;
     border: 0;
-    border-radius: 9px;
-    padding: 10px 18px;
-    font-size: 14px;
-    font-weight: 600;
+    border-radius: 999px;
+    padding: 9px 18px;
+    font-size: 13.5px;
+    font-weight: 550;
     background: var(--accent);
     color: #fff;
     cursor: pointer;
