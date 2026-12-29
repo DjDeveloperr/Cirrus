@@ -17,6 +17,7 @@
 #include "util/tab_context_menu.h"
 #include "window/main_window/sidebar/sidebar_current_window_tabs_view.h"
 #include "window/orion_webview_tabview_widgets/orion_webview_tab_container.h"
+#include "window/orion_webview_tabview_widgets/orion_address_entry.h"
 
 #include "window/scaled_container/forced_size_container.h"
 
@@ -43,6 +44,7 @@ struct _TabBar
     GtkOverlay* compact_active_slot;
     GtkWidget* compact_active_close_btn;
     GtkWidget* compact_address_widget;
+    AdwTabPage* compact_last_selected_page;
     gulong compact_pages_changed_id;
     gulong compact_selected_page_id;
     int prev_compact_strip_width;
@@ -1837,6 +1839,37 @@ tab_bar_rebuild_compact_strip(TabBar* self)
         return;
     }
 
+    AdwTabView* cur_adw_view = self->tab_view ? orion_webview_tab_view_get_actual_view(self->tab_view) : nullptr;
+    AdwTabPage* cur_selected_page = cur_adw_view ? adw_tab_view_get_selected_page(cur_adw_view) : nullptr;
+    const bool same_selected_page = (cur_selected_page == self->compact_last_selected_page);
+    self->compact_last_selected_page = cur_selected_page;
+
+    MainWindow* root_win = orion::gtk::get_root_main_window(GTK_WIDGET(self));
+    OrionAddressEntry* addr_entry = nullptr;
+    if (root_win) {
+        if (HeaderBar* hb = main_window_get_header_bar(root_win)) {
+            if (GtkEntry* e = header_bar_get_address_entry(hb)) {
+                if (ORION_IS_ADDRESS_ENTRY(e)) {
+                    addr_entry = ORION_ADDRESS_ENTRY(e);
+                }
+            }
+        }
+    }
+    const bool had_address_focus = addr_entry && orion_address_entry_has_focus(addr_entry);
+    const bool was_address_editing = addr_entry && orion_address_entry_is_editing(addr_entry);
+    std::string saved_addr_text;
+    int saved_addr_pos = 0;
+    int saved_sel_start = 0;
+    int saved_sel_end = 0;
+    bool had_addr_selection = false;
+    if (same_selected_page && had_address_focus && was_address_editing) {
+        const char* t = gtk_editable_get_text(GTK_EDITABLE(addr_entry));
+        if (t) saved_addr_text = t;
+        saved_addr_pos = gtk_editable_get_position(GTK_EDITABLE(addr_entry));
+        had_addr_selection = gtk_editable_get_selection_bounds(
+            GTK_EDITABLE(addr_entry), &saved_sel_start, &saved_sel_end) != FALSE;
+    }
+
     // Detach compact_active_slot safely before clearing strip children
     if (GtkWidget* slot_parent = gtk_widget_get_parent(GTK_WIDGET(self->compact_active_slot))) {
         if (GTK_IS_BOX(slot_parent)) {
@@ -1916,6 +1949,31 @@ tab_bar_rebuild_compact_strip(TabBar* self)
         g_source_remove(self->compact_scroll_idle_id);
     }
     self->compact_scroll_idle_id = g_idle_add(compact_scroll_active_into_view_idle, self);
+
+    // Detaching compact_active_slot from compact_strip_box breaks GTK4's ancestor focus_child
+    // chain even while GtkWindow::focus-widget still points to GtkText until the next layout pass.
+    // Clear and re-grab focus so GTK4 rebuilds the focus_child chain cleanly.
+    if (addr_entry && root_win && gtk_window_is_active(GTK_WINDOW(root_win))) {
+        const bool wants_addr_focus =
+            (self->tab_view && orion_webview_tab_view_wants_address_focus(self->tab_view)) ||
+            main_window_is_initial_address_focus_pending(root_win);
+        if (same_selected_page && had_address_focus) {
+            gtk_window_set_focus(GTK_WINDOW(root_win), nullptr);
+            if (was_address_editing && !saved_addr_text.empty()) {
+                orion_address_entry_focus_and_type(addr_entry, saved_addr_text.c_str());
+                if (had_addr_selection) {
+                    gtk_editable_select_region(GTK_EDITABLE(addr_entry), saved_sel_start, saved_sel_end);
+                } else {
+                    gtk_editable_set_position(GTK_EDITABLE(addr_entry), saved_addr_pos);
+                }
+            } else {
+                orion_address_entry_focus_and_select(addr_entry);
+            }
+        } else if (wants_addr_focus) {
+            gtk_window_set_focus(GTK_WINDOW(root_win), nullptr);
+            orion_address_entry_focus_and_select(addr_entry);
+        }
+    }
 }
 
 void

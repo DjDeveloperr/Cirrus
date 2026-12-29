@@ -10,6 +10,7 @@
 
 #include "header_bar.h"
 #include "window/main_window/main_window.h"
+#include "window/orion_webview_tabview_widgets/orion_address_entry.h"
 #include "window/main_window/header/bookmarks_bar.h"
 #include "window/reader_mode_settings_popover.h"
 #include "window/downloads_dialog.h"
@@ -1937,11 +1938,68 @@ header_bar_set_compact_row_active(HeaderBar* self, bool compact)
     g_object_unref(end_w);
 }
 
+struct AddressFocusSnapshot {
+    OrionAddressEntry* entry = nullptr;
+    bool had_focus = false;
+    bool was_editing = false;
+    std::string text;
+    int pos = 0;
+    int sel_start = 0;
+    int sel_end = 0;
+    bool has_selection = false;
+
+    static AddressFocusSnapshot capture(HeaderBar* self)
+    {
+        AddressFocusSnapshot snap;
+        if (self && self->address_entry && ORION_IS_ADDRESS_ENTRY(self->address_entry)) {
+            snap.entry = ORION_ADDRESS_ENTRY(self->address_entry);
+            snap.had_focus = orion_address_entry_has_focus(snap.entry) != FALSE;
+            snap.was_editing = orion_address_entry_is_editing(snap.entry) != FALSE;
+            if (snap.had_focus && snap.was_editing) {
+                const char* t = gtk_editable_get_text(GTK_EDITABLE(snap.entry));
+                if (t) snap.text = t;
+                snap.pos = gtk_editable_get_position(GTK_EDITABLE(snap.entry));
+                snap.has_selection = gtk_editable_get_selection_bounds(
+                    GTK_EDITABLE(snap.entry), &snap.sel_start, &snap.sel_end) != FALSE;
+            }
+        }
+        return snap;
+    }
+
+    void restore() const
+    {
+        if (!had_focus || !entry) {
+            return;
+        }
+        // Reparenting via gtk_box_remove breaks GTK4's ancestor focus_child chain while
+        // leaving GtkWindow's focus_widget pointing to GtkText until the next layout pass,
+        // which causes GTK4's layout focus check to evict focus to the next sibling widget
+        // (e.g. reload button). Clear and re-grab focus to rebuild the focus_child chain cleanly.
+        GtkRoot* root = gtk_widget_get_root(GTK_WIDGET(entry));
+        if (root && GTK_IS_WINDOW(root)) {
+            gtk_window_set_focus(GTK_WINDOW(root), nullptr);
+        }
+        if (was_editing && !text.empty()) {
+            orion_address_entry_focus_and_type(entry, text.c_str());
+            if (has_selection) {
+                gtk_editable_select_region(GTK_EDITABLE(entry), sel_start, sel_end);
+            } else {
+                gtk_editable_set_position(GTK_EDITABLE(entry), pos);
+            }
+        } else {
+            orion_address_entry_focus_and_select(entry);
+        }
+    }
+};
+
 static void
 header_bar_process_toolbar_items(HeaderBar* self, bool is_compact_tab_layout, const orion::GetToolbarItemsReply& reply)
 {
     orion::log_verbose("%s: processing %zu toolbar items (compact=%d sidebar_layout=%d)",
         __func__, reply.items.size(), is_compact_tab_layout, self->sidebar_layout);
+
+    // Capture address entry focus BEFORE any visibility/reparenting mutations (including compact row switch).
+    const AddressFocusSnapshot addr_focus = AddressFocusSnapshot::capture(self);
 
     self->is_compact_tab_layout = is_compact_tab_layout;
     header_bar_set_compact_row_active(self, is_compact_tab_layout);
@@ -2286,6 +2344,11 @@ header_bar_process_toolbar_items(HeaderBar* self, bool is_compact_tab_layout, co
     gtk_widget_set_visible(GTK_WIDGET(self->end_box), TRUE);
 
     header_bar_place_hosted_items(self);
+
+    addr_focus.restore();
+    if (MainWindow* win = orion::gtk::get_root_main_window(GTK_WIDGET(self))) {
+        main_window_notify_toolbar_ready(win);
+    }
 }
 
 static void
@@ -2347,11 +2410,14 @@ header_bar_set_sidebar_hosts(HeaderBar* self, GtkBox* address_host, GtkBox* nav_
         g_object_add_weak_pointer(G_OBJECT(self->nav_host), (gpointer*)&self->nav_host);
     }
 
+    const AddressFocusSnapshot addr_focus = AddressFocusSnapshot::capture(self);
     if (address_host && nav_host) {
         header_bar_place_hosted_items(self);
+        addr_focus.restore();
     } else {
         header_bar_reclaim_hosted_items(self);
         header_bar_place_hosted_items(self);
+        addr_focus.restore();
         // Put the reclaimed widgets back where the user's toolbar customisation wants them
         header_bar_sync_toolbar_items_in_toolbar(self);
     }

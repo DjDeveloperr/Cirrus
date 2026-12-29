@@ -342,6 +342,10 @@ WebExtensionWebViewFactoryImpl::initialize_platform()
         auto [win, tc] = find_tab_content_by_id(pid, pmode, tab_id);
         if(!tc) return false;
         orion_webview_tab_content_load_uri(tc, orion::Uri::parse_strict(url.c_str()));
+        if (win && main_window_get_current_tab_content(win) == tc &&
+            !url.empty() && url != "about:blank" && url != "orion://newtab" && url != "orion://newtab/") {
+            main_window_focus_page_content_for_navigation(win);
+        }
         return true;
     };
 

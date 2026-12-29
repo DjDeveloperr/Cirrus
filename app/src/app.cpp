@@ -2156,6 +2156,8 @@ open_uris_in_main_window(
         return;
     }
 
+    main_window_focus_page_content_for_navigation(win);
+
     size_t start_idx = 0;
     if (reuse_empty_initial_tab && orion_webview_tab_view_get_n_pages(tab_view) == 1) {
         OrionWebviewTabContent* current = orion_webview_tab_view_get_current_tab_content(tab_view);
@@ -2189,6 +2191,7 @@ open_uris_in_main_window(
                 || cur_uri == "orion://newtab/"
                 || cur_uri == "orion://newtab") {
                 orion_webview_tab_content_load_uri(current, orion::Uri::parse_strict(uris[0].c_str()));
+                main_window_focus_page_content_for_navigation(win);
                 start_idx = 1;
             }
         }

@@ -279,7 +279,11 @@ struct _MainWindow
 
     MainWindowCppWrapper wrapper;
     gboolean is_active = FALSE; // whether this window has focus
-    gboolean initial_address_focus_done = FALSE;
+    gboolean initial_address_focus_pending = TRUE;
+    gboolean initial_tabs_loaded = FALSE;
+    gboolean initial_toolbar_ready = FALSE;
+    gboolean pending_focus_webview_on_activate = FALSE;
+    guint initial_address_focus_timer_id = 0;
     GtkBox* page_tabview_box;
     GtkBox* main_box;
     GtkBox* tab_bar_box;
@@ -1274,6 +1278,7 @@ main_window_dispose(GObject* object)
         g_source_remove(self->initial_sidebar_sync_idle_id);
         self->initial_sidebar_sync_idle_id = 0;
     }
+    g_clear_handle_id(&self->initial_address_focus_timer_id, g_source_remove);
 
     if (self->tab_overview_close_timer_id != 0) {
         g_source_remove(self->tab_overview_close_timer_id);
@@ -1584,30 +1589,23 @@ main_window_on_sidebar_toggled(gpointer user_data, gboolean active)
 static void
 sync_active_webview_top_inset(MainWindow* self, float explicit_height = -1.0f)
 {
+    // Keep WebKit top content inset at 0 and viewport cleanly below the seamless
+    // page-matched titlebar: WebKitGTK 2.54.3's obscuredContentInsets shrinks the
+    // visible/fixed-bottom viewport by top_inset without shifting the bottom edge,
+    // leaving a ~48px unpainted white strip at the bottom of webpages.
 #if defined(ENABLE_WEBKIT) && ENABLE_WEBKIT && defined(WEBKIT_HAS_OBSCURED_CONTENT_INSETS)
-    if (!self || !MAIN_IS_WINDOW(self) || !self->main_toolbar_view) {
+    (void)explicit_height;
+    if (!self || !MAIN_IS_WINDOW(self)) {
         return;
     }
-    const bool bar_shown = self->main_ui_revealer &&
-                           gtk_revealer_get_reveal_child(self->main_ui_revealer) &&
-                           !self->webkit_fullscreen;
-    float inset = 0.0f;
-    if (bar_shown) {
-        inset = (explicit_height >= 0.0f)
-            ? explicit_height
-            : orion_liquid_glass_view_get_visible_top_bar_height(self->main_toolbar_view);
-        if (inset < 1.0f) {
-            inset = 48.0f;
-        }
-    }
 
-    auto apply_inset = [inset](OrionWebviewTabContent* content) {
+    auto apply_inset = [](OrionWebviewTabContent* content) {
         if (!content) return;
         if (WebKitWebView* wv = orion_webview_tab_content_get_webview(content)) {
-            webkit_web_view_set_top_content_inset(wv, inset);
+            webkit_web_view_set_top_content_inset(wv, 0.0);
         }
         if (WebKitWebView* displayed = orion_webview_tab_content_get_displayed_webview(content)) {
-            webkit_web_view_set_top_content_inset(displayed, inset);
+            webkit_web_view_set_top_content_inset(displayed, 0.0);
         }
     };
 
@@ -1644,21 +1642,9 @@ set_top_bar_visible(MainWindow* self, gboolean is_visible)
     orion::log_verbose("set_top_bar_visible: is_visible=%b", is_visible);
     gtk_revealer_set_reveal_child(self->main_ui_revealer, is_visible);
 
-#if defined(ENABLE_WEBKIT) && ENABLE_WEBKIT && defined(WEBKIT_HAS_OBSCURED_CONTENT_INSETS)
-    // Native WebKit obscuredContentInsets: live webpage runs full-bleed behind the floating
-    // Liquid Glass toolbar pills while scrollY=0 layout starts cleanly below bar_h.
-    orion_liquid_glass_view_set_extend_content_to_top_edge(self->main_toolbar_view, TRUE);
-#else
-    // Fallback for stock WebKitGTK without obscuredContentInsets: viewport starts below titlebar.
+    // Viewport starts cleanly below the seamless page-matched titlebar on all WebKitGTK builds.
     orion_liquid_glass_view_set_extend_content_to_top_edge(self->main_toolbar_view, FALSE);
-#endif
-
-    if (is_visible) {
-        float h = orion_liquid_glass_view_get_visible_top_bar_height(self->main_toolbar_view);
-        sync_active_webview_top_inset(self, h > 1.0f ? h : 48.0f);
-    } else {
-        sync_active_webview_top_inset(self, 0.0f);
-    }
+    sync_active_webview_top_inset(self, 0.0f);
 
     // Do not do this (it would disrespect the user's system-wide setting):
     // g_object_set(gtk_settings_get_default(), "gtk-enable-animations", TRUE, NULL);
@@ -4050,6 +4036,7 @@ static void
 on_main_window_primary_pressed(MainWindow* win, gint n_press, gdouble x, gdouble y)
 {
     (void)n_press;
+    main_window_cancel_initial_address_focus(win);
     g_signal_emit(win, signals[SIG_PRIMARY_PRESSED], 0, x, y);
     main_window_unfocus_editable_if_clicked_outside(win, x, y);
     //main_window_popdown_all_popovers(win);
@@ -4247,21 +4234,247 @@ main_window_focus_sidebar_primary_widget(MainWindow* self)
     gtk_widget_child_focus(GTK_WIDGET(self->sidebar), GTK_DIR_TAB_FORWARD);
 }
 
-static void
-main_window_focus_displayed_webview(MainWindow* self)
+static bool
+main_window_try_focus_displayed_webview(MainWindow* self)
 {
-    if (!self) return;
+    if (!self) return false;
     OrionWebviewTabContent* content = main_window_get_current_tab_content(self);
-    if (!content) return;
+    if (!content) return false;
 #if defined(ENABLE_WEBKIT) && ENABLE_WEBKIT
     if (WebKitWebView* webview = orion_webview_tab_content_get_displayed_webview(content)) {
         if (gtk_widget_get_mapped(GTK_WIDGET(webview)) &&
             gtk_widget_grab_focus(GTK_WIDGET(webview))) {
-            return;
+            return true;
         }
     }
 #endif
-    gtk_widget_grab_focus(GTK_WIDGET(content));
+    return false;
+}
+
+static void
+main_window_focus_displayed_webview(MainWindow* self)
+{
+    if (!self) return;
+    if (main_window_try_focus_displayed_webview(self)) {
+        return;
+    }
+    if (OrionWebviewTabContent* content = main_window_get_current_tab_content(self)) {
+        gtk_widget_grab_focus(GTK_WIDGET(content));
+    }
+}
+
+static bool
+main_window_has_open_dialogs(MainWindow* self)
+{
+    if (!self) return false;
+    if (GListModel* dialogs = adw_application_window_get_dialogs(ADW_APPLICATION_WINDOW(self))) {
+        const guint n_dialogs = g_list_model_get_n_items(dialogs);
+        g_object_unref(dialogs);
+        return n_dialogs > 0;
+    }
+    return false;
+}
+
+static void
+main_window_maybe_apply_initial_address_focus(MainWindow* self)
+{
+    if (!self || !MAIN_IS_WINDOW(self) || !self->initial_address_focus_pending) {
+        return;
+    }
+    if (!gtk_window_is_active(GTK_WINDOW(self)) ||
+        main_window_is_command_bar_open(self) ||
+        main_window_get_find_bar_visible(self) ||
+        main_window_is_tab_overview_active_or_closing(self) ||
+        main_window_is_tab_switcher_visible(self) ||
+        main_window_has_open_dialogs(self)) {
+        return;
+    }
+
+    GtkEntry* entry = self->header_bar ? header_bar_get_address_entry(self->header_bar) : nullptr;
+    if (!entry || !ORION_IS_ADDRESS_ENTRY(entry) || !gtk_widget_get_mapped(GTK_WIDGET(entry))) {
+        return;
+    }
+
+    g_action_group_activate_action(G_ACTION_GROUP(self), "select-address-entry", NULL);
+
+    if (self->initial_tabs_loaded && self->initial_toolbar_ready &&
+        orion_address_entry_has_focus(ORION_ADDRESS_ENTRY(entry))) {
+        self->initial_address_focus_pending = FALSE;
+        g_clear_handle_id(&self->initial_address_focus_timer_id, g_source_remove);
+    }
+}
+
+static void
+main_window_schedule_initial_address_focus(MainWindow* self)
+{
+    if (!self || !MAIN_IS_WINDOW(self) || !self->initial_address_focus_pending) {
+        return;
+    }
+
+    main_window_maybe_apply_initial_address_focus(self);
+    if (!self->initial_address_focus_pending) {
+        return;
+    }
+
+    g_idle_add_once([](gpointer data) {
+        MainWindow* w = MAIN_WINDOW(data);
+        main_window_maybe_apply_initial_address_focus(w);
+        g_object_unref(w);
+    }, g_object_ref(self));
+
+    if (self->initial_address_focus_timer_id == 0) {
+        orion::gtk::WeakRefWrapper win_weak(self);
+        auto* weak_copy = new orion::gtk::WeakRefWrapper(win_weak);
+        self->initial_address_focus_timer_id = g_timeout_add_full(
+            G_PRIORITY_DEFAULT,
+            60,
+            [](gpointer data) -> gboolean {
+                auto* wref = static_cast<orion::gtk::WeakRefWrapper*>(data);
+                if (auto win_strong = wref->lock()) {
+                    MainWindow* w = MAIN_WINDOW(win_strong.get());
+                    w->initial_address_focus_timer_id = 0;
+                    main_window_maybe_apply_initial_address_focus(w);
+                }
+                return G_SOURCE_REMOVE;
+            },
+            weak_copy,
+            [](gpointer data) {
+                delete static_cast<orion::gtk::WeakRefWrapper*>(data);
+            });
+    }
+}
+
+void
+main_window_notify_toolbar_ready(MainWindow* self)
+{
+    g_return_if_fail(MAIN_IS_WINDOW(self));
+    self->initial_toolbar_ready = TRUE;
+    if (self->initial_address_focus_pending) {
+        main_window_schedule_initial_address_focus(self);
+    }
+}
+
+gboolean
+main_window_is_initial_address_focus_pending(MainWindow* self)
+{
+    return (self && MAIN_IS_WINDOW(self) && self->initial_address_focus_pending) ? TRUE : FALSE;
+}
+
+void
+main_window_cancel_initial_address_focus(MainWindow* self)
+{
+    if (!self || !MAIN_IS_WINDOW(self)) return;
+    self->initial_address_focus_pending = FALSE;
+    g_clear_handle_id(&self->initial_address_focus_timer_id, g_source_remove);
+}
+
+void
+main_window_clear_pending_webview_focus_on_activate(MainWindow* self)
+{
+    if (!self || !MAIN_IS_WINDOW(self)) return;
+    self->pending_focus_webview_on_activate = FALSE;
+}
+
+void
+main_window_focus_page_content_for_navigation(MainWindow* self)
+{
+    if (!self || !MAIN_IS_WINDOW(self)) return;
+
+    main_window_cancel_initial_address_focus(self);
+    if (self->page_content_tabview) {
+        orion_webview_tab_view_cancel_pending_address_focus(self->page_content_tabview);
+    }
+
+    if (self->header_bar) {
+        if (GtkEntry* entry = header_bar_get_address_entry(self->header_bar)) {
+            if (ORION_IS_ADDRESS_ENTRY(entry)) {
+                orion_address_entry_clear_focus_for_navigation(ORION_ADDRESS_ENTRY(entry));
+            }
+        }
+    }
+
+    if (GtkWidget* focus = gtk_window_get_focus(GTK_WINDOW(self))) {
+        bool should_clear = false;
+        if (self->sidebar && (focus == GTK_WIDGET(self->sidebar) || gtk_widget_is_ancestor(focus, GTK_WIDGET(self->sidebar)))) {
+            should_clear = true;
+        } else {
+            for (GtkWidget* w = focus; w != nullptr; w = gtk_widget_get_parent(w)) {
+                if (GTK_IS_EDITABLE(w) || GTK_IS_TEXT(w) || GTK_IS_ENTRY(w) || GTK_IS_SEARCH_ENTRY(w)) {
+                    should_clear = true;
+                    break;
+                }
+            }
+        }
+        if (should_clear) {
+            gtk_window_set_focus(GTK_WINDOW(self), nullptr);
+        }
+    }
+
+    if (!gtk_window_is_active(GTK_WINDOW(self))) {
+        self->pending_focus_webview_on_activate = TRUE;
+        return;
+    }
+
+    self->pending_focus_webview_on_activate = FALSE;
+    if (main_window_is_command_bar_open(self) ||
+        main_window_get_find_bar_visible(self) ||
+        main_window_is_tab_overview_active_or_closing(self) ||
+        main_window_is_tab_switcher_visible(self) ||
+        main_window_has_open_dialogs(self)) {
+        return;
+    }
+
+    if (main_window_try_focus_displayed_webview(self)) {
+        return;
+    }
+
+    // If a new tab or Start Page -> WebView transition is still mapping its WebKitWebView
+    // asynchronously, retry briefly until the WebView maps and accepts keyboard focus
+    // (stopping immediately if the user focuses the address bar or opens another overlay).
+    struct DeferredWebViewFocus {
+        orion::gtk::WeakRefWrapper win_weak;
+        int attempts_left = 16;
+    };
+    auto* state = new DeferredWebViewFocus{ orion::gtk::WeakRefWrapper(self), 16 };
+    g_timeout_add_full(
+        G_PRIORITY_DEFAULT,
+        50,
+        [](gpointer data) -> gboolean {
+            auto* st = static_cast<DeferredWebViewFocus*>(data);
+            auto win_strong = st->win_weak.lock();
+            if (!win_strong) {
+                return G_SOURCE_REMOVE;
+            }
+            MainWindow* w = MAIN_WINDOW(win_strong.get());
+            if (!gtk_window_is_active(GTK_WINDOW(w)) ||
+                main_window_is_command_bar_open(w) ||
+                main_window_get_find_bar_visible(w) ||
+                main_window_is_tab_overview_active_or_closing(w) ||
+                main_window_is_tab_switcher_visible(w) ||
+                main_window_has_open_dialogs(w)) {
+                return G_SOURCE_REMOVE;
+            }
+            if (w->page_content_tabview &&
+                orion_webview_tab_view_wants_address_focus(w->page_content_tabview)) {
+                return G_SOURCE_REMOVE;
+            }
+            if (w->header_bar) {
+                if (GtkEntry* entry = header_bar_get_address_entry(w->header_bar)) {
+                    if (ORION_IS_ADDRESS_ENTRY(entry) &&
+                        orion_address_entry_has_focus(ORION_ADDRESS_ENTRY(entry))) {
+                        return G_SOURCE_REMOVE;
+                    }
+                }
+            }
+            if (main_window_try_focus_displayed_webview(w)) {
+                return G_SOURCE_REMOVE;
+            }
+            return (--st->attempts_left > 0) ? G_SOURCE_CONTINUE : G_SOURCE_REMOVE;
+        },
+        state,
+        [](gpointer data) {
+            delete static_cast<DeferredWebViewFocus*>(data);
+        });
 }
 
 void
@@ -4695,7 +4908,10 @@ finish_tab_overview_close(MainWindow* self)
         !main_window_is_command_bar_open(self) &&
         !main_window_get_find_bar_visible(self)) {
         OrionWebviewTabContent* content = selected_content ? selected_content : main_window_get_current_tab_content(self);
-        if (content && tab_content_is_empty_start_page(content)) {
+        const bool wants_address =
+            (self->page_content_tabview && orion_webview_tab_view_wants_address_focus(self->page_content_tabview)) ||
+            (content && tab_content_is_empty_start_page(content));
+        if (wants_address) {
             g_action_group_activate_action(G_ACTION_GROUP(self), "select-address-entry", NULL);
         } else if (content) {
             struct OverviewFocusData {
@@ -4715,6 +4931,10 @@ finish_tab_overview_close(MainWindow* self)
                     if (!win_strong || !content_strong) return G_SOURCE_REMOVE;
                     MainWindow* w = MAIN_WINDOW(win_strong.get());
                     OrionWebviewTabContent* c = ORION_WEBVIEW_TAB_CONTENT(content_strong.get());
+                    if (w->page_content_tabview &&
+                        orion_webview_tab_view_wants_address_focus(w->page_content_tabview)) {
+                        return G_SOURCE_REMOVE;
+                    }
                     if (gtk_window_is_active(GTK_WINDOW(w)) &&
                         !main_window_is_tab_overview_active_or_closing(w) &&
                         !main_window_is_command_bar_open(w) &&
@@ -5139,23 +5359,11 @@ on_active_changed(GObject* object, GParamSpec* pspec, gpointer user_data)
         );
         self->is_active = TRUE;
 
-        if (!self->initial_address_focus_done) {
-            self->initial_address_focus_done = TRUE;
-            g_timeout_add_once(50, [](gpointer data) {
-                MainWindow* w = MAIN_WINDOW(data);
-                if (gtk_window_is_active(GTK_WINDOW(w)) &&
-                    !main_window_is_command_bar_open(w) &&
-                    !main_window_get_find_bar_visible(w) &&
-                    !main_window_is_tab_overview_active_or_closing(w)) {
-                    OrionWebviewTabContent* content = main_window_get_current_tab_content(w);
-                    if (content && tab_content_is_empty_start_page(content)) {
-                        g_action_group_activate_action(G_ACTION_GROUP(w), "select-address-entry", NULL);
-                    } else if (content) {
-                        main_window_focus_displayed_webview(w);
-                    }
-                }
-                g_object_unref(w);
-            }, g_object_ref(self));
+        if (self->pending_focus_webview_on_activate) {
+            self->pending_focus_webview_on_activate = FALSE;
+            main_window_focus_page_content_for_navigation(self);
+        } else if (self->initial_address_focus_pending) {
+            main_window_schedule_initial_address_focus(self);
         }
 
         OrionApp* app = ORION_APP(gtk_window_get_application(GTK_WINDOW(self)));
@@ -5506,9 +5714,13 @@ main_window_set_current_tab_view_by_window_id(MainWindow* self, orion::WindowId 
                 auto self_strong = self_weak.lock();
                 if(self_strong) {
                     MainWindow* win = MAIN_WINDOW(self_strong.get());
+                    win->initial_tabs_loaded = TRUE;
                     cb(win);
                     if (GtkApplication* gtk_app = gtk_window_get_application(GTK_WINDOW(win))) {
                         orion_app_handle_window_loaded(ORION_APP(gtk_app), win);
+                    }
+                    if (win->initial_address_focus_pending) {
+                        main_window_schedule_initial_address_focus(win);
                     }
                 }
             };
@@ -5528,8 +5740,12 @@ main_window_set_current_tab_view_by_window_id(MainWindow* self, orion::WindowId 
                 auto self_strong = self_weak.lock();
                 if(self_strong) {
                     MainWindow* win = MAIN_WINDOW(self_strong.get());
+                    win->initial_tabs_loaded = TRUE;
                     if (GtkApplication* gtk_app = gtk_window_get_application(GTK_WINDOW(win))) {
                         orion_app_handle_window_loaded(ORION_APP(gtk_app), win);
+                    }
+                    if (win->initial_address_focus_pending) {
+                        main_window_schedule_initial_address_focus(win);
                     }
                 }
             };
@@ -6222,9 +6438,8 @@ main_window_constructed(GObject* object)
 
 	gtk_widget_init_template(GTK_WIDGET(self));
 
-#if defined(ENABLE_WEBKIT) && ENABLE_WEBKIT && defined(WEBKIT_HAS_OBSCURED_CONTENT_INSETS)
-    orion_liquid_glass_view_set_extend_content_to_top_edge(self->main_toolbar_view, TRUE);
-#endif
+    // Keep viewport cleanly below the seamless page-matched titlebar on all WebKitGTK builds.
+    orion_liquid_glass_view_set_extend_content_to_top_edge(self->main_toolbar_view, FALSE);
 
     g_signal_connect(
         self->main_toolbar_view,
@@ -6502,6 +6717,11 @@ static void
 main_window_init(MainWindow* win)
 {
     std::construct_at(&win->wrapper);
+    win->initial_address_focus_pending = TRUE;
+    win->initial_tabs_loaded = FALSE;
+    win->initial_toolbar_ready = FALSE;
+    win->pending_focus_webview_on_activate = FALSE;
+    win->initial_address_focus_timer_id = 0;
     win->wrapper.tab_view_map = new std::map<orion::WindowId, OrionWebviewTabView*>();
     win->wrapper.programmable_button_shortcut_map = new std::map<orion::ProgrammableButtonId, orion::gtk::StrongRefWrapper>();
 

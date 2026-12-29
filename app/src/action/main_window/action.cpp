@@ -1134,6 +1134,7 @@ on_open_file_ready(GObject* source_object, GAsyncResult* result, gpointer data)
 			|| cur_uri == "orion://newtab/"
 			|| cur_uri == "orion://newtab") {
 			orion_webview_tab_content_load_uri(current, orion::Uri::parse_strict(uri_cstr));
+			main_window_focus_page_content_for_navigation(win);
 			return;
 		}
 	}

@@ -218,9 +218,22 @@ open_new_window_with_uri(
                 tab_query.name = _("Start Page");
             }
 
-            global_core_api->create_tab(tab_query, [profile_id, window_id, private_mode](orion::CreateTabReply reply){
+            global_core_api->create_tab(tab_query, [profile_id, window_id, private_mode, uri](orion::CreateTabReply reply){
                 VERIFY_LOG(reply.err);
-                
+
+                const bool is_nav_link = !uri.empty() &&
+                                         uri != "about:blank" &&
+                                         uri != "orion://newtab" &&
+                                         uri != "orion://newtab/";
+                if (is_nav_link) {
+                    if (GApplication* app = g_application_get_default()) {
+                        MainWindow* win = main_window_new(app, profile_id, window_id, private_mode);
+                        main_window_focus_page_content_for_navigation(win);
+                        gtk_window_present(GTK_WINDOW(win));
+                        return;
+                    }
+                }
+
                 open_window(profile_id, window_id, private_mode);
             });
         });

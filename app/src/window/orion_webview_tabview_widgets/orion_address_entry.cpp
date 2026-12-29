@@ -2718,8 +2718,11 @@ void
 orion_address_entry_focus_and_select(OrionAddressEntry* self)
 {
     g_return_if_fail(ORION_IS_ADDRESS_ENTRY(self));
-    const bool already_editing = self->focus_within && self->state && self->state->user_is_editing;
+    const bool already_editing = orion_address_entry_has_focus(self) && self->state && self->state->user_is_editing;
     if (already_editing) {
+        if (gtk_entry_get_text_length(GTK_ENTRY(self)) > 0) {
+            gtk_editable_select_region(GTK_EDITABLE(self), 0, -1);
+        }
         return;
     }
     if (self->state) {
@@ -2728,8 +2731,10 @@ orion_address_entry_focus_and_select(OrionAddressEntry* self)
         restore_full_url_for_focus(self);
     }
     if (gtk_widget_grab_focus(GTK_WIDGET(self))) {
+        gtk_editable_set_alignment(GTK_EDITABLE(self), 0.0f);
         if (gtk_entry_get_text_length(GTK_ENTRY(self)) > 0) {
             gtk_editable_select_region(GTK_EDITABLE(self), 0, -1);
+            g_idle_add_once(select_all_when_focused, g_object_ref(self));
         }
     } else {
         // When the top toolbar revealer was just unhidden (focus mode / fullscreen auto-hide),
@@ -2737,14 +2742,31 @@ orion_address_entry_focus_and_select(OrionAddressEntry* self)
         g_idle_add_once([](gpointer data) {
             OrionAddressEntry* entry = ORION_ADDRESS_ENTRY(data);
             if (!entry->state || !entry->state->user_is_editing) {
-                if (gtk_widget_grab_focus(GTK_WIDGET(entry)) &&
-                    gtk_entry_get_text_length(GTK_ENTRY(entry)) > 0) {
-                    gtk_editable_select_region(GTK_EDITABLE(entry), 0, -1);
+                if (gtk_widget_grab_focus(GTK_WIDGET(entry))) {
+                    gtk_editable_set_alignment(GTK_EDITABLE(entry), 0.0f);
+                    if (gtk_entry_get_text_length(GTK_ENTRY(entry)) > 0) {
+                        gtk_editable_select_region(GTK_EDITABLE(entry), 0, -1);
+                    }
                 }
             }
             g_object_unref(entry);
         }, g_object_ref(self));
     }
+}
+
+gboolean
+orion_address_entry_has_focus(OrionAddressEntry* self)
+{
+    g_return_val_if_fail(ORION_IS_ADDRESS_ENTRY(self), FALSE);
+    GtkRoot* root = gtk_widget_get_root(GTK_WIDGET(self));
+    if (root && GTK_IS_WINDOW(root)) {
+        GtkWidget* focus = gtk_window_get_focus(GTK_WINDOW(root));
+        if (!focus) {
+            return FALSE;
+        }
+        return (focus == GTK_WIDGET(self) || gtk_widget_is_ancestor(focus, GTK_WIDGET(self))) ? TRUE : FALSE;
+    }
+    return self->focus_within ? TRUE : FALSE;
 }
 
 gboolean
@@ -2765,6 +2787,104 @@ orion_address_entry_is_omnibox_popover_open(OrionAddressEntry* self)
             !self->state->presented_items.empty())
         ? TRUE
         : FALSE;
+}
+
+void
+orion_address_entry_clear_focus_for_navigation(OrionAddressEntry* self)
+{
+    g_return_if_fail(ORION_IS_ADDRESS_ENTRY(self));
+
+    if (self->state) {
+        self->state->pointer_pressed_inside = false;
+        self->state->pointer_dragged = false;
+        self->state->select_all_on_release = false;
+        self->state->user_is_editing = false;
+        self->state->user_navigated_dropdown = false;
+        self->state->has_inline_completion = false;
+        self->state->restored_full_url_on_focus = false;
+        self->state->last_typed_text.clear();
+        self->state->raw_typed_text.clear();
+        self->state->active_display_text.clear();
+        self->state->inline_completed_text.clear();
+        self->state->inline_completed_url.clear();
+        self->state->inline_completed_title.clear();
+        self->state->local_suggestions.clear();
+        self->state->remote_suggestions.clear();
+        self->state->presented_items.clear();
+        clear_pending_navigation(self);
+    }
+
+    orion_address_entry_popdown(self);
+
+    GtkRoot* root = gtk_widget_get_root(GTK_WIDGET(self));
+    if (root && GTK_IS_WINDOW(root)) {
+        GtkWidget* focus = gtk_window_get_focus(GTK_WINDOW(root));
+        if (focus && (focus == GTK_WIDGET(self) || gtk_widget_is_ancestor(focus, GTK_WIDGET(self)))) {
+            gtk_window_set_focus(GTK_WINDOW(root), nullptr);
+        }
+    }
+
+    self->focus_within = false;
+    gtk_editable_set_alignment(GTK_EDITABLE(self), 0.5f);
+    if (root && ORION_IS_WINDOW(root)) {
+        set_entry_text_silently(self, unfocused_uri_for_window(ORION_WINDOW(root)));
+    }
+    gtk_editable_select_region(GTK_EDITABLE(self), 0, 0);
+    gtk_editable_set_position(GTK_EDITABLE(self), 0);
+    queue_titlebar_glass_redraw(self);
+}
+
+void
+orion_address_entry_reset_editing_for_tab_change(OrionAddressEntry* self)
+{
+    g_return_if_fail(ORION_IS_ADDRESS_ENTRY(self));
+
+    if (self->state) {
+        self->state->pointer_pressed_inside = false;
+        self->state->pointer_dragged = false;
+        self->state->select_all_on_release = false;
+        self->state->user_is_editing = false;
+        self->state->user_navigated_dropdown = false;
+        self->state->has_inline_completion = false;
+        self->state->restored_full_url_on_focus = false;
+        self->state->last_typed_text.clear();
+        self->state->raw_typed_text.clear();
+        self->state->active_display_text.clear();
+        self->state->inline_completed_text.clear();
+        self->state->inline_completed_url.clear();
+        self->state->inline_completed_title.clear();
+        self->state->local_suggestions.clear();
+        self->state->remote_suggestions.clear();
+        self->state->presented_items.clear();
+        clear_pending_navigation(self);
+    }
+
+    orion_address_entry_popdown(self);
+
+    GtkRoot* root = gtk_widget_get_root(GTK_WIDGET(self));
+    if (root && ORION_IS_WINDOW(root)) {
+        OrionWindow* win = ORION_WINDOW(root);
+        if (self->focus_within) {
+            std::string full_url = full_uri_for_window(win);
+            set_entry_text_silently(self, full_url);
+            if (self->state) {
+                self->state->restored_full_url_on_focus = true;
+                self->state->last_typed_text = full_url;
+                self->state->active_display_text = full_url;
+            }
+            if (!full_url.empty()) {
+                gtk_editable_select_region(GTK_EDITABLE(self), 0, -1);
+            } else {
+                gtk_editable_select_region(GTK_EDITABLE(self), 0, 0);
+                gtk_editable_set_position(GTK_EDITABLE(self), 0);
+            }
+        } else {
+            set_entry_text_silently(self, unfocused_uri_for_window(win));
+            gtk_editable_select_region(GTK_EDITABLE(self), 0, 0);
+            gtk_editable_set_position(GTK_EDITABLE(self), 0);
+        }
+    }
+    queue_titlebar_glass_redraw(self);
 }
 
 void

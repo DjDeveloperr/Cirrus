@@ -102,6 +102,7 @@ template $Sidebar: Box {
           icon-name: "sf-plus-symbolic";
           tooltip-text: _("New Tab");
           action-name: "win.new-tab";
+          focus-on-click: false;
           valign: center;
           styles ["orion-chrome-icon-button"]
         }
@@ -675,6 +676,7 @@ template $Sidebar: Box {
               Button sidebar_inline_new_tab_button {
                 visible: false;
                 action-name: "win.new-tab";
+                focus-on-click: false;
                 margin-top: 4;
                 styles ["orion-sidebar-row", "orion-new-tab-row"]
 
@@ -729,6 +731,7 @@ template $Sidebar: Box {
 
           Button new_tab_button {
             hexpand: true;
+            focus-on-click: false;
             styles ["hover-only"]
             tooltip-text: _("New Tab");
             Box {

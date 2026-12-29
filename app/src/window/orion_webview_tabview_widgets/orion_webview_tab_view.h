@@ -83,6 +83,8 @@ void orion_webview_tab_view_load_bookmark_folder(OrionWebviewTabView* view, orio
 void orion_webview_tab_view_load_bookmark(OrionWebviewTabView* view, orion::BookmarkId id);
 OrionWebviewTabContent* orion_webview_tab_view_get_current_tab_content(OrionWebviewTabView* self);
 void orion_webview_tab_view_select_next_created_tab_with_id(OrionWebviewTabView* view, orion::TabId id);
+void orion_webview_tab_view_cancel_pending_address_focus(OrionWebviewTabView* view);
+gboolean orion_webview_tab_view_wants_address_focus(OrionWebviewTabView* view);
 int orion_webview_tab_view_sleep_inactive_tabs(OrionWebviewTabView* view);
 bool orion_webview_tab_view_has_sleepable_inactive_tabs(OrionWebviewTabView* view);
 void orion_webview_tab_view_schedule_heap_trim(OrionWebviewTabView* view);
