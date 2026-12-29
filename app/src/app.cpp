@@ -1487,11 +1487,9 @@ orion_app_set_accels_for_action(OrionApp* app, const std::string& action_name, c
     std::vector<std::pair<guint, GdkModifierType>> parsed_accels;
     for(const std::string& accel : accels)
     {
-        guint keyval = 0;
-        GdkModifierType mods = GDK_NO_MODIFIER_MASK;
-        if(gtk_accelerator_parse(accel.c_str(), &keyval, &mods))
+        if(auto normalized = orion::normalize_accel_string(accel))
         {
-            parsed_accels.push_back({gdk_keyval_to_lower(keyval), GdkModifierType(gtk_accelerator_get_default_mod_mask() & mods)});
+            parsed_accels.push_back({normalized->keyval, normalized->mods});
         }
     }
 
@@ -1508,20 +1506,61 @@ orion_app_set_accels_for_action(OrionApp* app, const std::string& action_name, c
 static gboolean
 window_key_pressed(GtkEventController* controller, guint keyval, guint keycode, GdkModifierType state, std::map<std::pair<guint, GdkModifierType>, std::string>* accel_map)
 {
+    GtkWidget* widget = gtk_event_controller_get_widget(controller);
+    if(gtk_event_controller_get_propagation_phase(controller) == GTK_PHASE_CAPTURE && MAIN_IS_WINDOW(widget))
+    {
+        if(main_window_handle_tab_switcher_key(MAIN_WINDOW(widget), keyval, state))
+        {
+            return TRUE;
+        }
+    }
+
     std::pair<guint, GdkModifierType> key = {gdk_keyval_to_lower(keyval), GdkModifierType(gtk_accelerator_get_default_mod_mask() & state)};
     if(accel_map->contains(key))
     {
-        GtkWidget* widget = gtk_event_controller_get_widget(controller);
         const std::string& action = accel_map->at(key);
         if(MAIN_IS_WINDOW(widget) && main_window_is_command_bar_open(MAIN_WINDOW(widget)))
         {
-            if(action != "win.command-bar-new-tab" && action != "win.command-bar")
+            if(action != "win.command-bar-new-tab"
+                && action != "win.command-bar"
+                && action != "win.command-bar-tabs")
             {
                 return FALSE;
             }
         }
-        gtk_widget_activate_action(widget, action.c_str(), NULL);
-        return TRUE;
+        if(MAIN_IS_WINDOW(widget) && main_window_is_omnibox_popover_open(MAIN_WINDOW(widget)))
+        {
+            if(action == "win.new-window" || action == "win.print")
+            {
+                return FALSE;
+            }
+        }
+        if(action.starts_with("win."))
+        {
+            if(!G_IS_ACTION_MAP(widget))
+            {
+                return FALSE;
+            }
+            GAction* act = g_action_map_lookup_action(G_ACTION_MAP(widget), action.c_str() + 4);
+            if(!act || !g_action_get_enabled(act))
+            {
+                return FALSE;
+            }
+        }
+        else if(action.starts_with("app."))
+        {
+            GApplication* app = g_application_get_default();
+            if(!app || !G_IS_ACTION_MAP(app))
+            {
+                return FALSE;
+            }
+            GAction* act = g_action_map_lookup_action(G_ACTION_MAP(app), action.c_str() + 4);
+            if(!act || !g_action_get_enabled(act))
+            {
+                return FALSE;
+            }
+        }
+        return gtk_widget_activate_action(widget, action.c_str(), NULL);
     }
     return FALSE;
 }
@@ -2079,7 +2118,6 @@ find_target_main_window(OrionApp* self, bool prefer_private)
         }
     }
 
-    MainWindow* fallback_any = nullptr;
     for (GList* l = gtk_application_get_windows(GTK_APPLICATION(self)); l != nullptr; l = l->next) {
         if (!MAIN_IS_WINDOW(l->data)) {
             continue;
@@ -2089,12 +2127,10 @@ find_target_main_window(OrionApp* self, bool prefer_private)
         if (is_priv == prefer_private) {
             return candidate;
         }
-        if (!fallback_any && !prefer_private) {
-            fallback_any = candidate;
-        }
     }
 
-    return fallback_any;
+    // Never fall back to a Private Window for normal external URLs (or vice versa).
+    return nullptr;
 }
 
 static void
@@ -2193,7 +2229,13 @@ open_parsed_cli_args(
     }
 
     if (!parsed.uris.empty() && !parsed.new_window && !parsed.private_mode) {
-        MainWindow* target = loaded_window_override ? loaded_window_override : find_target_main_window(self, false);
+        MainWindow* target = nullptr;
+        if (loaded_window_override
+            && orion_window_get_private_mode(ORION_WINDOW(loaded_window_override)) == orion::PrivateMode::no) {
+            target = loaded_window_override;
+        } else {
+            target = find_target_main_window(self, false);
+        }
         if (target && main_window_get_webview_tab_view(target)) {
             open_uris_in_main_window(target, parsed.uris, parsed.activation_token, reuse_empty_initial_tab);
             return;
@@ -2222,6 +2264,10 @@ open_parsed_cli_args(
         if (!parsed.private_mode && parsed.uris.empty() && !parsed.new_window) {
             private_mode = orion_window_get_private_mode(ref_win);
         }
+    }
+
+    if (!parsed.activation_token.empty()) {
+        self->cpp_data.pending_window_activation_token = parsed.activation_token;
     }
 
     if (!parsed.uris.empty()) {

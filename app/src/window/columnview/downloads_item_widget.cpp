@@ -1,5 +1,6 @@
 #define ENABLE_VERBOSE_LOGS 0
 
+#include <algorithm>
 #include <gtk/gtk.h>
 
 #include <common/src/defer.h>
@@ -75,9 +76,18 @@ static guint obj_signals[N_SIGNALS]= {0};
 
 
 static void
+downloads_item_widget_on_secondary_pressed(GtkGestureClick* gesture, gint, gdouble, gdouble, gpointer)
+{
+    gtk_gesture_set_state(GTK_GESTURE(gesture), GTK_EVENT_SEQUENCE_CLAIMED);
+}
+
+static void
 downloads_item_widget_on_secondary_released(GtkGestureClick* gesture, gint n_press, gdouble x, gdouble y, gpointer user_data)
 {
     DownloadsItemWidget* self = APP_DOWNLOADS_ITEM_WIDGET(user_data);
+    if (!self->item || !self->context_menu) {
+        return;
+    }
 
     GMenu* menu = g_menu_new();
     defer([menu]{ g_object_unref(menu); });
@@ -121,7 +131,19 @@ downloads_item_widget_on_secondary_released(GtkGestureClick* gesture, gint n_pre
     }
 
     gtk_popover_menu_set_menu_model(self->context_menu, G_MENU_MODEL(menu));
-    orion::gtk::button_released_handler(GTK_WIDGET(self), gesture, x, y, self->context_menu, GTK_WIDGET(self));
+    gtk_popover_set_position(GTK_POPOVER(self->context_menu), GTK_POS_BOTTOM);
+    gtk_popover_set_cascade_popdown(GTK_POPOVER(self->context_menu), FALSE);
+    gtk_popover_set_offset(GTK_POPOVER(self->context_menu), 0, 0);
+
+    GtkWidget* menu_parent = gtk_widget_get_parent(GTK_WIDGET(self->context_menu));
+    GtkWidget* source_widget = gtk_event_controller_get_widget(GTK_EVENT_CONTROLLER(gesture));
+    if (!menu_parent) {
+        menu_parent = GTK_WIDGET(self);
+    }
+    if (!source_widget) {
+        source_widget = GTK_WIDGET(self);
+    }
+    orion::gtk::button_released_handler(menu_parent, gesture, x, y, self->context_menu, source_widget);
 }
 
 static void
@@ -244,6 +266,34 @@ get_progress_bar_visible(DownloadsItemWidget* self, int operation_state_val)
     return false;
 }
 
+static gboolean
+get_show_in_files_visible(DownloadsItemWidget*, int operation_state_val)
+{
+    return orion::DownloadOperationState(operation_state_val) == orion::DownloadOperationState::finished;
+}
+
+static gboolean
+get_stop_button_visible(DownloadsItemWidget*, int operation_state_val)
+{
+    return orion::DownloadOperationState(operation_state_val) == orion::DownloadOperationState::downloading;
+}
+
+static gboolean
+get_resume_button_visible(DownloadsItemWidget*, int operation_state_val)
+{
+    switch (orion::DownloadOperationState(operation_state_val)) {
+        case orion::DownloadOperationState::paused:
+        case orion::DownloadOperationState::failed:
+        case orion::DownloadOperationState::cancelled:
+            return TRUE;
+        case orion::DownloadOperationState::finished:
+        case orion::DownloadOperationState::downloading:
+        case orion::DownloadOperationState::cancelling:
+            return FALSE;
+    }
+    return FALSE;
+}
+
 gchar*
 get_download_eta_string(int64_t eta)
 {
@@ -255,11 +305,10 @@ get_download_eta_string(int64_t eta)
         int64_t days = eta/(60*60*24);
 
 
-        //NOTE: this is a purely arbitrary system that does 
         if (days >= 5) {
             return g_strdup_printf(_("%ldd"), days);
         } else if (days > 0) {
-            return g_strdup_printf(_("%ld %02ldh"), days, hours);
+            return g_strdup_printf(_("%ldd %02ldh"), days, hours);
         } 
         
         else if (hours >= 5) {
@@ -289,32 +338,46 @@ get_size_label(DownloadsItemWidget* self, int64_t total_size, int64_t current_si
 {
     auto operation_state = orion::DownloadOperationState(operation_state_val);
 
-    gchar* total_size_string = g_format_size(total_size);
+    const int64_t safe_total = std::max<int64_t>(0, total_size);
+    const int64_t safe_current = std::max<int64_t>(0, current_size);
+    const int64_t safe_speed = std::max<int64_t>(0, download_speed);
+
+    gchar* total_size_string = g_format_size(safe_total);
     defer([total_size_string]{ g_free(total_size_string); });
-    gchar* current_size_string = g_format_size(current_size);
+    gchar* current_size_string = g_format_size(safe_current);
     defer([current_size_string]{ g_free(current_size_string); });
-    gchar* download_speed_string = g_format_size(download_speed);
+    gchar* download_speed_string = g_format_size(safe_speed);
     defer([download_speed_string]{ g_free(download_speed_string); });
 
     switch(operation_state)
     {
         case orion::DownloadOperationState::paused:
-            return g_strdup_printf(_("Paused: %s of %s"), current_size_string, total_size_string);
+            if (safe_total > 0) {
+                return g_strdup_printf(_("Paused: %s of %s"), current_size_string, total_size_string);
+            }
+            return g_strdup_printf(_("Paused: %s"), current_size_string);
         case orion::DownloadOperationState::failed:
-            return g_strdup_printf(_("Failed: %s of %s"), current_size_string, total_size_string);
-        case orion::DownloadOperationState::finished:
-            return g_strdup_printf(_("Finished: %s"), total_size_string);
+            if (safe_total > 0) {
+                return g_strdup_printf(_("Failed: %s of %s"), current_size_string, total_size_string);
+            }
+            return g_strdup_printf(_("Failed: %s"), current_size_string);
+        case orion::DownloadOperationState::finished: {
+            const gchar* finished_size = (safe_total > 0) ? total_size_string : current_size_string;
+            return g_strdup_printf(_("Finished: %s"), finished_size);
+        }
         case orion::DownloadOperationState::downloading:
             {
-                int64_t eta;
-                if(download_speed)
-                {
-                    eta = (total_size-current_size)/download_speed;
+                if (safe_total <= 0) {
+                    if (safe_speed > 0) {
+                        return g_strdup_printf("%s, %s/s", current_size_string, download_speed_string);
+                    }
+                    return g_strdup(current_size_string);
                 }
-                else
-                {
-                    eta = -1;
+                if (safe_speed <= 0) {
+                    return g_strdup_printf(_("%s of %s"), current_size_string, total_size_string);
                 }
+                const int64_t remaining = std::max<int64_t>(0, safe_total - safe_current);
+                const int64_t eta = remaining / safe_speed;
                 gchar* eta_string = get_download_eta_string(eta);
                 defer([eta_string]{ g_free(eta_string); });
                 return g_strdup_printf("%s: %s of %s, %s/s", eta_string, current_size_string, total_size_string, download_speed_string);
@@ -322,7 +385,10 @@ get_size_label(DownloadsItemWidget* self, int64_t total_size, int64_t current_si
         case orion::DownloadOperationState::cancelled:
             return g_strdup_printf(_("Cancelled"));
         case orion::DownloadOperationState::cancelling:
-            return g_strdup_printf(_("Cancelling: %s of %s"), current_size_string, total_size_string);
+            if (safe_total > 0) {
+                return g_strdup_printf(_("Cancelling: %s of %s"), current_size_string, total_size_string);
+            }
+            return g_strdup_printf(_("Cancelling: %s"), current_size_string);
     }
     return NULL;
 }
@@ -330,6 +396,9 @@ get_size_label(DownloadsItemWidget* self, int64_t total_size, int64_t current_si
 static void
 on_show_in_files_button_clicked(GtkButton* button, DownloadsItemWidget* self)
 {
+    if (!self || !self->item) {
+        return;
+    }
     std::filesystem::path path = downloads_item_get_downloads_path(self->item)/downloads_item_get_file_name(self->item);
     
     orion::log_verbose("on_show_in_files_button_clicked(): attempting to show for path %s", path.c_str());
@@ -340,6 +409,32 @@ on_show_in_files_button_clicked(GtkButton* button, DownloadsItemWidget* self)
     g_variant_ref_sink(parameter);
     defer([parameter]{ g_variant_unref(parameter); });
     gtk_widget_activate_action_variant(GTK_WIDGET(self), "win.show-file-in-file-manager", parameter);
+}
+
+static void
+on_stop_button_clicked(GtkButton*, DownloadsItemWidget* self)
+{
+    if (!self || !self->item) {
+        return;
+    }
+    gtk_widget_activate_action(
+        GTK_WIDGET(self),
+        "win.stop-download",
+        "x",
+        downloads_item_get_id(self->item).value);
+}
+
+static void
+on_resume_button_clicked(GtkButton*, DownloadsItemWidget* self)
+{
+    if (!self || !self->item) {
+        return;
+    }
+    gtk_widget_activate_action(
+        GTK_WIDGET(self),
+        "win.resume-download",
+        "x",
+        downloads_item_get_id(self->item).value);
 }
 
 static void
@@ -365,7 +460,11 @@ downloads_item_widget_map(GtkWidget* widget)
 static void
 downloads_item_widget_unmap(GtkWidget* widget)
 {
-    stop_progress_pulse(APP_DOWNLOADS_ITEM_WIDGET(widget));
+    DownloadsItemWidget* self = APP_DOWNLOADS_ITEM_WIDGET(widget);
+    stop_progress_pulse(self);
+    if (self->context_menu && gtk_widget_get_visible(GTK_WIDGET(self->context_menu))) {
+        gtk_popover_popdown(GTK_POPOVER(self->context_menu));
+    }
     GTK_WIDGET_CLASS(downloads_item_widget_parent_class)->unmap(widget);
 }
 
@@ -374,7 +473,11 @@ downloads_item_widget_dispose(GObject* object)
 {
     DownloadsItemWidget* self = APP_DOWNLOADS_ITEM_WIDGET(object);
     stop_progress_pulse(self);
+    if (self->context_menu && gtk_widget_get_visible(GTK_WIDGET(self->context_menu))) {
+        gtk_popover_popdown(GTK_POPOVER(self->context_menu));
+    }
     g_clear_object(&self->item);
+    gtk_widget_dispose_template(GTK_WIDGET(self), APP_TYPE_DOWNLOADS_ITEM_WIDGET);
     G_OBJECT_CLASS(downloads_item_widget_parent_class)->dispose(object);
 }
 
@@ -399,6 +502,9 @@ downloads_item_widget_set_item(DownloadsItemWidget* self, DownloadsItem* item)
 {
     if(self->item != item)
     {
+        if (self->context_menu && gtk_widget_get_visible(GTK_WIDGET(self->context_menu))) {
+            gtk_popover_popdown(GTK_POPOVER(self->context_menu));
+        }
         self->is_indeterminate_downloading = false;
         stop_progress_pulse(self);
         g_clear_object(&self->item);
@@ -450,10 +556,16 @@ downloads_item_widget_class_init(DownloadsItemWidgetClass* klass)
     gtk_widget_class_bind_template_child(widget_class, DownloadsItemWidget, progress_bar);
     gtk_widget_class_bind_template_child(widget_class, DownloadsItemWidget, context_menu);
     gtk_widget_class_bind_template_callback(widget_class, on_show_in_files_button_clicked);
+    gtk_widget_class_bind_template_callback(widget_class, on_stop_button_clicked);
+    gtk_widget_class_bind_template_callback(widget_class, on_resume_button_clicked);
+    gtk_widget_class_bind_template_callback(widget_class, get_show_in_files_visible);
+    gtk_widget_class_bind_template_callback(widget_class, get_stop_button_visible);
+    gtk_widget_class_bind_template_callback(widget_class, get_resume_button_visible);
     gtk_widget_class_bind_template_callback(widget_class, get_progress_bar_fraction);
     gtk_widget_class_bind_template_callback(widget_class, get_progress_bar_sensitive);
     gtk_widget_class_bind_template_callback(widget_class, get_progress_bar_visible);
-    gtk_widget_class_bind_template_callback(widget_class, get_size_label); //TODO: add state, ETA, estimated download speed
+    gtk_widget_class_bind_template_callback(widget_class, get_size_label);
+    gtk_widget_class_bind_template_callback(widget_class, downloads_item_widget_on_secondary_pressed);
     gtk_widget_class_bind_template_callback(widget_class, downloads_item_widget_on_secondary_released);
     gtk_widget_class_bind_template_callback(widget_class, downloads_item_widget_on_context_menu_closed);
 }

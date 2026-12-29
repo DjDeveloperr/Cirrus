@@ -24,6 +24,7 @@
 #include "config/default_config.h"
 #include "util/click_util.h"
 #include "util/design_util.h"
+#include "util/dialog_util.h"
 #include "util/text_util.h"
 #include "util/ref_util.h"
 #include "util/menu_util.h"
@@ -34,6 +35,8 @@
 #include "window/main_window/tab_anim_box.h"
 #include "window/orion_webview_tabview_widgets/orion_webview_tab_view.h"
 #include "window/orion_webview_tabview_widgets/orion_webview_tab_content.h"
+#include "window/orion_webview_tabview_widgets/orion_webview_tab_container.h"
+#include "window/orion_webview_tabview_widgets/orion_address_entry.h"
 #include "data_item/window_item.h"
 #include "window/columnview/orion_window_selection_model.h"
 #include "reading_list_toggle_group.h"
@@ -56,6 +59,9 @@ struct CppWrapper {
     orion::ObserverId workspace_windows_observer;
     guint bookmarks_search_debounce_id = 0;
     guint reading_list_search_debounce_id = 0;
+    guint narrow_class_idle_id = 0;
+    bool is_narrow = false;
+    bool pending_narrow = false;
 
     // Workspace strip state
     std::vector<orion::WindowId> workspace_ids;
@@ -85,6 +91,7 @@ constexpr double kWorkspaceSwipeMaxSlidePx = 48.0;
 constexpr double kWorkspaceSwipeEdgeMaxPx = 18.0;
 constexpr guint kWorkspaceSwipeInactivityMs = 220;
 constexpr cirruskit::SpringConfig kWorkspaceSpringConfig{420.0f, 34.0f, 1.0f};
+constexpr int kSidebarNarrowThresholdPx = 148;
 
 }
 
@@ -319,6 +326,8 @@ sidebar_setup_tabs_lists(Sidebar* self, OrionWebviewTabView* tab_view)
     sidebar_layout_sections_on_tab_view_changed(self, tab_view);
 }
 
+static void sidebar_sync_all_tab_close_buttons(Sidebar* self);
+
 void
 sidebar_set_sidebar_layout(Sidebar* self, gboolean enabled)
 {
@@ -350,14 +359,14 @@ sidebar_set_sidebar_layout(Sidebar* self, gboolean enabled)
         sidebar_refresh_workspaces(self);
     }
 
-    // Pinned tabs: titled rows in the sidebar layout, a 6-column icon grid otherwise. Change the bound
-    // that does not conflict first (min must not exceed max).
+    // Pinned tabs: titled rows in the sidebar layout, a responsive up-to-6-column icon grid otherwise.
+    // Change the bound that does not conflict first (min must not exceed max).
     if (enabled) {
         gtk_grid_view_set_min_columns(self->pinned_tabs_grid_view, 1);
         gtk_grid_view_set_max_columns(self->pinned_tabs_grid_view, 1);
     } else {
         gtk_grid_view_set_max_columns(self->pinned_tabs_grid_view, 6);
-        gtk_grid_view_set_min_columns(self->pinned_tabs_grid_view, 6);
+        gtk_grid_view_set_min_columns(self->pinned_tabs_grid_view, 1);
     }
 
     if (enabled) {
@@ -368,6 +377,7 @@ sidebar_set_sidebar_layout(Sidebar* self, gboolean enabled)
     sidebar_layout_sections_rebuild_pinned_rows(self);
     // Today leaves out tabs shown by favourite tiles, in this layout only
     sidebar_tabs_list_view_refilter(self);
+    sidebar_sync_all_tab_close_buttons(self);
 }
 
 gboolean
@@ -657,6 +667,11 @@ setup_context_menus(Sidebar* self)
     orion::gtk::setup_context_menu(builder, GTK_WIDGET(self), &self->bookmarks_bookmark_popover_menu, "bookmarks_dialog_bookmark_context_menu");
     orion::gtk::setup_context_menu(builder, GTK_WIDGET(self), &self->bookmarks_column_view_popover_menu, "bookmarks_dialog_bookmarks_column_view_context_menu");
 
+    orion::gtk::install_popover_window_clamp(GTK_POPOVER(self->bookmarks_folder_popover_menu), 0, 8);
+    orion::gtk::install_popover_window_clamp(GTK_POPOVER(self->bookmarks_internal_folder_popover_menu), 0, 8);
+    orion::gtk::install_popover_window_clamp(GTK_POPOVER(self->bookmarks_bookmark_popover_menu), 0, 8);
+    orion::gtk::install_popover_window_clamp(GTK_POPOVER(self->bookmarks_column_view_popover_menu), 0, 8);
+
 	g_object_unref(builder);
 }
 
@@ -761,7 +776,9 @@ workspace_magnetic_snap(Sidebar* self)
         graphene_rect_t rect{};
         if (!gtk_widget_compute_bounds(ch, GTK_WIDGET(self->workspace_strip_box), &rect)) continue;
         consider(static_cast<double>(rect.origin.x) - kLeftPad);
-        consider(static_cast<double>(rect.origin.x + rect.size.width) + kRightPad - page);
+        if (static_cast<double>(rect.size.width) + kRightPad <= page) {
+            consider(static_cast<double>(rect.origin.x + rect.size.width) + kRightPad - page);
+        }
     }
 
     workspace_spring_scroll_to(self, best_target);
@@ -932,11 +949,15 @@ workspace_scroll_active_pill_into_view(Sidebar* self)
     const double cur = gtk_adjustment_get_value(hadj);
     constexpr double kLeftPad = 0.0;
     constexpr double kRightPad = 10.0;
+    const double pill_left = static_cast<double>(rect.origin.x) - kLeftPad;
+    const double pill_right = static_cast<double>(rect.origin.x + rect.size.width) + kRightPad;
     double desired = cur;
-    if (static_cast<double>(rect.origin.x) - kLeftPad < cur) {
-        desired = static_cast<double>(rect.origin.x) - kLeftPad;
-    } else if (static_cast<double>(rect.origin.x + rect.size.width) + kRightPad > cur + page) {
-        desired = static_cast<double>(rect.origin.x + rect.size.width) + kRightPad - page;
+    if (pill_right - pill_left > page || pill_left < cur) {
+        // When the active pill is wider than the narrow sidebar viewport, keep its left edge
+        // visible ("Space…") rather than clipping the start of the title ("pace 2").
+        desired = pill_left;
+    } else if (pill_right > cur + page) {
+        desired = std::min(pill_right - page, pill_left);
     }
     workspace_spring_scroll_to(self, desired);
 }
@@ -1016,7 +1037,7 @@ workspace_strip_populate(Sidebar* self, const std::vector<orion::WindowDto>& win
             gtk_widget_add_css_class(pill, "active");
         }
         gtk_widget_set_valign(pill, GTK_ALIGN_CENTER);
-        gtk_widget_set_focusable(pill, FALSE);
+        gtk_widget_set_focusable(pill, TRUE);
         gtk_widget_set_tooltip_text(pill, label_text.c_str());
         g_object_set_data(
             G_OBJECT(pill),
@@ -1049,7 +1070,7 @@ workspace_strip_populate(Sidebar* self, const std::vector<orion::WindowDto>& win
     GtkWidget* add_btn = gtk_button_new_from_icon_name("ph-plus-symbolic");
     gtk_widget_add_css_class(add_btn, "orion-workspace-add-btn");
     gtk_widget_set_valign(add_btn, GTK_ALIGN_CENTER);
-    gtk_widget_set_focusable(add_btn, FALSE);
+    gtk_widget_set_focusable(add_btn, TRUE);
     gtk_widget_set_tooltip_text(add_btn, _("New Space"));
     gtk_actionable_set_action_name(GTK_ACTIONABLE(add_btn), "win.new-saved-window");
     gtk_box_append(self->workspace_strip_box, add_btn);
@@ -1413,6 +1434,10 @@ sidebar_dispose(GObject* gobject)
         g_source_remove(self->cpp_wrapper.reading_list_search_debounce_id);
         self->cpp_wrapper.reading_list_search_debounce_id = 0;
     }
+    if (self->cpp_wrapper.narrow_class_idle_id != 0) {
+        g_source_remove(self->cpp_wrapper.narrow_class_idle_id);
+        self->cpp_wrapper.narrow_class_idle_id = 0;
+    }
     G_OBJECT_CLASS(sidebar_parent_class)->dispose(gobject);
 }
 
@@ -1610,6 +1635,10 @@ sidebar_unrealize(Sidebar* self, gpointer user_data)
     workspace_clear_swipe_timer(self);
     workspace_stop_nudge_spring(self);
     workspace_apply_nudge(self, 0.0f);
+    if (self->cpp_wrapper.narrow_class_idle_id != 0) {
+        g_source_remove(self->cpp_wrapper.narrow_class_idle_id);
+        self->cpp_wrapper.narrow_class_idle_id = 0;
+    }
     global_core_api->windows_change().clear_observer(&self->cpp_wrapper.workspace_windows_observer);
     global_core_api->single_setting_change().clear_observer(&self->cpp_wrapper.show_nested_tabs_observer);
     global_core_api->single_setting_change().clear_observer(&self->cpp_wrapper.show_favicons_inside_tabs_observer);
@@ -1755,6 +1784,344 @@ sidebar_set_mini_toolbar_enabled(Sidebar* self, bool enabled)
 }
 
 static void
+sidebar_focus_active_webview(Sidebar* self)
+{
+    MainWindow* win = orion::gtk::get_root_main_window(GTK_WIDGET(self));
+    if (!win) return;
+    OrionWebviewTabContent* content = main_window_get_current_tab_content(win);
+    if (!content) {
+        gtk_window_set_focus(GTK_WINDOW(win), nullptr);
+        return;
+    }
+#if defined(ENABLE_WEBKIT) && ENABLE_WEBKIT
+    if (WebKitWebView* webview = orion_webview_tab_content_get_displayed_webview(content)) {
+        if (gtk_widget_get_mapped(GTK_WIDGET(webview)) &&
+            gtk_widget_grab_focus(GTK_WIDGET(webview))) {
+            return;
+        }
+    }
+#endif
+    if (!gtk_widget_grab_focus(GTK_WIDGET(content))) {
+        gtk_window_set_focus(GTK_WINDOW(win), nullptr);
+    }
+}
+
+static gboolean
+on_sidebar_key_pressed(
+    GtkEventControllerKey* /*controller*/,
+    guint keyval,
+    guint /*keycode*/,
+    GdkModifierType /*state*/,
+    gpointer user_data)
+{
+    if (keyval != GDK_KEY_Escape) {
+        return FALSE;
+    }
+
+    Sidebar* self = APP_SIDEBAR(user_data);
+    MainWindow* win = orion::gtk::get_root_main_window(GTK_WIDGET(self));
+    if (!win) {
+        return FALSE;
+    }
+
+    GtkWidget* focus = gtk_window_get_focus(GTK_WINDOW(win));
+    if (!focus) {
+        return FALSE;
+    }
+
+    // Never intercept Escape from popovers or the address entry when hosted inside sidebar
+    if (gtk_widget_get_ancestor(focus, GTK_TYPE_POPOVER) != nullptr ||
+        gtk_widget_get_ancestor(focus, ORION_ADDRESS_ENTRY_TYPE) != nullptr ||
+        ORION_IS_ADDRESS_ENTRY(focus) ||
+        (self->address_host &&
+         (focus == GTK_WIDGET(self->address_host) ||
+          gtk_widget_is_ancestor(focus, GTK_WIDGET(self->address_host))))) {
+        return FALSE;
+    }
+
+    auto try_clear_search_entry = [focus](GtkEntry* entry) -> gboolean {
+        if (!entry) return FALSE;
+        GtkWidget* ew = GTK_WIDGET(entry);
+        if (focus == ew || gtk_widget_is_ancestor(focus, ew)) {
+            const char* text = gtk_editable_get_text(GTK_EDITABLE(entry));
+            if (text && text[0] != '\0') {
+                gtk_editable_set_text(GTK_EDITABLE(entry), "");
+                return TRUE;
+            }
+        }
+        return FALSE;
+    };
+
+    if (try_clear_search_entry(self->bookmarks_entry) ||
+        try_clear_search_entry(self->reading_list_entry)) {
+        return TRUE;
+    }
+
+    sidebar_focus_active_webview(self);
+    return TRUE;
+}
+
+static OrionTabAnimBox*
+find_focused_tab_anim_box(GtkWidget* list_widget, GtkWidget* focus)
+{
+    if (focus && (focus == list_widget || gtk_widget_is_ancestor(focus, list_widget))) {
+        if (ORION_IS_TAB_ANIM_BOX(focus)) {
+            return ORION_TAB_ANIM_BOX(focus);
+        }
+        if (GtkWidget* ancestor = gtk_widget_get_ancestor(focus, ORION_TYPE_TAB_ANIM_BOX)) {
+            return ORION_TAB_ANIM_BOX(ancestor);
+        }
+        for (GtkWidget* ch = gtk_widget_get_first_child(focus); ch != nullptr; ch = gtk_widget_get_next_sibling(ch)) {
+            if (ORION_IS_TAB_ANIM_BOX(ch)) {
+                return ORION_TAB_ANIM_BOX(ch);
+            }
+        }
+    }
+
+    GtkSelectionModel* model = nullptr;
+    if (GTK_IS_LIST_VIEW(list_widget)) {
+        model = gtk_list_view_get_model(GTK_LIST_VIEW(list_widget));
+    } else if (GTK_IS_GRID_VIEW(list_widget)) {
+        model = gtk_grid_view_get_model(GTK_GRID_VIEW(list_widget));
+    }
+    if (!model) return nullptr;
+
+    GtkBitset* sel = gtk_selection_model_get_selection(model);
+    defer([sel]{ gtk_bitset_unref(sel); });
+    if (!gtk_bitset_get_size(sel)) return nullptr;
+    guint pos = gtk_bitset_get_nth(sel, 0);
+    gpointer item = g_list_model_get_item(G_LIST_MODEL(model), pos);
+    if (!item) return nullptr;
+    defer([item]{ g_object_unref(item); });
+    if (!ADW_IS_TAB_PAGE(item)) return nullptr;
+    AdwTabPage* target_page = ADW_TAB_PAGE(item);
+
+    for (GtkWidget* row_holder = gtk_widget_get_first_child(list_widget);
+         row_holder != nullptr;
+         row_holder = gtk_widget_get_next_sibling(row_holder)) {
+        GtkWidget* ch = gtk_widget_get_first_child(row_holder);
+        if (ch && ORION_IS_TAB_ANIM_BOX(ch) &&
+            orion_tab_anim_box_get_page(ORION_TAB_ANIM_BOX(ch)) == target_page) {
+            return ORION_TAB_ANIM_BOX(ch);
+        }
+    }
+    return nullptr;
+}
+
+static gboolean
+on_sidebar_tab_list_key_pressed(
+    GtkEventControllerKey* controller,
+    guint keyval,
+    guint /*keycode*/,
+    GdkModifierType state,
+    gpointer user_data)
+{
+    const bool is_context_key =
+        (keyval == GDK_KEY_Menu) ||
+        (keyval == GDK_KEY_F10 && (state & GDK_SHIFT_MASK) != 0);
+    if (!is_context_key) {
+        return FALSE;
+    }
+
+    Sidebar* self = APP_SIDEBAR(user_data);
+    MainWindow* win = orion::gtk::get_root_main_window(GTK_WIDGET(self));
+    if (!win) return FALSE;
+
+    GtkWidget* list_widget = gtk_event_controller_get_widget(GTK_EVENT_CONTROLLER(controller));
+    GtkWidget* focus = gtk_window_get_focus(GTK_WINDOW(win));
+    OrionTabAnimBox* anim_box = find_focused_tab_anim_box(list_widget, focus);
+    if (!anim_box) return FALSE;
+
+    AdwTabPage* page = orion_tab_anim_box_get_page(anim_box);
+    GtkWidget* row = orion_tab_anim_box_unwrap(GTK_WIDGET(anim_box));
+    if (!page || !row) return FALSE;
+
+    GtkWidget* popover = gtk_widget_get_last_child(row);
+    if (!popover || !GTK_IS_POPOVER_MENU(popover)) return FALSE;
+
+    GtkWidget* page_child = adw_tab_page_get_child(page);
+    if (!page_child || !ORION_IS_WEBVIEW_TAB_CONTAINER(page_child)) return FALSE;
+    orion::TabId tab_id = orion_webview_tab_container_get_id(ORION_WEBVIEW_TAB_CONTAINER(page_child));
+
+    const int w = gtk_widget_get_width(row);
+    const int h = gtk_widget_get_height(row);
+    GdkRectangle rect = {.x = std::max(1, w / 2), .y = std::max(1, h / 2), .width = 1, .height = 1};
+
+    orion::GetOtherTabIdsQuery other_tab_ids_query{};
+    other_tab_ids_query.exclude_tab_id = tab_id;
+
+    orion::gtk::WeakRefWrapper win_weak(win);
+    orion::gtk::WeakRefWrapper tab_page_weak(page);
+    orion::gtk::WeakRefWrapper popover_weak(popover);
+
+    global_core_api->get_other_tab_ids(other_tab_ids_query,
+        [win_weak, tab_page_weak, popover_weak, rect](orion::GetOtherTabIdsReply reply) {
+            VERIFY_LOG(reply.err);
+            auto win_strong = win_weak.lock();
+            if (!win_strong) return;
+            MainWindow* w_ptr = MAIN_WINDOW(win_strong.get());
+
+            auto tab_page_strong = tab_page_weak.lock();
+            if (!tab_page_strong) return;
+            AdwTabPage* tab_page = ADW_TAB_PAGE(tab_page_strong.get());
+
+            OrionWebviewTabView* orion_tv = main_window_get_webview_tab_view(w_ptr);
+            if (!orion_tv) return;
+            AdwTabView* tab_view = orion_webview_tab_view_get_actual_view(orion_tv);
+            if (!tab_view) return;
+
+            GMenu* menu = g_menu_new();
+            orion::gtk::fill_tab_context_menu(
+                menu, w_ptr, tab_view, tab_page, reply,
+                orion::gtk::CreateTabContextMenuType::sidebar,
+                [popover_weak, rect, menu](orion::Error err) {
+                    defer([menu]{ g_object_unref(menu); });
+                    VERIFY_LOG(err);
+
+                    auto popover_strong = popover_weak.lock();
+                    if (!popover_strong) return;
+                    GtkWidget* pop = GTK_WIDGET(popover_strong.get());
+                    gtk_popover_set_pointing_to(GTK_POPOVER(pop), &rect);
+                    gtk_popover_set_has_arrow(GTK_POPOVER(pop), FALSE);
+                    gtk_popover_menu_set_menu_model(GTK_POPOVER_MENU(pop), G_MENU_MODEL(menu));
+                    gtk_popover_popup(GTK_POPOVER(pop));
+                });
+        });
+
+    return TRUE;
+}
+
+static void
+sync_tab_close_button_visibility(GtkWidget* close_btn)
+{
+    if (!close_btn) return;
+    GtkWidget* row_box = gtk_widget_get_parent(close_btn);
+    GtkWidget* anim_box = row_box ? gtk_widget_get_parent(row_box) : nullptr;
+    GtkWidget* row_item = anim_box ? gtk_widget_get_parent(anim_box) : nullptr;
+    if (!row_item) return;
+
+    const GtkStateFlags flags = gtk_widget_get_state_flags(row_item);
+    const bool is_hovered = (flags & GTK_STATE_FLAG_PRELIGHT) != 0;
+    const bool is_selected = (flags & GTK_STATE_FLAG_SELECTED) != 0;
+
+    GtkWidget* sidebar_widget = gtk_widget_get_ancestor(close_btn, APP_SIDEBAR_TYPE);
+    const bool is_sidebar_layout =
+        sidebar_widget && sidebar_get_sidebar_layout(APP_SIDEBAR(sidebar_widget));
+
+    const gboolean show = is_hovered || (is_sidebar_layout && is_selected);
+    if (gtk_widget_get_visible(close_btn) != show) {
+        gtk_widget_set_visible(close_btn, show);
+    }
+}
+
+static void
+on_tab_row_state_flags_changed_for_close_btn(
+    GtkWidget* /*row_item*/,
+    GtkStateFlags /*previous_flags*/,
+    gpointer user_data)
+{
+    sync_tab_close_button_visibility(GTK_WIDGET(user_data));
+}
+
+static void
+on_tab_close_button_notify_root(GtkWidget* button, GParamSpec* /*pspec*/, gpointer /*user_data*/)
+{
+    if (!gtk_widget_get_root(button)) {
+        return;
+    }
+    GtkWidget* row_box = gtk_widget_get_parent(button);
+    GtkWidget* anim_box = row_box ? gtk_widget_get_parent(row_box) : nullptr;
+    GtkWidget* row_item = anim_box ? gtk_widget_get_parent(anim_box) : nullptr;
+    if (!row_item) {
+        return;
+    }
+
+    g_signal_handlers_disconnect_by_func(
+        row_item,
+        reinterpret_cast<gpointer>(on_tab_row_state_flags_changed_for_close_btn),
+        button);
+    g_signal_connect_object(
+        row_item,
+        "state-flags-changed",
+        G_CALLBACK(on_tab_row_state_flags_changed_for_close_btn),
+        button,
+        G_CONNECT_DEFAULT);
+    sync_tab_close_button_visibility(button);
+}
+
+static void
+sidebar_sync_all_tab_close_buttons(Sidebar* self)
+{
+    if (!self || !self->tabs_list_view) return;
+    for (GtkWidget* row_holder = gtk_widget_get_first_child(GTK_WIDGET(self->tabs_list_view));
+         row_holder != nullptr;
+         row_holder = gtk_widget_get_next_sibling(row_holder))
+    {
+        GtkWidget* anim_box = gtk_widget_get_first_child(row_holder);
+        GtkWidget* row_box = anim_box ? orion_tab_anim_box_unwrap(anim_box) : nullptr;
+        if (!row_box) continue;
+        for (GtkWidget* ch = gtk_widget_get_first_child(row_box);
+             ch != nullptr;
+             ch = gtk_widget_get_next_sibling(ch))
+        {
+            if (GTK_IS_BUTTON(ch) && gtk_widget_has_css_class(ch, "show-on-hover")) {
+                sync_tab_close_button_visibility(ch);
+                break;
+            }
+        }
+    }
+}
+
+static void
+on_sidebar_context_popover_show(GtkPopover* popover, gpointer /*user_data*/)
+{
+    orion::gtk::clamp_popover_to_window(popover, nullptr, 0, 8);
+}
+
+static void
+on_sidebar_pinned_preview_show(GtkPopover* popover, gpointer /*user_data*/)
+{
+    orion::gtk::clamp_popover_to_window(popover, nullptr, 8, 10);
+}
+
+static void
+on_menu_button_notify_popover(GtkMenuButton* menu_button, GParamSpec* /*pspec*/, gpointer /*user_data*/)
+{
+    if (GtkPopover* popover = gtk_menu_button_get_popover(menu_button)) {
+        orion::gtk::install_popover_window_clamp(popover, 4, 10);
+    }
+}
+
+static gboolean
+on_sidebar_apply_narrow_class_idle(gpointer user_data)
+{
+    Sidebar* self = APP_SIDEBAR(user_data);
+    self->cpp_wrapper.narrow_class_idle_id = 0;
+    if (self->cpp_wrapper.is_narrow == self->cpp_wrapper.pending_narrow) {
+        return G_SOURCE_REMOVE;
+    }
+    self->cpp_wrapper.is_narrow = self->cpp_wrapper.pending_narrow;
+    if (self->cpp_wrapper.is_narrow) {
+        gtk_widget_add_css_class(GTK_WIDGET(self), "orion-sidebar-narrow");
+    } else {
+        gtk_widget_remove_css_class(GTK_WIDGET(self), "orion-sidebar-narrow");
+    }
+    return G_SOURCE_REMOVE;
+}
+
+static void
+sidebar_size_allocate(GtkWidget* widget, int width, int height, int baseline)
+{
+    GTK_WIDGET_CLASS(sidebar_parent_class)->size_allocate(widget, width, height, baseline);
+    Sidebar* self = APP_SIDEBAR(widget);
+    const bool want_narrow = (width > 0 && width <= kSidebarNarrowThresholdPx);
+    self->cpp_wrapper.pending_narrow = want_narrow;
+    if (want_narrow != self->cpp_wrapper.is_narrow && self->cpp_wrapper.narrow_class_idle_id == 0) {
+        self->cpp_wrapper.narrow_class_idle_id = g_idle_add(on_sidebar_apply_narrow_class_idle, self);
+    }
+}
+
+static void
 sidebar_init(Sidebar* self)
 {
     std::construct_at(&self->cpp_wrapper);
@@ -1816,8 +2183,40 @@ sidebar_init(Sidebar* self)
 
     g_signal_connect(self->tabs_list_view, "map", G_CALLBACK(sidebar_tabs_list_view_map), NULL);
 
+    // Escape in sidebar clears active search entry or returns focus to the displayed WebView.
+    GtkEventController* sidebar_key_ctrl = gtk_event_controller_key_new();
+    gtk_event_controller_set_propagation_phase(sidebar_key_ctrl, GTK_PHASE_CAPTURE);
+    g_signal_connect(sidebar_key_ctrl, "key-pressed", G_CALLBACK(on_sidebar_key_pressed), self);
+    gtk_widget_add_controller(GTK_WIDGET(self), sidebar_key_ctrl);
+
+    // Shift+F10 / Menu key opens the context menu for the focused sidebar tab.
+    if (self->tabs_list_view) {
+        GtkEventController* tabs_key_ctrl = gtk_event_controller_key_new();
+        g_signal_connect(tabs_key_ctrl, "key-pressed", G_CALLBACK(on_sidebar_tab_list_key_pressed), self);
+        gtk_widget_add_controller(GTK_WIDGET(self->tabs_list_view), tabs_key_ctrl);
+    }
+    if (self->pinned_tabs_grid_view) {
+        GtkEventController* pinned_key_ctrl = gtk_event_controller_key_new();
+        g_signal_connect(pinned_key_ctrl, "key-pressed", G_CALLBACK(on_sidebar_tab_list_key_pressed), self);
+        gtk_widget_add_controller(GTK_WIDGET(self->pinned_tabs_grid_view), pinned_key_ctrl);
+    }
 
     setup_context_menus(self);
+
+    if (self->sidebar_menu_button) {
+        on_menu_button_notify_popover(self->sidebar_menu_button, nullptr, nullptr);
+        g_signal_connect(self->sidebar_menu_button, "notify::popover", G_CALLBACK(on_menu_button_notify_popover), nullptr);
+    }
+    if (self->current_window_menu_button) {
+        on_menu_button_notify_popover(self->current_window_menu_button, nullptr, nullptr);
+        g_signal_connect(self->current_window_menu_button, "notify::popover", G_CALLBACK(on_menu_button_notify_popover), nullptr);
+    }
+    if (self->tabs_list_view_popover_menu) {
+        orion::gtk::install_popover_window_clamp(GTK_POPOVER(self->tabs_list_view_popover_menu), 0, 8);
+    }
+    if (self->new_tab_button_popover_menu) {
+        orion::gtk::install_popover_window_clamp(GTK_POPOVER(self->new_tab_button_popover_menu), 0, 8);
+    }
 }
 
 static float
@@ -1914,6 +2313,7 @@ sidebar_class_init(SidebarClass* klass)
     G_OBJECT_CLASS(klass)->finalize = sidebar_finalize;
     GtkWidgetClass* widget_class = GTK_WIDGET_CLASS(klass);
     widget_class->root = sidebar_root;
+    widget_class->size_allocate = sidebar_size_allocate;
     gtk_widget_class_set_template_from_resource(widget_class, GRESOURCE_PREFIX "/src/window/main_window/sidebar/sidebar.ui");
     gtk_widget_class_bind_template_callback(widget_class, on_sidebar_button_clicked);
     gtk_widget_class_bind_template_child(widget_class, Sidebar, tabs_label);
@@ -1975,6 +2375,9 @@ sidebar_class_init(SidebarClass* klass)
     gtk_widget_class_bind_template_callback(widget_class, get_tab_icon_visible);
     gtk_widget_class_bind_template_callback(widget_class, on_tabs_menu_button_clicked);
     gtk_widget_class_bind_template_callback(widget_class, on_close_page_button_clicked);
+    gtk_widget_class_bind_template_callback(widget_class, on_tab_close_button_notify_root);
+    gtk_widget_class_bind_template_callback(widget_class, on_sidebar_context_popover_show);
+    gtk_widget_class_bind_template_callback(widget_class, on_sidebar_pinned_preview_show);
     gtk_widget_class_bind_template_callback(widget_class, is_audio_indicator_visible);
     gtk_widget_class_bind_template_callback(widget_class, audio_indicator_icon_name);
     gtk_widget_class_bind_template_callback(widget_class, audio_indicator_tooltip);

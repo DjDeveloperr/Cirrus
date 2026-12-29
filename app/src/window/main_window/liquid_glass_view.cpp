@@ -990,11 +990,12 @@ orion_liquid_glass_view_snapshot(GtkWidget* widget, GtkSnapshot* snapshot)
             return true;
         }
         if (GTK_IS_REVEALER(child) && g_strcmp0(gtk_widget_get_name(child), "zoom-hud-revealer") == 0) {
-            if (!gtk_revealer_get_reveal_child(GTK_REVEALER(child))) {
+            GtkRevealer* rev = GTK_REVEALER(child);
+            if (!gtk_revealer_get_reveal_child(rev) && !gtk_revealer_get_child_revealed(rev)) {
                 return false;
             }
-            GtkWidget* inner = gtk_revealer_get_child(GTK_REVEALER(child));
-            if (!inner || !gtk_widget_get_visible(inner)) return false;
+            GtkWidget* inner = gtk_revealer_get_child(rev);
+            if (!inner || !gtk_widget_get_visible(inner) || !gtk_widget_get_mapped(inner)) return false;
             float op = static_cast<float>(gtk_widget_get_opacity(child) * gtk_widget_get_opacity(inner));
             if (op <= 0.005f) return false;
             out_card_widget = inner;
@@ -1135,6 +1136,61 @@ orion_liquid_glass_view_snapshot(GtkWidget* widget, GtkSnapshot* snapshot)
                 const bool apply_tx = have_bounds && std::abs(pill_tx) > 0.05f;
                 const bool apply_scale = have_bounds && std::abs(card_scale - 1.0f) > 0.003f;
 
+                GskRenderNode* child_node = nullptr;
+                if (is_glass_pill && GTK_IS_REVEALER(ch)) {
+                    GtkSnapshot* ch_snap = gtk_snapshot_new();
+                    gtk_widget_snapshot_child(GTK_WIDGET(content_overlay), ch, ch_snap);
+                    child_node = gtk_snapshot_free_to_node(ch_snap);
+                    if (!child_node) {
+                        continue;
+                    }
+                    // Extract GtkRevealer's exact internal crossfade opacity from its GskOpacityNode
+                    // so the frosted glass backdrop fades in and out in 1:1 lockstep with the HUD label.
+                    float rev_op = 1.0f;
+                    const GskRenderNode* cur = child_node;
+                    for (int depth = 0; cur != nullptr && depth < 8; ++depth) {
+                        const GskRenderNodeType type = gsk_render_node_get_node_type(cur);
+                        if (type == GSK_OPACITY_NODE) {
+                            rev_op *= gsk_opacity_node_get_opacity(cur);
+                            cur = gsk_opacity_node_get_child(cur);
+                        } else if (type == GSK_TRANSFORM_NODE) {
+                            cur = gsk_transform_node_get_child(cur);
+                        } else if (type == GSK_CLIP_NODE) {
+                            cur = gsk_clip_node_get_child(cur);
+                        } else if (type == GSK_DEBUG_NODE) {
+                            cur = gsk_debug_node_get_child(cur);
+                        } else if (type == GSK_CONTAINER_NODE && gsk_container_node_get_n_children(cur) == 1u) {
+                            cur = gsk_container_node_get_child(cur, 0);
+                        } else {
+                            break;
+                        }
+                    }
+                    card_op = std::clamp(rev_op, 0.0f, 1.0f);
+                    if (card_op <= 0.005f) {
+                        gsk_render_node_unref(child_node);
+                        continue;
+                    }
+                }
+
+                // Sample backdrop_node in un-transformed view coordinates using the pill's
+                // exact screen-space drawn_rect so refracted webpage pixels stay aligned 1:1.
+                if (!high_contrast && backdrop_node && have_bounds) {
+                    const float eff_tx = apply_tx ? pill_tx : 0.0f;
+                    const float eff_scale = apply_scale ? card_scale : 1.0f;
+                    const float cx = pill_rect.origin.x + pill_rect.size.width * 0.5f;
+                    const float cy = pill_rect.origin.y + pill_rect.size.height * 0.5f;
+                    const float drawn_w = pill_rect.size.width * eff_scale;
+                    const float drawn_h = pill_rect.size.height * eff_scale;
+                    const graphene_rect_t drawn_rect = GRAPHENE_RECT_INIT(
+                        cx + eff_tx - drawn_w * 0.5f,
+                        cy - drawn_h * 0.5f,
+                        drawn_w,
+                        drawn_h);
+                    const float radius = std::min(pill_rect.size.width, pill_rect.size.height) * 0.5f;
+                    append_liquid_glass_pill(
+                        snapshot, backdrop_node, w, h, &drawn_rect, radius * eff_scale, card_op, dark);
+                }
+
                 if (apply_tx || apply_scale) {
                     gtk_snapshot_save(snapshot);
                     if (apply_tx) {
@@ -1152,15 +1208,14 @@ orion_liquid_glass_view_snapshot(GtkWidget* widget, GtkSnapshot* snapshot)
                     }
                 }
 
-                if (!high_contrast && backdrop_node && have_bounds) {
-                    const float radius = std::min(pill_rect.size.width, pill_rect.size.height) * 0.5f;
-                    append_liquid_glass_pill(
-                        snapshot, backdrop_node, w, h, &pill_rect, radius, card_op, dark);
-                }
-
                 gtk_snapshot_save(snapshot);
                 gtk_snapshot_translate(snapshot, &overlay_origin);
-                gtk_widget_snapshot_child(GTK_WIDGET(content_overlay), ch, snapshot);
+                if (child_node) {
+                    gtk_snapshot_append_node(snapshot, child_node);
+                    gsk_render_node_unref(child_node);
+                } else {
+                    gtk_widget_snapshot_child(GTK_WIDGET(content_overlay), ch, snapshot);
+                }
                 gtk_snapshot_restore(snapshot);
 
                 if (apply_tx || apply_scale) {
@@ -1982,6 +2037,9 @@ struct _OrionWallpaperGlass {
     gulong window_active_handler_id;
     GWeakRef watched_toplevel_ref;
     gulong toplevel_state_handler_id;
+    gulong surface_width_handler_id;
+    gulong surface_height_handler_id;
+    guint resize_resync_idle_id;
 };
 
 enum {
@@ -2429,12 +2487,56 @@ sync_content_refresh_timer(OrionWallpaperGlass* self)
     }
 }
 
+gboolean
+on_wallpaper_glass_resize_resync_idle(gpointer user_data)
+{
+    OrionWallpaperGlass* self = ORION_WALLPAPER_GLASS(user_data);
+    self->resize_resync_idle_id = 0;
+    GtkWidget* widget = GTK_WIDGET(self);
+    if (!gtk_widget_get_mapped(widget)) {
+        return G_SOURCE_REMOVE;
+    }
+    self->last_shm_check_us = g_get_monotonic_time();
+    sync_compositor_glass_state(self, false);
+    if (self->material == ORION_SIDEBAR_MATERIAL_CONTENT_GLASS) {
+        self->content_reflection_dirty = TRUE;
+    }
+    gtk_widget_queue_draw(widget);
+    return G_SOURCE_REMOVE;
+}
+
+void
+on_wallpaper_glass_surface_resized(GObject* /*obj*/, GParamSpec* /*pspec*/, gpointer user_data)
+{
+    OrionWallpaperGlass* self = ORION_WALLPAPER_GLASS(user_data);
+    GtkWidget* widget = GTK_WIDGET(self);
+    if (!gtk_widget_get_mapped(widget)) {
+        return;
+    }
+    self->last_shm_check_us = g_get_monotonic_time();
+    sync_compositor_glass_state(self, false);
+    if (self->resize_resync_idle_id == 0) {
+        self->resize_resync_idle_id = g_idle_add(on_wallpaper_glass_resize_resync_idle, self);
+    }
+}
+
 void
 on_wallpaper_glass_window_state_changed(GObject* /*obj*/, GParamSpec* /*pspec*/, gpointer user_data)
 {
     OrionWallpaperGlass* self = ORION_WALLPAPER_GLASS(user_data);
-    if (gtk_widget_get_mapped(GTK_WIDGET(self))) {
-        maybe_refresh_compositor_glass_shm(self, false);
+    GtkWidget* widget = GTK_WIDGET(self);
+    if (gtk_widget_get_mapped(widget)) {
+        bool force_refresh = false;
+        if (GtkRoot* root = gtk_widget_get_root(widget)) {
+            GtkWidget* root_widget = GTK_WIDGET(root);
+            const float win_w = static_cast<float>(gtk_widget_get_width(root_widget));
+            const float win_h = static_cast<float>(gtk_widget_get_height(root_widget));
+            if (std::abs(win_w - self->last_synced_win_w) > 0.5f ||
+                std::abs(win_h - self->last_synced_win_h) > 0.5f) {
+                force_refresh = true;
+            }
+        }
+        maybe_refresh_compositor_glass_shm(self, force_refresh);
     }
     sync_content_refresh_timer(self);
 }
@@ -2451,14 +2553,27 @@ disconnect_window_watchers(OrionWallpaperGlass* self)
     self->window_active_handler_id = 0;
     g_weak_ref_set(&self->watched_window_ref, nullptr);
 
-    if (auto* tl = static_cast<GdkToplevel*>(g_weak_ref_get(&self->watched_toplevel_ref))) {
+    if (auto* surface = static_cast<GdkSurface*>(g_weak_ref_get(&self->watched_toplevel_ref))) {
         if (self->toplevel_state_handler_id != 0) {
-            g_signal_handler_disconnect(tl, self->toplevel_state_handler_id);
+            g_signal_handler_disconnect(surface, self->toplevel_state_handler_id);
         }
-        g_object_unref(tl);
+        if (self->surface_width_handler_id != 0) {
+            g_signal_handler_disconnect(surface, self->surface_width_handler_id);
+        }
+        if (self->surface_height_handler_id != 0) {
+            g_signal_handler_disconnect(surface, self->surface_height_handler_id);
+        }
+        g_object_unref(surface);
     }
     self->toplevel_state_handler_id = 0;
+    self->surface_width_handler_id = 0;
+    self->surface_height_handler_id = 0;
     g_weak_ref_set(&self->watched_toplevel_ref, nullptr);
+
+    if (self->resize_resync_idle_id != 0) {
+        g_source_remove(self->resize_resync_idle_id);
+        self->resize_resync_idle_id = 0;
+    }
 }
 
 void
@@ -2474,10 +2589,16 @@ connect_window_watchers(OrionWallpaperGlass* self)
     }
     GtkNative* native = gtk_widget_get_native(widget);
     GdkSurface* surface = native ? gtk_native_get_surface(native) : nullptr;
-    if (surface && GDK_IS_TOPLEVEL(surface)) {
+    if (surface) {
         g_weak_ref_set(&self->watched_toplevel_ref, surface);
-        self->toplevel_state_handler_id = g_signal_connect(
-            surface, "notify::state", G_CALLBACK(on_wallpaper_glass_window_state_changed), self);
+        if (GDK_IS_TOPLEVEL(surface)) {
+            self->toplevel_state_handler_id = g_signal_connect(
+                surface, "notify::state", G_CALLBACK(on_wallpaper_glass_window_state_changed), self);
+        }
+        self->surface_width_handler_id = g_signal_connect(
+            surface, "notify::width", G_CALLBACK(on_wallpaper_glass_surface_resized), self);
+        self->surface_height_handler_id = g_signal_connect(
+            surface, "notify::height", G_CALLBACK(on_wallpaper_glass_surface_resized), self);
     }
 }
 
@@ -2610,7 +2731,22 @@ orion_wallpaper_glass_size_allocate(GtkWidget* widget, int width, int height, in
         GtkAllocation alloc = {0, 0, width, height};
         gtk_widget_size_allocate(self->child, &alloc, baseline);
     }
+    const float prev_win_w = self->last_synced_win_w;
+    const float prev_win_h = self->last_synced_win_h;
+    const float prev_vis_x = self->last_synced_vis_x;
+    const float prev_vis_y = self->last_synced_vis_y;
+    const float prev_vis_w = self->last_synced_vis_w;
+    const float prev_vis_h = self->last_synced_vis_h;
     sync_compositor_glass_state(self, false);
+    if (self->compositor_glass_active &&
+        (std::abs(self->last_synced_win_w - prev_win_w) > 0.5f ||
+         std::abs(self->last_synced_win_h - prev_win_h) > 0.5f ||
+         std::abs(self->last_synced_vis_x - prev_vis_x) > 0.5f ||
+         std::abs(self->last_synced_vis_y - prev_vis_y) > 0.5f ||
+         std::abs(self->last_synced_vis_w - prev_vis_w) > 0.5f ||
+         std::abs(self->last_synced_vis_h - prev_vis_h) > 0.5f)) {
+        gtk_widget_queue_draw(widget);
+    }
 }
 
 static void
@@ -2928,6 +3064,10 @@ orion_wallpaper_glass_dispose(GObject* object)
         g_source_remove(self->reload_timeout_id);
         self->reload_timeout_id = 0;
     }
+    if (self->resize_resync_idle_id) {
+        g_source_remove(self->resize_resync_idle_id);
+        self->resize_resync_idle_id = 0;
+    }
     if (self->content_refresh_id) {
         g_source_remove(self->content_refresh_id);
         self->content_refresh_id = 0;
@@ -3026,12 +3166,29 @@ orion_wallpaper_glass_init(OrionWallpaperGlass* self)
     self->window_active_handler_id = 0;
     g_weak_ref_init(&self->watched_toplevel_ref, nullptr);
     self->toplevel_state_handler_id = 0;
+    self->surface_width_handler_id = 0;
+    self->surface_height_handler_id = 0;
+    self->resize_resync_idle_id = 0;
     self->power_listener_id = cirrus::power::subscribe([self](const cirrus::power::PowerState&) {
         sync_content_refresh_timer(self);
         gtk_widget_queue_draw(GTK_WIDGET(self));
     });
     gtk_widget_set_overflow(GTK_WIDGET(self), GTK_OVERFLOW_HIDDEN);
     setup_wallpaper_monitors(self);
+    if (AdwStyleManager* mgr = adw_style_manager_get_default()) {
+        g_signal_connect_object(
+            mgr,
+            "notify::dark",
+            G_CALLBACK(+[](AdwStyleManager*, GParamSpec*, gpointer user_data) {
+                OrionWallpaperGlass* glass = ORION_WALLPAPER_GLASS(user_data);
+                if (glass->compositor_glass_active) {
+                    sync_compositor_glass_state(glass, false);
+                }
+                gtk_widget_queue_draw(GTK_WIDGET(glass));
+            }),
+            self,
+            G_CONNECT_DEFAULT);
+    }
 }
 
 OrionWallpaperGlass*

@@ -147,6 +147,7 @@ add_executable(${APPLICATION_COMMAND}
   src/window/columnview/extensions_listview.cpp
   src/window/main_window/main_window.cpp
   src/window/main_window/command_bar.cpp
+  src/window/main_window/shortcuts_dialog.cpp
   src/window/main_window/trackpad_gestures.cpp
   src/window/main_window/orion_window_iface.cpp
   src/window/main_window/header/header_bar.cpp
@@ -968,4 +969,24 @@ if(DEW_BUILD_TESTS)
         -fno-exceptions
     )
     add_test(NAME cirrus_activity_monitor_tests COMMAND cirrus_activity_monitor_tests)
+
+    add_executable(cirrus_keyboard_shortcuts_tests
+        tests/keyboard_shortcuts_tests.cpp
+        src/accel/accel.cpp
+    )
+    target_include_directories(cirrus_keyboard_shortcuts_tests PRIVATE src)
+    target_compile_definitions(cirrus_keyboard_shortcuts_tests PRIVATE
+        CIRRUS_ACCEL_UNIT_TEST=1
+    )
+    set_property(TARGET cirrus_keyboard_shortcuts_tests PROPERTY CXX_STANDARD 20)
+    target_compile_options(cirrus_keyboard_shortcuts_tests PRIVATE
+        -Wall
+        -Wextra
+        -Wpedantic
+        -Werror
+        -Wno-unused-parameter
+        -fno-exceptions
+    )
+    target_link_libraries(cirrus_keyboard_shortcuts_tests PRIVATE PkgConfig::GTK4)
+    add_test(NAME cirrus_keyboard_shortcuts_tests COMMAND cirrus_keyboard_shortcuts_tests)
 endif()

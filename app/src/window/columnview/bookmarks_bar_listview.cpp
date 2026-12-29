@@ -15,6 +15,7 @@
 #include "data_item/bookmarks_columnview_item.h"
 #include "window/main_window/header/bookmarks_bar.h"
 #include "util/click_util.h"
+#include "util/dialog_util.h"
 #include "util/text_util.h"
 #include "util/ref_util.h"
 #include "util/favicon_util.h"
@@ -326,6 +327,7 @@ menu_button_create_popup_func(GtkMenuButton* button, gpointer user_data)
 
     GMenuModel* model = create_folder_menu(data->id, data->bookmarks_bar);
     GtkWidget* popover = gtk_popover_menu_new_from_model_full(model, GTK_POPOVER_MENU_NESTED);
+    orion::gtk::install_popover_window_clamp(GTK_POPOVER(popover), 6, 10);
     gtk_menu_button_set_popover(button, popover);
     g_object_unref(model);
     //g_object_unref(popover);

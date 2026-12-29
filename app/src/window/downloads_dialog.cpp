@@ -5,11 +5,13 @@
 
 #include "app.h"
 #include "cirruskit/cirrus_controls.h"
+#include "cirruskit/cirrus_kit.h"
 #include "columnview/downloads_item_widget.h"
 #include "data_item/downloads_item.h"
 #include "downloads_dialog.h"
 #include "main_window/main_window.h"
 #include "move_downloads_to_trash_dialog.h"
+#include "util/dialog_util.h"
 
 namespace {
     struct CppWrapper {
@@ -24,6 +26,7 @@ struct _DownloadsDialog
     GtkBox* glass_host;
     GtkBox* content_box;
     GtkBox* header_actions_box;
+    GtkScrolledWindow* listview_container;
     GtkListView* downloads_listview;
 
     CirrusGlassCard* glass_card;
@@ -41,6 +44,7 @@ G_DEFINE_TYPE(DownloadsDialog, downloads_dialog, GTK_TYPE_POPOVER)
 enum {
     PROP_0,
     PROP_SHOW_LISTVIEW,
+    PROP_HAS_CLEARABLE,
     N_PROPS,
 };
 
@@ -83,10 +87,13 @@ on_clear_button_clicked(CirrusButton*, DownloadsDialog* self)
                     ids.push_back(downloads_item_get_id(item));
                 }
             }
-            orion::DeleteDownloadsQuery query{
-                .ids = ids,
-            };
-            global_core_api->delete_downloads(query, [](orion::DeleteDownloadsReply reply) { VERIFY_LOG(reply.err); });
+            if (!ids.empty()) {
+                orion::DeleteDownloadsQuery query{
+                    .ids = ids,
+                };
+                global_core_api->delete_downloads(
+                    query, [](orion::DeleteDownloadsReply reply) { VERIFY_LOG(reply.err); });
+            }
         }
     }
 }
@@ -127,7 +134,7 @@ on_move_to_trash_dialog_finished(
                         file, G_PRIORITY_DEFAULT, nullptr, GAsyncReadyCallback(on_file_trash_finish), nullptr);
                 }
             }
-            if (n_items) {
+            if (!downloads.empty()) {
                 orion::DeleteDownloadsQuery query{
                     .ids = downloads,
                 };
@@ -170,6 +177,10 @@ downloads_dialog_bind_to_profile_id(DownloadsDialog* self, orion::ProfileId prof
                 gtk_list_view_set_model(self->downloads_listview, GTK_SELECTION_MODEL(selection));
                 g_object_unref(selection);
                 g_object_notify_by_pspec(G_OBJECT(self), obj_properties[PROP_SHOW_LISTVIEW]);
+                g_object_notify_by_pspec(G_OBJECT(self), obj_properties[PROP_HAS_CLEARABLE]);
+                if (gtk_widget_get_visible(GTK_WIDGET(self))) {
+                    orion::gtk::clamp_popover_to_window(GTK_POPOVER(self), nullptr, 8, 10);
+                }
 
                 orion::gtk::WeakRefWrapper store_weak(store);
                 self->cpp_data.downloads_observer = global_core_api->downloads_change().add_observer(
@@ -220,8 +231,12 @@ downloads_dialog_bind_to_profile_id(DownloadsDialog* self, orion::ProfileId prof
                                 }
                             }
                             if (self_strong) {
-                                g_object_notify_by_pspec(
-                                    G_OBJECT(self_strong.get()), obj_properties[PROP_SHOW_LISTVIEW]);
+                                DownloadsDialog* dialog = DOWNLOADS_DIALOG(self_strong.get());
+                                g_object_notify_by_pspec(G_OBJECT(dialog), obj_properties[PROP_SHOW_LISTVIEW]);
+                                g_object_notify_by_pspec(G_OBJECT(dialog), obj_properties[PROP_HAS_CLEARABLE]);
+                                if (gtk_widget_get_visible(GTK_WIDGET(dialog))) {
+                                    orion::gtk::clamp_popover_to_window(GTK_POPOVER(dialog), nullptr, 8, 10);
+                                }
                             }
                         }
                     });
@@ -237,10 +252,33 @@ downloads_dialog_root(GtkWidget* widget)
 }
 
 static void
+downloads_dialog_queue_chrome_redraw(DownloadsDialog* self)
+{
+    if (!self) return;
+    if (self->glass_card) {
+        gtk_widget_queue_draw(GTK_WIDGET(self->glass_card));
+    }
+    if (self->clear_button) {
+        gtk_widget_queue_draw(GTK_WIDGET(self->clear_button));
+    }
+    if (self->move_to_trash_button) {
+        gtk_widget_queue_draw(GTK_WIDGET(self->move_to_trash_button));
+    }
+}
+
+static void
+on_downloads_style_manager_dark_changed(AdwStyleManager*, GParamSpec*, gpointer user_data)
+{
+    downloads_dialog_queue_chrome_redraw(DOWNLOADS_DIALOG(user_data));
+}
+
+static void
 downloads_dialog_map(GtkWidget* widget)
 {
     GTK_WIDGET_CLASS(downloads_dialog_parent_class)->map(widget);
     DownloadsDialog* self = DOWNLOADS_DIALOG(widget);
+    orion::gtk::clamp_popover_to_window(GTK_POPOVER(self), nullptr, 8, 10);
+    downloads_dialog_queue_chrome_redraw(self);
     if (self->glass_card) {
         cirrus_glass_card_animate_entrance(self->glass_card);
     }
@@ -275,6 +313,27 @@ downloads_dialog_get_property(GObject* object, guint prop_id, GValue* val, GPara
                 GListModel* model = G_LIST_MODEL(gtk_list_view_get_model(self->downloads_listview));
                 if (model) {
                     result = g_list_model_get_n_items(model) > 0;
+                }
+            }
+
+            g_value_set_boolean(val, result ? TRUE : FALSE);
+            break;
+        }
+        case PROP_HAS_CLEARABLE: {
+            bool result = false;
+
+            if (self->downloads_listview) {
+                GListModel* model = G_LIST_MODEL(gtk_list_view_get_model(self->downloads_listview));
+                if (model) {
+                    const uint n_items = g_list_model_get_n_items(model);
+                    for (uint i = 0; i < n_items; ++i) {
+                        DownloadsItem* item = APP_DOWNLOADS_ITEM(g_list_model_get_item(model, i));
+                        defer([item] { g_object_unref(item); });
+                        if (downloads_item_get_operation_state(item) != orion::DownloadOperationState::downloading) {
+                            result = true;
+                            break;
+                        }
+                    }
                 }
             }
 
@@ -333,22 +392,29 @@ downloads_dialog_init(DownloadsDialog* self)
     g_type_ensure(downloads_item_widget_get_type());
     gtk_widget_init_template(GTK_WIDGET(self));
 
+    gtk_widget_set_size_request(GTK_WIDGET(self->content_box), cirruskit::ui_scale_px(368), -1);
+    if (self->listview_container) {
+        gtk_scrolled_window_set_max_content_height(self->listview_container, cirruskit::ui_scale_px(360));
+    }
+
     // Wrap template content_box inside a pure-GPU CirrusGlassCard (CK_CARD_POPOVER)
     g_object_ref(self->content_box);
     gtk_box_remove(self->glass_host, GTK_WIDGET(self->content_box));
     GtkWidget* glass_card = cirrus_glass_card_new(CK_CARD_POPOVER, 16.0f);
+    gtk_widget_set_hexpand(glass_card, TRUE);
+    gtk_widget_set_halign(glass_card, GTK_ALIGN_FILL);
     cirrus_glass_card_set_child(CIRRUS_GLASS_CARD(glass_card), GTK_WIDGET(self->content_box));
     gtk_box_append(self->glass_host, glass_card);
     g_object_unref(self->content_box);
     self->glass_card = CIRRUS_GLASS_CARD(glass_card);
 
-    // Header CirrusButtons: Clear + Trash (bound to show-listview sensitivity)
+    // Header CirrusButtons: Clear + Trash (bound to has-clearable-items sensitivity)
     GtkWidget* clear_btn = cirrus_button_new(_("Clear"), CK_BUTTON_SECONDARY);
     gtk_widget_set_valign(clear_btn, GTK_ALIGN_CENTER);
     g_signal_connect(clear_btn, "clicked", G_CALLBACK(on_clear_button_clicked), self);
     gtk_box_append(self->header_actions_box, clear_btn);
     self->clear_button = CIRRUS_BUTTON(clear_btn);
-    g_object_bind_property(self, "show-listview", clear_btn, "sensitive", G_BINDING_SYNC_CREATE);
+    g_object_bind_property(self, "has-clearable-items", clear_btn, "sensitive", G_BINDING_SYNC_CREATE);
 
     GtkWidget* trash_btn = cirrus_button_new_icon("user-trash-symbolic", CK_BUTTON_ICON_CIRCLE);
     gtk_widget_set_valign(trash_btn, GTK_ALIGN_CENTER);
@@ -356,7 +422,16 @@ downloads_dialog_init(DownloadsDialog* self)
     g_signal_connect(trash_btn, "clicked", G_CALLBACK(on_move_to_trash_button_clicked), self);
     gtk_box_append(self->header_actions_box, trash_btn);
     self->move_to_trash_button = CIRRUS_BUTTON(trash_btn);
-    g_object_bind_property(self, "show-listview", trash_btn, "sensitive", G_BINDING_SYNC_CREATE);
+    g_object_bind_property(self, "has-clearable-items", trash_btn, "sensitive", G_BINDING_SYNC_CREATE);
+
+    if (AdwStyleManager* style_manager = adw_style_manager_get_default()) {
+        g_signal_connect_object(
+            style_manager,
+            "notify::dark",
+            G_CALLBACK(on_downloads_style_manager_dark_changed),
+            self,
+            G_CONNECT_DEFAULT);
+    }
 
     self->move_to_trash_dialog = g_object_ref_sink(move_downloads_to_trash_dialog_new());
     g_signal_connect(self->move_to_trash_dialog, "finished", G_CALLBACK(on_move_to_trash_dialog_finished), self);
@@ -371,14 +446,27 @@ static void
 on_downloads_listview_activate(GtkListView* listview, uint pos, DownloadsDialog* self)
 {
     GListModel* model = G_LIST_MODEL(gtk_list_view_get_model(listview));
+    if (!model) {
+        return;
+    }
     DownloadsItem* item = APP_DOWNLOADS_ITEM(g_list_model_get_item(model, pos));
+    if (!item) {
+        return;
+    }
     defer([item] { g_object_unref(item); });
-    gtk_widget_activate_action(
-        GTK_WIDGET(self),
-        "win.open-download",
-        "x",
-        downloads_item_get_id(item).value);
-    gtk_popover_popdown(GTK_POPOVER(self));
+
+    const auto state = downloads_item_get_operation_state(item);
+    if (state == orion::DownloadOperationState::finished ||
+        state == orion::DownloadOperationState::downloading) {
+        gtk_widget_activate_action(
+            GTK_WIDGET(self),
+            "win.open-download",
+            "x",
+            downloads_item_get_id(item).value);
+        if (state == orion::DownloadOperationState::finished) {
+            gtk_popover_popdown(GTK_POPOVER(self));
+        }
+    }
 }
 
 static void
@@ -396,6 +484,12 @@ downloads_dialog_class_init(DownloadsDialogClass* klass)
         nullptr,
         FALSE,
         GParamFlags(G_PARAM_READABLE | G_PARAM_EXPLICIT_NOTIFY | G_PARAM_STATIC_STRINGS));
+    obj_properties[PROP_HAS_CLEARABLE] = g_param_spec_boolean(
+        "has-clearable-items",
+        nullptr,
+        nullptr,
+        FALSE,
+        GParamFlags(G_PARAM_READABLE | G_PARAM_EXPLICIT_NOTIFY | G_PARAM_STATIC_STRINGS));
     g_object_class_install_properties(object_class, N_PROPS, obj_properties);
 
     GtkWidgetClass* widget_class = GTK_WIDGET_CLASS(klass);
@@ -407,6 +501,7 @@ downloads_dialog_class_init(DownloadsDialogClass* klass)
     gtk_widget_class_bind_template_child(widget_class, DownloadsDialog, glass_host);
     gtk_widget_class_bind_template_child(widget_class, DownloadsDialog, content_box);
     gtk_widget_class_bind_template_child(widget_class, DownloadsDialog, header_actions_box);
+    gtk_widget_class_bind_template_child(widget_class, DownloadsDialog, listview_container);
     gtk_widget_class_bind_template_child(widget_class, DownloadsDialog, downloads_listview);
     gtk_widget_class_bind_template_callback(widget_class, on_context_menu_closed);
     gtk_widget_class_bind_template_callback(widget_class, on_downloads_listview_activate);

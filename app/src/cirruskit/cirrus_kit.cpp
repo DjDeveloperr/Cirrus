@@ -624,8 +624,8 @@ refresh_ui_scale_css_provider()
     const int bar_pad_x = ui_scale_px(10);
     const int sidebar_topbar_h = pill_h + bar_pad_y * 2;
     const int tab_row_h = ui_scale_px(31);
-    const int icon_md = ui_scale_px(15);
-    const int icon_sm = ui_scale_px(13);
+    const int icon_md = ui_scale_px(18);
+    const int icon_sm = ui_scale_px(16);
     const int settings_nav_h = ui_scale_px(30);
     const int settings_row_h = ui_scale_px(42);
     const int settings_hdr_pad_y = ui_scale_px(10);

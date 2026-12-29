@@ -1,5 +1,6 @@
 #include "dialog_util.h"
 #include <algorithm>
+#include <cmath>
 #include <common/src/log.h>
 #include <string>
 #include <common/src/uuid.h>
@@ -314,6 +315,160 @@ move_all_children_from_box_to_box(GtkBox* source, GtkBox* target)
     while ((child = gtk_widget_get_first_child(GTK_WIDGET(source))) != NULL) {
         move_child_from_box_to_box(source, child, target);
     }
+}
+
+void
+clamp_popover_to_window(GtkPopover* popover, GtkWidget* anchor, int y_offset, int edge_margin)
+{
+    if (!popover || !GTK_IS_POPOVER(popover)) {
+        return;
+    }
+
+    GtkWidget* parent = anchor ? anchor : gtk_widget_get_parent(GTK_WIDGET(popover));
+    if (!parent) {
+        return;
+    }
+
+    GtkRoot* root = gtk_widget_get_root(parent);
+    if (!root || !GTK_IS_WIDGET(root)) {
+        return;
+    }
+    GtkWidget* root_widget = GTK_WIDGET(root);
+    if (GtkWindow* enclosing_win = GTK_IS_WINDOW(parent) ? GTK_WINDOW(parent) : get_parent_window(parent)) {
+        graphene_point_t test_zero = GRAPHENE_POINT_INIT(0.0f, 0.0f);
+        graphene_point_t test_out{};
+        if (gtk_widget_compute_point(parent, GTK_WIDGET(enclosing_win), &test_zero, &test_out)) {
+            root_widget = GTK_WIDGET(enclosing_win);
+        }
+    }
+    const double win_w = static_cast<double>(gtk_widget_get_width(root_widget));
+    if (win_w <= 0.0) {
+        return;
+    }
+
+    // Measure popover's natural width. Note: gtk_widget_measure() on an invisible GtkPopover
+    // returns 0 in GTK4, so fall back to measuring its child (plus popover chrome padding)
+    // when called prior to gtk_popover_popup().
+    int min_w = 0;
+    int nat_w = 0;
+    if (gtk_widget_get_visible(GTK_WIDGET(popover))) {
+        gtk_widget_measure(GTK_WIDGET(popover), GTK_ORIENTATION_HORIZONTAL, -1, &min_w, &nat_w, nullptr, nullptr);
+    }
+    double pop_w = static_cast<double>(std::max(min_w, nat_w));
+    if (pop_w <= 0.0) {
+        if (GtkWidget* child = gtk_popover_get_child(popover)) {
+            int cmin = 0;
+            int cnat = 0;
+            gtk_widget_measure(child, GTK_ORIENTATION_HORIZONTAL, -1, &cmin, &cnat, nullptr, nullptr);
+            if (std::max(cmin, cnat) > 0) {
+                // Account for popover contents padding/border when popover itself isn't realized yet.
+                pop_w = static_cast<double>(std::max(cmin, cnat)) + 24.0;
+            }
+        }
+    }
+    if (pop_w <= 0.0) {
+        int req_w = -1;
+        gtk_widget_get_size_request(GTK_WIDGET(popover), &req_w, nullptr);
+        if (req_w > 0) {
+            pop_w = static_cast<double>(req_w);
+        }
+    }
+    if (pop_w <= 0.0) {
+        pop_w = static_cast<double>(gtk_widget_get_width(GTK_WIDGET(popover)));
+    }
+    if (pop_w <= 0.0) {
+        return;
+    }
+
+    const GtkPositionType pos = gtk_popover_get_position(popover);
+    if (pos != GTK_POS_BOTTOM && pos != GTK_POS_TOP) {
+        return;
+    }
+
+    // Determine anchor rect in root window coordinates.
+    double anchor_left = 0.0;
+    double anchor_right = 0.0;
+    double anchor_center_x = 0.0;
+    GdkRectangle pt{};
+    if (gtk_popover_get_pointing_to(popover, &pt)) {
+        graphene_point_t p0 = GRAPHENE_POINT_INIT(static_cast<float>(pt.x), static_cast<float>(pt.y));
+        graphene_point_t p1 = GRAPHENE_POINT_INIT(static_cast<float>(pt.x + pt.width), static_cast<float>(pt.y + pt.height));
+        graphene_point_t r0{}, r1{};
+        if (!gtk_widget_compute_point(parent, root_widget, &p0, &r0) ||
+            !gtk_widget_compute_point(parent, root_widget, &p1, &r1)) {
+            return;
+        }
+        anchor_left = std::min(static_cast<double>(r0.x), static_cast<double>(r1.x));
+        anchor_right = std::max(static_cast<double>(r0.x), static_cast<double>(r1.x));
+        anchor_center_x = (anchor_left + anchor_right) * 0.5;
+    } else {
+        graphene_rect_t bounds{};
+        if (!gtk_widget_compute_bounds(parent, root_widget, &bounds)) {
+            return;
+        }
+        anchor_left = static_cast<double>(bounds.origin.x);
+        anchor_right = static_cast<double>(bounds.origin.x + bounds.size.width);
+        anchor_center_x = anchor_left + static_cast<double>(bounds.size.width) * 0.5;
+    }
+
+    // Normalize alignment to GTK_ALIGN_CENTER so offset math is completely deterministic
+    // regardless of whether callers previously set GTK_ALIGN_START / GTK_ALIGN_END.
+    gtk_widget_set_halign(GTK_WIDGET(popover), GTK_ALIGN_CENTER);
+
+    const double margin = static_cast<double>(std::max(0, edge_margin));
+    double min_left = margin;
+    double max_left = win_w - margin - pop_w;
+    double desired_left = 0.0;
+    if (max_left < min_left) {
+        // Popover wider than window: center within window.
+        desired_left = (win_w - pop_w) * 0.5;
+    } else {
+        desired_left = std::clamp(anchor_center_x - pop_w * 0.5, min_left, max_left);
+    }
+
+    const double desired_center_x = desired_left + pop_w * 0.5;
+    const int x_offset = static_cast<int>(std::lround(desired_center_x - anchor_center_x));
+    gtk_popover_set_offset(popover, x_offset, y_offset);
+    if (gtk_widget_get_visible(GTK_WIDGET(popover))) {
+        gtk_popover_present(popover);
+    }
+}
+
+namespace {
+
+struct PopoverWindowClampData {
+    int y_offset;
+    int edge_margin;
+};
+
+void
+on_popover_window_clamp_show(GtkWidget* widget, gpointer user_data)
+{
+    auto* cfg = static_cast<PopoverWindowClampData*>(user_data);
+    if (!cfg || !GTK_IS_POPOVER(widget)) {
+        return;
+    }
+    clamp_popover_to_window(GTK_POPOVER(widget), nullptr, cfg->y_offset, cfg->edge_margin);
+}
+
+} // namespace
+
+void
+install_popover_window_clamp(GtkPopover* popover, int y_offset, int edge_margin)
+{
+    if (!popover || !GTK_IS_POPOVER(popover)) {
+        return;
+    }
+    if (g_object_get_data(G_OBJECT(popover), "orion-window-clamp-installed") != nullptr) {
+        return;
+    }
+    auto* cfg = new PopoverWindowClampData{y_offset, edge_margin};
+    g_object_set_data_full(
+        G_OBJECT(popover),
+        "orion-window-clamp-installed",
+        cfg,
+        +[](gpointer p) { delete static_cast<PopoverWindowClampData*>(p); });
+    g_signal_connect(popover, "show", G_CALLBACK(on_popover_window_clamp_show), cfg);
 }
 
 } // namespace orion::gtk

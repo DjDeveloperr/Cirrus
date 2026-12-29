@@ -14,8 +14,8 @@
   --cirrus-bar-pad-x: 10px;
   --cirrus-sidebar-topbar-h: 46px;
   --cirrus-tab-row-h: 31px;
-  --cirrus-icon-md: 16.5px;
-  --cirrus-icon-sm: 14.5px;
+  --cirrus-icon-md: 19.5px;
+  --cirrus-icon-sm: 17px;
   --cirrus-settings-nav-h: 29px;
   --cirrus-settings-row-h: 38px;
   --cirrus-settings-hdr-pad-y: 8px;
@@ -27,6 +27,8 @@
   --cirrus-omnibox-row-h: 32px;
   --cirrus-cmd-input-h: 46px;
   --cirrus-cmd-row-h: 34px;
+  --cirrus-focus-ring: rgba(0, 122, 255, 0.78);
+  --cirrus-focus-halo: rgba(0, 122, 255, 0.24);
   --highlight-outline-color: color(from var(--accent-color) srgb r g b / 0.5);/*rgba(239, 134, 97, 0.7)*/
   /* This should be very similar to default Adwaita's GtkButton not-hovered background color */
   --adw-button-bg-color: color-mix(in srgb,
@@ -524,9 +526,9 @@ dimming {
 }
 
 /* Hide static selected fill while GPU highlight pill smoothly glides to the newly selected tab */
-#tab-bar.orion-tab-switching .tab.selected,
+#tab-bar.orion-tab-switching .unpinned-view .tab.selected,
 #tab-bar.orion-tab-switching .unpinned-view row:selected .tab,
-#main-window.orion-dark #tab-bar.orion-tab-switching .tab.selected,
+#main-window.orion-dark #tab-bar.orion-tab-switching .unpinned-view .tab.selected,
 #main-window.orion-dark #tab-bar.orion-tab-switching .unpinned-view row:selected .tab {
   background-color: transparent;
   box-shadow: none;
@@ -1631,7 +1633,8 @@ dimming {
   opacity: 0;
 }
 
-#sidebar .hover-container:hover .show-on-hover {
+#sidebar .hover-container:hover .show-on-hover,
+#sidebar #tabs-list-view > row:hover .show-on-hover {
   opacity: 1;
 }
 
@@ -1655,8 +1658,8 @@ dimming {
   --cirrus-pill-h: 30px;
   --cirrus-pill-btn: 26px;
   --cirrus-url-inline-btn: 22px;
-  --cirrus-icon-md: 14.5px;
-  --cirrus-icon-sm: 13px;
+  --cirrus-icon-md: 17.5px;
+  --cirrus-icon-sm: 15.5px;
   padding: 5px var(--cirrus-bar-pad-x);
   margin: 0;
   min-height: 0;
@@ -1828,10 +1831,14 @@ dimming {
   --orion-icon-default: #a1a1a8;
   --orion-icon-disabled: #4d4d54;
   --orion-window-tint: #000000;
+  --cirrus-focus-ring: rgba(10, 132, 255, 0.85);
+  --cirrus-focus-halo: rgba(10, 132, 255, 0.30);
 }
 
 /* High contrast: system colours only, no space tint */
 #main-window.orion-hc {
+  --cirrus-focus-ring: var(--accent-color);
+  --cirrus-focus-halo: color-mix(in srgb, var(--accent-color) 35%, transparent);
   --orion-window-base: var(--window-bg-color);
   --orion-chrome-fill: var(--window-bg-color);
   --orion-chrome-fill-hover: var(--accent-bg-color);
@@ -2281,12 +2288,18 @@ list.orion-omnibox-list > row.orion-omnibox-row:selected .orion-omnibox-badge {
   transition: background-color 90ms ease-out, color 90ms ease-out;
 }
 
-#main-window.orion-sidebar-layout #sidebar .navigation-sidebar > row:focus,
-#main-window.orion-sidebar-layout #sidebar .navigation-sidebar > row:focus-visible,
-#main-window.orion-sidebar-layout #sidebar .navigation-sidebar > child:focus,
-#main-window.orion-sidebar-layout #sidebar .navigation-sidebar > child:focus-visible {
+#main-window.orion-sidebar-layout #sidebar .navigation-sidebar > row:focus:not(:focus-visible),
+#main-window.orion-sidebar-layout #sidebar .navigation-sidebar > child:focus:not(:focus-visible) {
   border: none;
   outline: none;
+  box-shadow: none;
+}
+
+#main-window.orion-sidebar-layout #sidebar .navigation-sidebar > row:focus-visible,
+#main-window.orion-sidebar-layout #sidebar .navigation-sidebar > child:focus-visible {
+  border: none;
+  outline: 2px solid var(--cirrus-focus-ring);
+  outline-offset: -2px;
   box-shadow: none;
 }
 
@@ -3729,18 +3742,18 @@ list.orion-omnibox-list > row.orion-omnibox-row:selected .orion-omnibox-badge {
   background-color: var(--orion-row-pressed);
 }
 
-/* 3-Finger Trackpad Morphing Tab Indicator Pill */
+/* Tab-Switch Morphing Indicator Pill — matches row:selected pixel-for-pixel */
 #main-window .orion-tab-morph-indicator {
   border-radius: 9px;
-  background-color: rgba(0, 0, 0, 0.085);
-  border: 1px solid rgba(0, 0, 0, 0.10);
+  background-color: rgba(0, 0, 0, 0.072);
+  border: none;
   box-shadow: none;
 }
 
 #main-window.orion-dark .orion-tab-morph-indicator {
-  background-color: rgba(255, 255, 255, 0.14);
-  border: 1px solid rgba(255, 255, 255, 0.22);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.14), 0 2px 10px rgba(0, 0, 0, 0.30);
+  background-color: rgba(255, 255, 255, 0.11);
+  border: none;
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.08);
 }
 
 /* 3. Bottom-Left Link Hover Pill */
@@ -4605,6 +4618,32 @@ popover.menu > contents .view,
   margin: 0;
 }
 
+/* High-legibility flat frosted surface for nested popovers / context menus
+   opening over another popover (compositor blur does not blur parent popovers). */
+#main-window.orion-compositor-glass:not(.orion-dark) popover popover:not(.cirrus-popover) > contents,
+#main-window.orion-compositor-glass:not(.orion-dark) popover popover.menu:not(.cirrus-popover) > contents,
+#main-window.orion-compositor-glass:not(.orion-dark) popover.orion-nested-menu:not(.cirrus-popover) > contents,
+#main-window.orion-compositor-glass:not(.orion-dark) popover.menu.orion-nested-menu:not(.cirrus-popover) > contents {
+  background-color: rgba(248, 248, 250, 0.96);
+  background-image: none;
+  color: #111115;
+  border: 1px solid rgba(0, 0, 0, 0.12);
+  border-radius: 12px;
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.16), 0 2px 6px rgba(0, 0, 0, 0.08);
+}
+
+#main-window.orion-dark.orion-compositor-glass popover popover:not(.cirrus-popover) > contents,
+#main-window.orion-dark.orion-compositor-glass popover popover.menu:not(.cirrus-popover) > contents,
+#main-window.orion-dark.orion-compositor-glass popover.orion-nested-menu:not(.cirrus-popover) > contents,
+#main-window.orion-dark.orion-compositor-glass popover.menu.orion-nested-menu:not(.cirrus-popover) > contents {
+  background-color: rgba(24, 24, 28, 0.96);
+  background-image: none;
+  color: #f4f4f5;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  border-radius: 12px;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.56), 0 2px 8px rgba(0, 0, 0, 0.32);
+}
+
 /* Compact macOS Safari / Chrome Main Menu Popover (right-aligned inside window, crisp inline Zoom row) */
 #main-window popover.orion-main-menu-popover > contents {
   min-width: 224px;
@@ -4815,7 +4854,11 @@ popover.menu > contents .view,
 #main-window .orion-downloads-progress trough {
   min-height: 3px;
   border-radius: 9999px;
-  background-color: rgba(255, 255, 255, 0.12);
+  background-color: rgba(0, 0, 0, 0.12);
+}
+
+#main-window.orion-dark .orion-downloads-progress trough {
+  background-color: rgba(255, 255, 255, 0.14);
 }
 
 #main-window .orion-downloads-progress progress {
@@ -5206,8 +5249,8 @@ popover.menu separator,
    ========================================================================= */
 
 #main-window .orion-swipe-pill {
-  min-width: 42px;
-  min-height: 42px;
+  min-width: 24px;
+  min-height: 24px;
   border-radius: 9999px;
   background-color: transparent;
   background-image: none;
@@ -5528,7 +5571,36 @@ popover.menu separator,
   font-weight: 500;
 }
 
-/* Never draw a harsh blue GTK focus outline box around tab close buttons or sidebar rows */
+/* Narrow sidebar (<= 148px) adaptive spacing */
+#main-window.orion-sidebar-layout #sidebar.orion-sidebar-narrow > stack {
+  padding: 4px 5px 0 5px;
+}
+
+#main-window.orion-sidebar-layout #sidebar.orion-sidebar-narrow .orion-sidebar-topbar {
+  padding: 10px 0 6px 6px;
+}
+
+#main-window.orion-sidebar-layout #sidebar.orion-sidebar-narrow #tabs-list-view.orion-animated-tab-list > row .orion-tab-row-inner,
+#main-window.orion-sidebar-layout #sidebar.orion-sidebar-narrow .orion-pinned-grid > child .orion-pinned-tab-inner {
+  padding: 0 4px 0 6px;
+}
+
+#main-window.orion-sidebar-layout #sidebar.orion-sidebar-narrow .orion-new-tab-row,
+#main-window #sidebar.orion-sidebar-narrow .orion-sidebar-row {
+  padding: 0 6px;
+}
+
+#sidebar.orion-sidebar-narrow .small-padding {
+  min-width: 20px;
+  min-height: 20px;
+}
+
+#main-window #sidebar.orion-sidebar-narrow .orion-address-host #address-entry {
+  padding: 0 28px 0 28px;
+}
+
+/* Keep mouse clicks clean on tab close buttons and sidebar icon buttons;
+   show a crisp keyboard-only accent ring on :focus-visible. */
 #sidebar button.show-on-hover,
 #sidebar button.small-padding,
 #sidebar .tab-close-button,
@@ -5539,15 +5611,20 @@ popover.menu separator,
   border: none;
 }
 
-#sidebar button.show-on-hover:focus,
-#sidebar button.show-on-hover:focus-visible,
-#sidebar button.small-padding:focus,
-#sidebar button.small-padding:focus-visible,
-#sidebar .tab-close-button:focus,
-#sidebar .tab-close-button:focus-visible,
-#tab-bar .tab-close-button:focus,
-#tab-bar .tab-close-button:focus-visible {
+#sidebar button.show-on-hover:focus:not(:focus-visible),
+#sidebar button.small-padding:focus:not(:focus-visible),
+#sidebar .tab-close-button:focus:not(:focus-visible),
+#tab-bar .tab-close-button:focus:not(:focus-visible) {
   outline: none;
+  box-shadow: none;
+}
+
+#sidebar button.show-on-hover:focus-visible,
+#sidebar button.small-padding:focus-visible,
+#sidebar .tab-close-button:focus-visible,
+#tab-bar .tab-close-button:focus-visible {
+  outline: 2px solid var(--cirrus-focus-ring);
+  outline-offset: -1px;
   box-shadow: none;
 }
 
@@ -5782,9 +5859,13 @@ dialog.cirrus-sheet-host.bottom-sheet bottom-sheet > sheet {
   box-shadow: 0 1px 3px rgba(0, 0, 0, 0.09), inset 0 0 0 1px rgba(0, 0, 0, 0.06);
 }
 
-.cirrus-settings-nav-list > row.cirrus-settings-nav-row:focus,
-.cirrus-settings-nav-list > row.cirrus-settings-nav-row:focus-visible {
+.cirrus-settings-nav-list > row.cirrus-settings-nav-row:focus:not(:focus-visible) {
   outline: none;
+}
+
+.cirrus-settings-nav-list > row.cirrus-settings-nav-row:focus-visible {
+  outline: 2px solid var(--cirrus-focus-ring);
+  outline-offset: -2px;
 }
 
 #main-window.orion-dark .cirrus-settings-nav-list > row.cirrus-settings-nav-row,
@@ -6001,15 +6082,18 @@ dialog.cirrus-sheet-host.bottom-sheet bottom-sheet > sheet {
 
 /* Unified 8px rounded geometry across entries, select menus, buttons & popovers */
 .cirrus-settings-dialog *:focus-visible,
-.cirrus-library-dialog *:focus-visible {
-  outline-color: rgba(0, 122, 255, 0.48);
+.cirrus-library-dialog *:focus-visible,
+.cirrus-shortcuts-dialog *:focus-visible {
+  outline-color: var(--cirrus-focus-ring);
 }
 
 #main-window.orion-dark .cirrus-settings-dialog *:focus-visible,
 #main-window.orion-dark .cirrus-library-dialog *:focus-visible,
+#main-window.orion-dark .cirrus-shortcuts-dialog *:focus-visible,
 .orion-dark .cirrus-settings-dialog *:focus-visible,
-.orion-dark .cirrus-library-dialog *:focus-visible {
-  outline-color: rgba(10, 132, 255, 0.55);
+.orion-dark .cirrus-library-dialog *:focus-visible,
+.orion-dark .cirrus-shortcuts-dialog *:focus-visible {
+  outline-color: var(--cirrus-focus-ring);
 }
 
 .cirrus-settings-dialog entry,
@@ -6377,4 +6461,172 @@ popover.cirrus-popover > arrow,
   background: transparent;
   border: none;
   box-shadow: none;
+}
+
+/* ============================================================================
+ * Cohesive Keyboard-Only Focus Rings (:focus-visible)
+ * Matches CirrusKit's translucent accent focus ring while keeping mouse clicks
+ * (:focus:not(:focus-visible)) completely clean. Preserves .orion-autofill-popover
+ * keyboard-nav / hover-ready behavior untouched.
+ * ============================================================================ */
+
+.orion-dark {
+  --cirrus-focus-ring: rgba(10, 132, 255, 0.85);
+  --cirrus-focus-halo: rgba(10, 132, 255, 0.30);
+}
+
+#main-window button:not(.orion-autofill-row):not(.orion-autofill-action):focus:not(:focus-visible),
+#main-window menubutton > togglebutton:focus:not(:focus-visible),
+#main-window .orion-workspace-pill:focus:not(:focus-visible),
+#main-window .orion-workspace-add-btn:focus:not(:focus-visible),
+#main-window .orion-sidebar-row:focus:not(:focus-visible),
+#main-window .orion-compact-tab:focus:not(:focus-visible),
+dialog.cirrus-sheet-host button:focus:not(:focus-visible),
+dialog.cirrus-sheet-host dropdown > button:focus:not(:focus-visible),
+popover:not(.orion-autofill-popover) button:focus:not(:focus-visible),
+popover:not(.orion-autofill-popover) modelbutton:focus:not(:focus-visible) {
+  outline: none;
+}
+
+#main-window button:not(.orion-autofill-row):not(.orion-autofill-action):focus-visible,
+#main-window menubutton > togglebutton:focus-visible,
+#main-window .orion-workspace-pill:focus-visible,
+#main-window .orion-workspace-add-btn:focus-visible,
+#main-window .orion-compact-tab:focus-visible,
+dialog.cirrus-sheet-host button:focus-visible,
+dialog.cirrus-sheet-host dropdown > button:focus-visible,
+dialog.cirrus-sheet-host checkbutton:focus-visible > check,
+dialog.cirrus-sheet-host checkbutton:focus-visible > radio {
+  outline: 2px solid var(--cirrus-focus-ring);
+  outline-offset: 1px;
+}
+
+#main-window .orion-sidebar-row:focus-visible,
+popover:not(.orion-autofill-popover) button:focus-visible,
+popover:not(.orion-autofill-popover) modelbutton:focus-visible,
+popover:not(.orion-autofill-popover) row:focus-visible {
+  outline: 2px solid var(--cirrus-focus-ring);
+  outline-offset: -2px;
+}
+
+#main-window entry:focus-visible,
+dialog.cirrus-sheet-host entry:focus-visible,
+.cirrus-settings-dialog entry:focus-visible,
+.cirrus-library-dialog entry:focus-visible,
+.cirrus-shortcuts-dialog entry:focus-visible {
+  outline: 2px solid var(--cirrus-focus-ring);
+  outline-offset: 0px;
+}
+
+/* ============================================================================
+ * Cirrus Keyboard Shortcuts Sheet
+ * Flat, clean surface hierarchy — zero card-in-card borders, zero gradients.
+ * ============================================================================ */
+
+.cirrus-shortcuts-dialog {
+  background-color: transparent;
+  color: #141418;
+}
+
+#main-window.orion-dark .cirrus-shortcuts-dialog,
+.orion-dark .cirrus-shortcuts-dialog {
+  background-color: transparent;
+  color: #f5f5f7;
+}
+
+.cirrus-shortcuts-dialog scrolledwindow,
+.cirrus-shortcuts-dialog viewport {
+  background-color: transparent;
+}
+
+.cirrus-shortcuts-dialog scrollbar {
+  background-color: transparent;
+}
+
+.cirrus-shortcuts-dialog scrollbar slider {
+  min-width: 6px;
+  min-height: 6px;
+  border-radius: 999px;
+  background-color: rgba(0, 0, 0, 0.20);
+}
+
+.cirrus-shortcuts-dialog scrollbar slider:hover {
+  background-color: rgba(0, 0, 0, 0.34);
+}
+
+#main-window.orion-dark .cirrus-shortcuts-dialog scrollbar slider,
+.orion-dark .cirrus-shortcuts-dialog scrollbar slider {
+  background-color: rgba(255, 255, 255, 0.20);
+}
+
+#main-window.orion-dark .cirrus-shortcuts-dialog scrollbar slider:hover,
+.orion-dark .cirrus-shortcuts-dialog scrollbar slider:hover {
+  background-color: rgba(255, 255, 255, 0.36);
+}
+
+.cirrus-shortcuts-section-title {
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.055em;
+  text-transform: uppercase;
+  color: rgba(20, 20, 24, 0.50);
+  margin-top: 10px;
+  margin-bottom: 4px;
+  padding: 0 8px;
+}
+
+#main-window.orion-dark .cirrus-shortcuts-section-title,
+.orion-dark .cirrus-shortcuts-section-title {
+  color: rgba(245, 245, 247, 0.46);
+}
+
+.cirrus-shortcuts-row {
+  min-height: 32px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  border: none;
+  background-color: transparent;
+  box-shadow: none;
+  color: #141418;
+  font-size: 13px;
+  font-weight: 450;
+  transition: background-color 90ms ease-out;
+}
+
+.cirrus-shortcuts-row:hover {
+  background-color: rgba(0, 0, 0, 0.045);
+}
+
+#main-window.orion-dark .cirrus-shortcuts-row,
+.orion-dark .cirrus-shortcuts-row {
+  color: rgba(245, 245, 247, 0.90);
+}
+
+#main-window.orion-dark .cirrus-shortcuts-row:hover,
+.orion-dark .cirrus-shortcuts-row:hover {
+  background-color: rgba(255, 255, 255, 0.06);
+}
+
+.cirrus-keycap {
+  min-width: 22px;
+  min-height: 22px;
+  padding: 2px 7px;
+  border-radius: 6px;
+  border: 1px solid rgba(0, 0, 0, 0.14);
+  background-color: rgba(0, 0, 0, 0.048);
+  box-shadow: 0 1px 0 rgba(0, 0, 0, 0.09);
+  color: rgba(20, 20, 24, 0.84);
+  font-family: monospace;
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.01em;
+}
+
+#main-window.orion-dark .cirrus-keycap,
+.orion-dark .cirrus-keycap {
+  border-color: rgba(255, 255, 255, 0.16);
+  background-color: rgba(255, 255, 255, 0.095);
+  box-shadow: 0 1px 0 rgba(0, 0, 0, 0.42);
+  color: rgba(245, 245, 247, 0.92);
 }

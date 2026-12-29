@@ -12,6 +12,7 @@
 #include "window/columnview/orion_filter_selection_model.h"
 #include "window/main_window/main_window.h"
 #include "window/main_window/tab_anim_box.h"
+#include "util/dialog_util.h"
 #include "util/image_util.h"
 #include "util/tab_context_menu.h"
 #include "window/main_window/sidebar/sidebar_current_window_tabs_view.h"
@@ -187,13 +188,28 @@ static void
 on_tab_bar_unpinned_tab_model_selection_changed(GtkSelectionModel* self, guint pos, guint n_items, TabBar* tab_bar)
 {
     // Trigger smooth highlight glide from previous selected tab rect to newly selected tab
-    if (!tab_bar->compact_address_widget &&
-        tab_bar->has_last_selected_rect &&
-        std::abs(tab_bar->swipe_progress) < 1e-4 &&
-        gtk_widget_is_drawable(GTK_WIDGET(tab_bar)) &&
-        adw_get_enable_animations(GTK_WIDGET(tab_bar)))
+    if (!tab_bar->compact_address_widget)
     {
-        tab_bar_start_switch_pill_anim(tab_bar, tab_bar->last_selected_rect);
+        GtkBitset* selection = gtk_selection_model_get_selection(self);
+        const bool has_unpinned_selection = selection && gtk_bitset_get_size(selection) > 0;
+        if (selection) {
+            gtk_bitset_unref(selection);
+        }
+
+        if (has_unpinned_selection)
+        {
+            if (tab_bar->has_last_selected_rect &&
+                std::abs(tab_bar->swipe_progress) < 1e-4 &&
+                gtk_widget_is_drawable(GTK_WIDGET(tab_bar)) &&
+                adw_get_enable_animations(GTK_WIDGET(tab_bar)))
+            {
+                tab_bar_start_switch_pill_anim(tab_bar, tab_bar->last_selected_rect);
+            }
+        }
+        else
+        {
+            tab_bar_stop_switch_pill_anim(tab_bar);
+        }
     }
     //attempts to scroll to newly selected item, if there is one
     tab_bar_scroll_to_selection(tab_bar);
@@ -523,8 +539,10 @@ tab_bar_start_switch_pill_anim(TabBar* self, const graphene_rect_t& from_rect)
     gtk_widget_add_css_class(GTK_WIDGET(self), "orion-tab-switching");
 
     AdwAnimationTarget* target = adw_callback_animation_target_new(on_switch_pill_anim_value, self, nullptr);
-    AdwAnimation* anim = adw_timed_animation_new(GTK_WIDGET(self), 0.0, 1.0, 215, target);
-    adw_timed_animation_set_easing(ADW_TIMED_ANIMATION(anim), ADW_EASE_OUT_EXPO);
+    AdwSpringParams* spring = adw_spring_params_new(1.0, 1.0, 560.0);
+    AdwAnimation* anim = adw_spring_animation_new(GTK_WIDGET(self), 0.0, 1.0, spring, target);
+    adw_spring_animation_set_clamp(ADW_SPRING_ANIMATION(anim), TRUE);
+    adw_spring_params_unref(spring);
     g_signal_connect(anim, "done", G_CALLBACK(on_switch_pill_anim_done), self);
     self->switch_pill_anim = anim;
     adw_animation_play(anim);
@@ -1144,6 +1162,8 @@ on_preview_event_controller_enter(GtkPopover* preview_popover, gdouble x, gdoubl
     defer([state]{ g_variant_unref(state); });
     if(g_variant_get_boolean(state))
     {
+        orion::gtk::install_popover_window_clamp(preview_popover, 6, 10);
+        orion::gtk::clamp_popover_to_window(preview_popover, nullptr, 6, 10);
         gtk_popover_popup(preview_popover);
     }
 }
@@ -1636,7 +1656,10 @@ void
 on_compact_selected_page_notify(AdwTabView* /*view*/, GParamSpec* /*pspec*/, gpointer user_data)
 {
     TabBar* self = APP_TAB_BAR(user_data);
-    if (self->compact_active_slot && gtk_widget_get_mapped(GTK_WIDGET(self->compact_active_slot))) {
+    if (self->switch_pill_active && self->has_compact_last_rect) {
+        self->compact_from_rect = self->compact_last_rect;
+        self->compact_switch_pending = true;
+    } else if (self->compact_active_slot && gtk_widget_get_mapped(GTK_WIDGET(self->compact_active_slot))) {
         graphene_rect_t cur{};
         if (gtk_widget_compute_bounds(GTK_WIDGET(self->compact_active_slot), GTK_WIDGET(self), &cur) &&
             cur.size.width > 8.0f && cur.size.height > 8.0f) {
@@ -1907,6 +1930,10 @@ tab_bar_set_compact_address_widget(TabBar* self, GtkWidget* address_widget)
         return;
     }
 
+    tab_bar_stop_switch_pill_anim(self);
+    self->has_last_selected_rect = false;
+    self->has_compact_last_rect = false;
+
     // Detach previous widget if any
     if (self->compact_address_widget && self->compact_active_slot) {
         if (gtk_overlay_get_child(self->compact_active_slot) == self->compact_address_widget) {
@@ -2041,7 +2068,6 @@ tab_bar_snapshot_switch_highlight(
     }
 
     const float t = static_cast<float>(std::clamp(tab_bar->switch_pill_progress, 0.0, 1.0));
-    const float mid_arc = std::sin(3.14159265f * t);
     const graphene_rect_t& from = tab_bar->switch_from_rect;
 
     graphene_rect_t pill_rect{};
@@ -2049,11 +2075,6 @@ tab_bar_snapshot_switch_highlight(
     pill_rect.origin.y = from.origin.y + (cur_rect.origin.y - from.origin.y) * t;
     pill_rect.size.width = from.size.width + (cur_rect.size.width - from.size.width) * t;
     pill_rect.size.height = from.size.height + (cur_rect.size.height - from.size.height) * t;
-
-    // Subtle Apple liquid horizontal stretch mid-flight
-    const float stretch_x = 4.5f * mid_arc;
-    pill_rect.origin.x -= stretch_x * 0.5f;
-    pill_rect.size.width += stretch_x;
 
     tab_bar->last_selected_rect = pill_rect;
     tab_bar->has_last_selected_rect = true;
@@ -2117,7 +2138,6 @@ tab_bar_snapshot_compact_switch_highlight(TabBar* tab_bar, GtkWidget* widget, Gt
     if (!have_cur) return;
 
     const float t = static_cast<float>(std::clamp(tab_bar->switch_pill_progress, 0.0, 1.0));
-    const float mid_arc = std::sin(3.14159265f * t);
     const graphene_rect_t& from = tab_bar->switch_from_rect;
 
     graphene_rect_t pill_rect{};
@@ -2125,10 +2145,6 @@ tab_bar_snapshot_compact_switch_highlight(TabBar* tab_bar, GtkWidget* widget, Gt
     pill_rect.origin.y = cur_rect.origin.y;
     pill_rect.size.width = from.size.width + (cur_rect.size.width - from.size.width) * t;
     pill_rect.size.height = cur_rect.size.height;
-
-    const float stretch_x = 6.0f * mid_arc;
-    pill_rect.origin.x -= stretch_x * 0.5f;
-    pill_rect.size.width += stretch_x;
 
     tab_bar->compact_last_rect = pill_rect;
     tab_bar->has_compact_last_rect = true;

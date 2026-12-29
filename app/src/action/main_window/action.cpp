@@ -64,6 +64,7 @@
 #include "util/apple_silicon.h"
 
 #include "window/main_window/main_window.h"
+#include "window/main_window/shortcuts_dialog.h"
 #include "window/main_window/tab_anim_box.h"
 #include "window/main_window/js_sidebar/js_sidebar.h"
 #include "window/main_window/header/bookmarks_bar.h"
@@ -1032,22 +1033,21 @@ void
 command_bar_new_tab(GSimpleAction* self, GVariant* parameter, gpointer user_data)
 {
     MainWindow* win = MAIN_WINDOW(user_data);
-    main_window_show_command_bar(win, "", false);
+    main_window_toggle_command_bar(win, false);
 }
 
 void
 command_bar(GSimpleAction* self, GVariant* parameter, gpointer user_data)
 {
     MainWindow* win = MAIN_WINDOW(user_data);
-    main_window_show_command_bar(win, "", true);
+    main_window_toggle_command_bar(win, true);
 }
 
 void
 command_bar_tabs(GSimpleAction* self, GVariant* parameter, gpointer user_data)
 {
     MainWindow* win = MAIN_WINDOW(user_data);
-    command_bar_set_next_open_scope(GTK_WIDGET(win), orion::command_bar::Kind::tab);
-    main_window_show_command_bar(win, "", true);
+    main_window_toggle_command_bar_tabs(win);
 }
 
 void
@@ -1087,6 +1087,9 @@ on_open_file_ready(GObject* source_object, GAsyncResult* result, gpointer data)
 {
 	orion::log_info("on_open_file_ready()");
 
+	auto* win_weak = static_cast<orion::gtk::WeakRefWrapper*>(data);
+	defer([win_weak]{ delete win_weak; });
+
 	GError* error_ptr = NULL;
 
 	GFile* file = gtk_file_dialog_open_finish(GTK_FILE_DIALOG(source_object), result, &error_ptr);
@@ -1094,15 +1097,53 @@ on_open_file_ready(GObject* source_object, GAsyncResult* result, gpointer data)
 	if (error_ptr != NULL) {
 		if (error_ptr->code == GTK_DIALOG_ERROR_DISMISSED) {
 			orion::log_info("on_open_file_ready: user dismissed the dialog by clicking Cancel button");
+		} else {
+			orion::log_error("on_open_file_ready: failed to open file: %s (GError code %d)", error_ptr->message, error_ptr->code);
 		}
-		orion::log_error("on_open_file_ready: failed to open file: %s (GError code %d)", error_ptr->message, error_ptr->code);
 		g_error_free(error_ptr);
 	}
 
-	if (file != NULL) {
-		orion::log_info("on_open_file_ready: %s", g_file_peek_path(file));
-		g_object_unref(file);
+	if (file == NULL) {
+		return;
 	}
+	defer([file]{ g_object_unref(file); });
+
+	auto win_strong = win_weak ? win_weak->lock() : nullptr;
+	if (!win_strong) {
+		return;
+	}
+	MainWindow* win = MAIN_WINDOW(win_strong.get());
+	OrionWebviewTabView* tab_view = main_window_get_webview_tab_view(win);
+	if (!tab_view) {
+		return;
+	}
+
+	gchar* uri_cstr = g_file_get_uri(file);
+	if (!uri_cstr) {
+		return;
+	}
+	defer([uri_cstr]{ g_free(uri_cstr); });
+
+	orion::log_info("on_open_file_ready: opening %s", uri_cstr);
+
+	OrionWebviewTabContent* current = orion_webview_tab_view_get_current_tab_content(tab_view);
+	if (current && !orion_webview_tab_content_can_go_forward(current)) {
+		const std::string cur_uri = orion_webview_tab_content_get_uri(current).uri();
+		if (cur_uri.empty()
+			|| cur_uri == "about:blank"
+			|| cur_uri == "orion://newtab/"
+			|| cur_uri == "orion://newtab") {
+			orion_webview_tab_content_load_uri(current, orion::Uri::parse_strict(uri_cstr));
+			return;
+		}
+	}
+
+	OrionWebviewTabViewNewTabOptions opts{
+		.focus_address_entry = false,
+		.autoselect = true,
+		.ignore_when_opening_setting = true,
+	};
+	orion_webview_tab_view_new_tab_with_uri(tab_view, uri_cstr, opts);
 }
 
 void
@@ -1110,7 +1151,13 @@ open_file(GSimpleAction* self, GVariant* parameter, gpointer user_data)
 {
     MainWindow* win = MAIN_WINDOW(user_data);
 	auto file_dialog = gtk_file_dialog_new(); // file chooser
-	gtk_file_dialog_open(file_dialog, GTK_WINDOW(win), NULL, on_open_file_ready, NULL);
+	gtk_file_dialog_set_title(file_dialog, _("Open File"));
+	gtk_file_dialog_open(
+		file_dialog,
+		GTK_WINDOW(win),
+		NULL,
+		on_open_file_ready,
+		new orion::gtk::WeakRefWrapper(win));
 	g_object_unref(file_dialog);
 }
 
@@ -2982,6 +3029,15 @@ stop(GSimpleAction* self, GVariant* parameter, gpointer user_data)
     if (main_window_get_find_bar_visible(win))
     {
         main_window_hide_find_bar(win);
+#if defined(ENABLE_WEBKIT) && ENABLE_WEBKIT
+        if (WebKitWebView* web_view = current_web_view(win)) {
+            gtk_widget_grab_focus(GTK_WIDGET(web_view));
+            return;
+        }
+#endif
+        if (OrionWebviewTabContent* content = main_window_get_current_tab_content(win)) {
+            gtk_widget_grab_focus(GTK_WIDGET(content));
+        }
         return;
     }
 
@@ -9036,6 +9092,7 @@ void
 select_address_entry(GSimpleAction* self, GVariant* parameter, gpointer user_data)
 {
     MainWindow* win = MAIN_WINDOW(user_data);
+    main_window_reveal_toolbar_for_address_focus(win);
     HeaderBar* header_bar = main_window_get_header_bar(win);
     GtkEntry* address_entry = header_bar_get_address_entry(header_bar);
     if(address_entry)
@@ -9046,6 +9103,77 @@ select_address_entry(GSimpleAction* self, GVariant* parameter, gpointer user_dat
             gtk_widget_grab_focus(GTK_WIDGET(address_entry));
         }
     }
+}
+
+void
+cycle_focus_forward(GSimpleAction* self, GVariant* parameter, gpointer user_data)
+{
+    MainWindow* win = MAIN_WINDOW(user_data);
+    main_window_cycle_focus_region(win, FALSE);
+}
+
+void
+cycle_focus_backward(GSimpleAction* self, GVariant* parameter, gpointer user_data)
+{
+    MainWindow* win = MAIN_WINDOW(user_data);
+    main_window_cycle_focus_region(win, TRUE);
+}
+
+void
+toggle_caret_browsing(GSimpleAction* self, GVariant* parameter, gpointer user_data)
+{
+    GVariant* state = g_action_get_state(G_ACTION(self));
+    const bool enabled = !g_variant_get_boolean(state);
+    g_variant_unref(state);
+    g_simple_action_set_state(self, g_variant_new_boolean(enabled));
+
+#if defined(ENABLE_WEBKIT) && ENABLE_WEBKIT
+    MainWindow* win = MAIN_WINDOW(user_data);
+    bool applied_any = false;
+    const auto& tab_views = main_window_get_tab_view_map(win);
+    for (const auto& [window_id, tab_view] : tab_views) {
+        if (!tab_view) continue;
+        AdwTabView* adw_view = orion_webview_tab_view_get_actual_view(tab_view);
+        if (!adw_view) continue;
+        const int n_pages = adw_tab_view_get_n_pages(adw_view);
+        for (int i = 0; i < n_pages; ++i) {
+            AdwTabPage* page = adw_tab_view_get_nth_page(adw_view, i);
+            if (!page) continue;
+            GtkWidget* child = adw_tab_page_get_child(page);
+            if (!child || !ORION_IS_WEBVIEW_TAB_CONTAINER(child)) continue;
+            OrionWebviewTabContent* content =
+                orion_webview_tab_container_get_content(ORION_WEBVIEW_TAB_CONTAINER(child));
+            if (!content) continue;
+            if (WebKitWebView* web_view = orion_webview_tab_content_get_webview(content)) {
+                if (WebKitSettings* settings = webkit_web_view_get_settings(web_view)) {
+                    webkit_settings_set_enable_caret_browsing(settings, enabled ? TRUE : FALSE);
+                    applied_any = true;
+                }
+            }
+            if (WebKitWebView* displayed = orion_webview_tab_content_get_displayed_webview(content)) {
+                if (WebKitSettings* settings = webkit_web_view_get_settings(displayed)) {
+                    webkit_settings_set_enable_caret_browsing(settings, enabled ? TRUE : FALSE);
+                    applied_any = true;
+                }
+            }
+        }
+    }
+    if (!applied_any) {
+        if (WebKitWebView* web_view = current_web_view(win)) {
+            if (WebKitSettings* settings = webkit_web_view_get_settings(web_view)) {
+                webkit_settings_set_enable_caret_browsing(settings, enabled ? TRUE : FALSE);
+            }
+        }
+    }
+#endif
+}
+
+void
+show_shortcuts(GSimpleAction* self, GVariant* parameter, gpointer user_data)
+{
+    MainWindow* win = MAIN_WINDOW(user_data);
+    main_window_popdown_all_popovers(win);
+    shortcuts_dialog_present(GTK_WIDGET(win));
 }
 
 void

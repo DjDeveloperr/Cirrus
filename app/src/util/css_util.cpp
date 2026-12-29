@@ -411,6 +411,26 @@ build_monochrome_css(const MonoPalette& p)
   box-shadow: none;
 }}
 
+#main-window.orion-compositor-glass popover popover:not(.cirrus-popover) > contents,
+#main-window.orion-compositor-glass popover popover.menu:not(.cirrus-popover) > contents,
+#main-window.orion-compositor-glass popover.orion-nested-menu:not(.cirrus-popover) > contents,
+#main-window.orion-compositor-glass popover.menu.orion-nested-menu:not(.cirrus-popover) > contents {{
+  background-color: color-mix(in srgb, {2} 95%, transparent);
+  background-image: none;
+  color: {7};
+  border: 1px solid {6};
+  border-radius: 12px;
+  box-shadow: 0 10px 28px {18};
+}}
+
+#main-window .orion-downloads-progress trough {{
+  background-color: {5};
+}}
+
+#main-window .orion-downloads-progress progress {{
+  background-color: {7};
+}}
+
 popover,
 popover > contents,
 #main-window popover,

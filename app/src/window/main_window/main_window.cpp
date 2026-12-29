@@ -256,6 +256,7 @@ struct _MainWindow
     gboolean window_borderless; // tracks desired UI Fullscreen state of the window (ignores webkit fullscreen)
     gboolean ui_hidden = FALSE; // top bar hidden (focus mode, or auto-hide in fullscreen)
     gboolean focus_mode = FALSE;
+    gboolean toolbar_revealed_for_address_focus = FALSE;
     gboolean is_displaying_link_overlay = FALSE; // status bar
 
     GtkRevealer* main_ui_revealer;
@@ -1770,6 +1771,7 @@ main_window_sync_borderless_state(MainWindow* self)
                 if (self->webkit_fullscreen) {
                     main_window_set_is_webkit_fullscreen(self, FALSE);
                 }
+                self->toolbar_revealed_for_address_focus = FALSE;
                 set_top_bar_visible(self, TRUE);
 
                 if (show_sidebar) {
@@ -2342,6 +2344,7 @@ main_window_setup_settings(MainWindow* self)
                                         GTK_WIDGET(self->main_ui_revealer), TRUE
                                     );
                                     
+                                    self->toolbar_revealed_for_address_focus = FALSE;
                                     set_top_bar_visible(self, TRUE);
                                     self->ui_hidden = FALSE;
                                     self->focus_mode = FALSE;
@@ -3450,6 +3453,8 @@ on_privacy_button_clicked(GtkButton* button, gpointer user_data)
 	};
 	gtk_popover_set_pointing_to(win->privacy_popover, &rect);
 	gtk_popover_set_has_arrow(win->privacy_popover, TRUE);
+	orion::gtk::install_popover_window_clamp(win->privacy_popover, 4, 10);
+	orion::gtk::clamp_popover_to_window(win->privacy_popover, GTK_WIDGET(win), 4, 10);
 	gtk_popover_popup(win->privacy_popover);
 }
 
@@ -3482,6 +3487,8 @@ on_rss_feeds_button_clicked(GtkButton* button, gpointer user_data)
 	};
 	gtk_popover_set_pointing_to(win->rss_feeds_popover, &rect);
 	gtk_popover_set_has_arrow(win->rss_feeds_popover, TRUE);
+	orion::gtk::install_popover_window_clamp(win->rss_feeds_popover, 4, 10);
+	orion::gtk::clamp_popover_to_window(win->rss_feeds_popover, GTK_WIDGET(win), 4, 10);
 	gtk_popover_popup(win->rss_feeds_popover);
 }
 
@@ -3515,6 +3522,8 @@ main_window_on_save_window(MainWindow* win)
 	};
 	gtk_popover_set_pointing_to(win->save_window_popover, &rect);
 	gtk_popover_set_has_arrow(win->save_window_popover, TRUE);
+	orion::gtk::install_popover_window_clamp(win->save_window_popover, 4, 10);
+	orion::gtk::clamp_popover_to_window(win->save_window_popover, GTK_WIDGET(win), 4, 10);
 	gtk_popover_popup(win->save_window_popover);
     return SAVE_WINDOW_POPOVER(win->save_window_popover);
 }
@@ -3585,6 +3594,8 @@ main_window_on_edit_programmable_button(MainWindow* win, orion::ProgrammableButt
 	gtk_popover_set_pointing_to(programmable_button_popover, &rect);
 	gtk_popover_set_has_arrow(programmable_button_popover, TRUE);
     g_signal_connect(programmable_button_popover, "closed", G_CALLBACK(gtk_widget_unparent), NULL);
+	orion::gtk::install_popover_window_clamp(programmable_button_popover, 4, 10);
+	orion::gtk::clamp_popover_to_window(programmable_button_popover, GTK_WIDGET(win), 4, 10);
 	gtk_popover_popup(programmable_button_popover);
     win->programmable_button_popover = programmable_button_popover;
 }
@@ -3690,11 +3701,21 @@ main_window_show_find_bar_with_text(MainWindow* self, const std::string& text)
 void
 main_window_hide_find_bar(MainWindow* self)
 {
+    const gboolean was_visible = gtk_widget_get_visible(GTK_WIDGET(self->find_bar));
     gtk_widget_set_visible(GTK_WIDGET(self->find_bar), FALSE);
 
     OrionWebviewTabContent* content = main_window_get_current_tab_content(self);
     if (content) {
         orion_webview_tab_content_find_finish(content);
+        if (was_visible) {
+#if defined(ENABLE_WEBKIT) && ENABLE_WEBKIT
+            if (WebKitWebView* webview = orion_webview_tab_content_get_displayed_webview(content)) {
+                gtk_widget_grab_focus(GTK_WIDGET(webview));
+                return;
+            }
+#endif
+            gtk_widget_grab_focus(GTK_WIDGET(content));
+        }
     }
 }
 
@@ -4124,6 +4145,26 @@ main_window_close_command_bar(MainWindow* self)
     }
 }
 
+void
+main_window_toggle_command_bar(MainWindow* self, bool replace_current_tab)
+{
+    g_return_if_fail(MAIN_IS_WINDOW(self));
+    if (!self->command_bar) return;
+    if (command_bar_is_open(self->command_bar)) {
+        command_bar_dismiss(self->command_bar);
+    } else {
+        command_bar_open(self->command_bar, "", replace_current_tab);
+    }
+}
+
+void
+main_window_toggle_command_bar_tabs(MainWindow* self)
+{
+    g_return_if_fail(MAIN_IS_WINDOW(self));
+    if (!self->command_bar) return;
+    command_bar_toggle_tabs_scope(self->command_bar);
+}
+
 gboolean
 main_window_is_command_bar_open(MainWindow* self)
 {
@@ -4138,6 +4179,206 @@ main_window_invalidate_command_bar_library(MainWindow* self)
     if (self->command_bar) {
         command_bar_invalidate_library(self->command_bar);
     }
+}
+
+static gboolean
+main_window_should_auto_hide_toolbar(MainWindow* self)
+{
+    if (!self || !MAIN_IS_WINDOW(self)) return FALSE;
+    if (self->focus_mode || self->webkit_fullscreen) return TRUE;
+    if (main_window_get_is_borderless(self)) {
+        gboolean always_show = orion::gtk::get_boolean_action_state(
+            G_ACTION_MAP(self), "always-show-toolbar-in-fullscreen");
+        return !always_show;
+    }
+    return self->ui_hidden;
+}
+
+void
+main_window_reveal_toolbar_for_address_focus(MainWindow* self)
+{
+    g_return_if_fail(MAIN_IS_WINDOW(self));
+    if (!self->main_ui_revealer) return;
+    if (!gtk_revealer_get_reveal_child(self->main_ui_revealer) || self->ui_hidden) {
+        self->toolbar_revealed_for_address_focus = TRUE;
+        self->ui_hidden = FALSE;
+        set_top_bar_visible(self, TRUE);
+    }
+}
+
+void
+main_window_maybe_rehide_toolbar_after_address_focus(MainWindow* self)
+{
+    g_return_if_fail(MAIN_IS_WINDOW(self));
+    if (!self->toolbar_revealed_for_address_focus) return;
+    self->toolbar_revealed_for_address_focus = FALSE;
+    if (main_window_should_auto_hide_toolbar(self)) {
+        set_top_bar_visible(self, FALSE);
+        self->ui_hidden = TRUE;
+    }
+}
+
+static void
+main_window_focus_sidebar_primary_widget(MainWindow* self)
+{
+    if (!self || !self->sidebar) return;
+    const char* page = sidebar_get_visible_page(self->sidebar);
+    if (g_strcmp0(page, "tabs") == 0) {
+        if (GtkListView* tabs_lv = sidebar_get_tabs_list_view(self->sidebar)) {
+            if (gtk_widget_get_mapped(GTK_WIDGET(tabs_lv)) &&
+                gtk_widget_grab_focus(GTK_WIDGET(tabs_lv))) {
+                return;
+            }
+        }
+        if (GtkGridView* pinned_gv = sidebar_get_pinned_tabs_grid_view(self->sidebar)) {
+            if (gtk_widget_get_mapped(GTK_WIDGET(pinned_gv)) &&
+                gtk_widget_grab_focus(GTK_WIDGET(pinned_gv))) {
+                return;
+            }
+        }
+    } else if (g_strcmp0(page, "bookmarks") == 0) {
+        if (GtkColumnView* bm_cv = sidebar_get_bookmarks_column_view(self->sidebar)) {
+            if (gtk_widget_get_mapped(GTK_WIDGET(bm_cv)) &&
+                gtk_widget_grab_focus(GTK_WIDGET(bm_cv))) {
+                return;
+            }
+        }
+    }
+    gtk_widget_child_focus(GTK_WIDGET(self->sidebar), GTK_DIR_TAB_FORWARD);
+}
+
+static void
+main_window_focus_displayed_webview(MainWindow* self)
+{
+    if (!self) return;
+    OrionWebviewTabContent* content = main_window_get_current_tab_content(self);
+    if (!content) return;
+#if defined(ENABLE_WEBKIT) && ENABLE_WEBKIT
+    if (WebKitWebView* webview = orion_webview_tab_content_get_displayed_webview(content)) {
+        if (gtk_widget_get_mapped(GTK_WIDGET(webview)) &&
+            gtk_widget_grab_focus(GTK_WIDGET(webview))) {
+            return;
+        }
+    }
+#endif
+    gtk_widget_grab_focus(GTK_WIDGET(content));
+}
+
+void
+main_window_cycle_focus_region(MainWindow* self, gboolean backwards)
+{
+    g_return_if_fail(MAIN_IS_WINDOW(self));
+
+    enum class FocusRegion { WebView, AddressBar, Sidebar };
+    const bool sidebar_visible =
+        self->overlay_split_view &&
+        adw_overlay_split_view_get_show_sidebar(self->overlay_split_view) &&
+        self->sidebar &&
+        gtk_widget_get_mapped(GTK_WIDGET(self->sidebar));
+
+    std::vector<FocusRegion> regions = { FocusRegion::WebView, FocusRegion::AddressBar };
+    if (sidebar_visible) {
+        regions.push_back(FocusRegion::Sidebar);
+    }
+
+    GtkWidget* focus = gtk_window_get_focus(GTK_WINDOW(self));
+    GtkEntry* address_entry = self->header_bar ? header_bar_get_address_entry(self->header_bar) : nullptr;
+
+    FocusRegion current = FocusRegion::WebView;
+    if (focus && address_entry &&
+        (focus == GTK_WIDGET(address_entry) || gtk_widget_is_ancestor(focus, GTK_WIDGET(address_entry)))) {
+        current = FocusRegion::AddressBar;
+    } else if (focus && sidebar_visible &&
+        (focus == GTK_WIDGET(self->sidebar) || gtk_widget_is_ancestor(focus, GTK_WIDGET(self->sidebar)))) {
+        current = FocusRegion::Sidebar;
+    }
+
+    int cur_idx = 0;
+    for (int i = 0; i < static_cast<int>(regions.size()); ++i) {
+        if (regions[i] == current) {
+            cur_idx = i;
+            break;
+        }
+    }
+    const int n = static_cast<int>(regions.size());
+    const int next_idx = (cur_idx + (backwards ? -1 : 1) + n) % n;
+
+    switch (regions[next_idx]) {
+        case FocusRegion::AddressBar:
+            main_window_reveal_toolbar_for_address_focus(self);
+            if (address_entry) {
+                if (ORION_IS_ADDRESS_ENTRY(address_entry)) {
+                    orion_address_entry_focus_and_select(ORION_ADDRESS_ENTRY(address_entry));
+                } else {
+                    gtk_widget_grab_focus(GTK_WIDGET(address_entry));
+                }
+            }
+            break;
+        case FocusRegion::Sidebar:
+            main_window_focus_sidebar_primary_widget(self);
+            break;
+        case FocusRegion::WebView:
+            main_window_focus_displayed_webview(self);
+            break;
+    }
+}
+
+gboolean
+main_window_handle_tab_switcher_key(MainWindow* self, guint keyval, GdkModifierType state)
+{
+    if (!self || !MAIN_IS_WINDOW(self) || !self->tab_switcher ||
+        !gtk_widget_get_visible(GTK_WIDGET(self->tab_switcher))) {
+        return FALSE;
+    }
+
+    // Let Ctrl+Tab / Ctrl+Shift+Tab pass through so switcher cycling continues as before.
+    if ((keyval == GDK_KEY_Tab || keyval == GDK_KEY_ISO_Left_Tab) &&
+        (state & GDK_CONTROL_MASK) != 0) {
+        return FALSE;
+    }
+
+    switch (keyval) {
+        case GDK_KEY_Escape:
+            tab_switcher_cancel(self->tab_switcher);
+            return TRUE;
+        case GDK_KEY_Return:
+        case GDK_KEY_KP_Enter:
+            tab_switcher_commit(self->tab_switcher);
+            return TRUE;
+        case GDK_KEY_Right:
+        case GDK_KEY_Down:
+            tab_switcher_step(self->tab_switcher, 1);
+            return TRUE;
+        case GDK_KEY_Left:
+        case GDK_KEY_Up:
+            tab_switcher_step(self->tab_switcher, -1);
+            return TRUE;
+        case GDK_KEY_w:
+        case GDK_KEY_W:
+            tab_switcher_close_highlighted_tab(self->tab_switcher);
+            return TRUE;
+        default:
+            return FALSE;
+    }
+}
+
+gboolean
+main_window_is_tab_switcher_visible(MainWindow* self)
+{
+    return (self && MAIN_IS_WINDOW(self) && self->tab_switcher &&
+            gtk_widget_get_visible(GTK_WIDGET(self->tab_switcher)))
+        ? TRUE
+        : FALSE;
+}
+
+gboolean
+main_window_is_omnibox_popover_open(MainWindow* self)
+{
+    g_return_val_if_fail(MAIN_IS_WINDOW(self), FALSE);
+    if (!self->header_bar) return FALSE;
+    GtkEntry* entry = header_bar_get_address_entry(self->header_bar);
+    if (!entry || !ORION_IS_ADDRESS_ENTRY(entry)) return FALSE;
+    return orion_address_entry_is_omnibox_popover_open(ORION_ADDRESS_ENTRY(entry));
 }
 
 const std::map<orion::WindowId, OrionWebviewTabView*>&
@@ -4235,17 +4476,36 @@ main_window_show_downloads_popover(MainWindow* self)
         self->downloads_popover = downloads_dialog_new();
         gtk_popover_set_has_arrow(self->downloads_popover, FALSE);
         gtk_popover_set_position(self->downloads_popover, GTK_POS_BOTTOM);
-        gtk_widget_set_halign(GTK_WIDGET(self->downloads_popover), GTK_ALIGN_END);
-        gtk_popover_set_offset(self->downloads_popover, 96, 8);
-        gtk_widget_set_parent(GTK_WIDGET(self->downloads_popover), anchor);
-    } else if (gtk_widget_get_parent(GTK_WIDGET(self->downloads_popover)) != anchor) {
+        gtk_widget_set_parent(GTK_WIDGET(self->downloads_popover), GTK_WIDGET(self));
+        orion::gtk::install_popover_window_clamp(self->downloads_popover, 8, 10);
+    } else if (gtk_widget_get_parent(GTK_WIDGET(self->downloads_popover)) != GTK_WIDGET(self)) {
         gtk_widget_unparent(GTK_WIDGET(self->downloads_popover));
-        gtk_widget_set_parent(GTK_WIDGET(self->downloads_popover), anchor);
+        gtk_widget_set_parent(GTK_WIDGET(self->downloads_popover), GTK_WIDGET(self));
     }
 
     if (gtk_widget_get_visible(GTK_WIDGET(self->downloads_popover))) {
         gtk_popover_popdown(self->downloads_popover);
     } else {
+        graphene_rect_t anchor_bounds{};
+        if (anchor && gtk_widget_compute_bounds(anchor, GTK_WIDGET(self), &anchor_bounds)) {
+            GdkRectangle rect{
+                .x = static_cast<int>(std::lround(anchor_bounds.origin.x)),
+                .y = static_cast<int>(std::lround(anchor_bounds.origin.y)),
+                .width = std::max(1, static_cast<int>(std::lround(anchor_bounds.size.width))),
+                .height = std::max(1, static_cast<int>(std::lround(anchor_bounds.size.height))),
+            };
+            gtk_popover_set_pointing_to(self->downloads_popover, &rect);
+        } else {
+            const int win_w = std::max(1, gtk_widget_get_width(GTK_WIDGET(self)));
+            GdkRectangle fallback{
+                .x = std::max(0, win_w - 64),
+                .y = 44,
+                .width = 32,
+                .height = 1,
+            };
+            gtk_popover_set_pointing_to(self->downloads_popover, &fallback);
+        }
+        orion::gtk::clamp_popover_to_window(self->downloads_popover, GTK_WIDGET(self), 8, 10);
         gtk_popover_popup(self->downloads_popover);
     }
 }
@@ -4378,6 +4638,8 @@ cancel_tab_overview_timers(MainWindow* self)
     }
 }
 
+static bool tab_content_is_empty_start_page(OrionWebviewTabContent* content);
+
 static void
 finish_tab_overview_close(MainWindow* self)
 {
@@ -4403,6 +4665,7 @@ finish_tab_overview_close(MainWindow* self)
     set_all_tab_containers_overview_mode(self->tab_overview, FALSE);
 
     // Complete deferred active-tab attachment/wake/color-probe work after animation ends.
+    OrionWebviewTabContent* selected_content = nullptr;
     if (self->tab_overview) {
         if (AdwTabView* tv = adw_tab_overview_get_view(self->tab_overview)) {
             if (AdwTabPage* sel = adw_tab_view_get_selected_page(tv)) {
@@ -4412,6 +4675,7 @@ finish_tab_overview_close(MainWindow* self)
                         orion_webview_tab_container_ensure_content_attached(
                             ORION_WEBVIEW_TAB_CONTAINER(child));
                     if (content) {
+                        selected_content = content;
                         orion_webview_tab_content_mark_active(content);
                         if (orion_webview_tab_content_needs_wake(content)) {
                             orion_webview_tab_content_wake(content);
@@ -4426,6 +4690,44 @@ finish_tab_overview_close(MainWindow* self)
         }
     }
     main_window_sync_trackpad_gestures(self);
+
+    if (gtk_window_is_active(GTK_WINDOW(self)) &&
+        !main_window_is_command_bar_open(self) &&
+        !main_window_get_find_bar_visible(self)) {
+        OrionWebviewTabContent* content = selected_content ? selected_content : main_window_get_current_tab_content(self);
+        if (content && tab_content_is_empty_start_page(content)) {
+            g_action_group_activate_action(G_ACTION_GROUP(self), "select-address-entry", NULL);
+        } else if (content) {
+            struct OverviewFocusData {
+                orion::gtk::WeakRefWrapper win_weak;
+                orion::gtk::WeakRefWrapper content_weak;
+            };
+            auto* data = new OverviewFocusData{
+                orion::gtk::WeakRefWrapper(self),
+                orion::gtk::WeakRefWrapper(content),
+            };
+            g_idle_add_full(
+                G_PRIORITY_DEFAULT_IDLE,
+                [](gpointer user_data) -> gboolean {
+                    auto* d = static_cast<OverviewFocusData*>(user_data);
+                    auto win_strong = d->win_weak.lock();
+                    auto content_strong = d->content_weak.lock();
+                    if (!win_strong || !content_strong) return G_SOURCE_REMOVE;
+                    MainWindow* w = MAIN_WINDOW(win_strong.get());
+                    OrionWebviewTabContent* c = ORION_WEBVIEW_TAB_CONTENT(content_strong.get());
+                    if (gtk_window_is_active(GTK_WINDOW(w)) &&
+                        !main_window_is_tab_overview_active_or_closing(w) &&
+                        !main_window_is_command_bar_open(w) &&
+                        !main_window_get_find_bar_visible(w) &&
+                        main_window_get_current_tab_content(w) == c) {
+                        main_window_focus_displayed_webview(w);
+                    }
+                    return G_SOURCE_REMOVE;
+                },
+                data,
+                [](gpointer user_data) { delete static_cast<OverviewFocusData*>(user_data); });
+        }
+    }
 }
 
 static void
@@ -4761,7 +5063,7 @@ handle_focus_mode_and_fullscreen_motion(MainWindow* win, gdouble /*x*/, gdouble 
         set_top_bar_visible(win, TRUE);
         win->ui_hidden = FALSE;
     }
-    else if (!win->ui_hidden && y >= gtk_widget_get_height(GTK_WIDGET(win->tab_bar)) 
+    else if (!win->ui_hidden && !win->toolbar_revealed_for_address_focus && y >= gtk_widget_get_height(GTK_WIDGET(win->tab_bar)) 
                 + gtk_widget_get_height(GTK_WIDGET(win->header_bar))
                 + gtk_widget_get_height(GTK_WIDGET(win->bookmarks_bar))
                 + 10)
@@ -4841,8 +5143,16 @@ on_active_changed(GObject* object, GParamSpec* pspec, gpointer user_data)
             self->initial_address_focus_done = TRUE;
             g_timeout_add_once(50, [](gpointer data) {
                 MainWindow* w = MAIN_WINDOW(data);
-                if (gtk_window_is_active(GTK_WINDOW(w))) {
-                    g_action_group_activate_action(G_ACTION_GROUP(w), "select-address-entry", NULL);
+                if (gtk_window_is_active(GTK_WINDOW(w)) &&
+                    !main_window_is_command_bar_open(w) &&
+                    !main_window_get_find_bar_visible(w) &&
+                    !main_window_is_tab_overview_active_or_closing(w)) {
+                    OrionWebviewTabContent* content = main_window_get_current_tab_content(w);
+                    if (content && tab_content_is_empty_start_page(content)) {
+                        g_action_group_activate_action(G_ACTION_GROUP(w), "select-address-entry", NULL);
+                    } else if (content) {
+                        main_window_focus_displayed_webview(w);
+                    }
                 }
                 g_object_unref(w);
             }, g_object_ref(self));
@@ -5667,7 +5977,12 @@ key_pressed_cb(GtkEventControllerKey* controller, guint keyval, guint /*keycode*
     // focus the address bar and insert that character.
     const GdkModifierType shortcut_mods = static_cast<GdkModifierType>(
         GDK_CONTROL_MASK | GDK_ALT_MASK | GDK_SUPER_MASK | GDK_META_MASK | GDK_HYPER_MASK);
-    if ((state & shortcut_mods) != 0 || win->webkit_fullscreen || main_window_is_command_bar_open(win)) {
+    if ((state & shortcut_mods) != 0 ||
+        win->webkit_fullscreen ||
+        main_window_is_command_bar_open(win) ||
+        (win->tab_overview && adw_tab_overview_get_open(win->tab_overview)) ||
+        main_window_is_tab_overview_active_or_closing(win) ||
+        (win->tab_switcher && gtk_widget_get_visible(GTK_WIDGET(win->tab_switcher)))) {
         return FALSE;
     }
 
@@ -5712,7 +6027,7 @@ default_sidebar_width()
     return std::max(156.0, std::round(212.0 * cirruskit::ui_scale_factor()));
 }
 
-static constexpr double kSidebarWidthMin = 148.0;
+static constexpr double kSidebarWidthMin = 112.0;
 static constexpr double kSidebarWidthMax = 520.0;
 
 static std::string

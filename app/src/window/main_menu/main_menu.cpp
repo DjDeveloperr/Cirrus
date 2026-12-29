@@ -4,6 +4,7 @@
 #include "app.h"
 #include "cirruskit/menu_hover_controller.h"
 #include "util/menu_util.h"
+#include "util/dialog_util.h"
 #include "util/bookmarks_util.h"
 #include "window/profiles_icon_selection_box.h"
 #include "window/main_window/header/header_bar.h"
@@ -1307,6 +1308,7 @@ main_menu_popover_show(GtkWidget* widget, gpointer user_data)
     gtk_popover_menu_set_menu_model(popover_menu, main_menu);
     cirruskit::popover_menu_add_child_recursive(popover_menu, build_main_menu_zoom_row(win), "zoom");
     disable_popover_stack_homogeneity(widget);
+    orion::gtk::clamp_popover_to_window(GTK_POPOVER(popover_menu), nullptr, 6, 10);
 }
 
 void

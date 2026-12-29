@@ -1,3 +1,5 @@
+#include <algorithm>
+#include <cstring>
 #include <gdk/gdk.h>
 #include <glib/gi18n.h>
 
@@ -23,10 +25,13 @@ struct _FillPasswordDialog
 
     GtkEntry* search_entry;
     GtkColumnView* column_view;
+    GtkWidget* cancel_button;
     CirrusButton* fill_button;
     GtkSingleSelection* selection;
     FillPasswordDialogResultCb result_cb;
     gpointer cb_user_data;
+    uint64_t search_gen;
+    guint search_debounce_id;
 };
 
 G_DEFINE_TYPE(FillPasswordDialog, fill_password_dialog, ADW_TYPE_DIALOG)
@@ -52,6 +57,16 @@ fill_password_dialog_new(FillPasswordDialogResultCb cb, gpointer user_data)
     self->result_cb = cb;
     self->cb_user_data = user_data;
     return ADW_DIALOG(self);
+}
+
+void
+fill_password_dialog_set_search_text(FillPasswordDialog* dialog, const char* text)
+{
+    if (!dialog || !APP_IS_FILL_PASSWORD_DIALOG(dialog) || !dialog->search_entry) {
+        return;
+    }
+    gtk_editable_set_text(GTK_EDITABLE(dialog->search_entry), text ? text : "");
+    gtk_editable_set_position(GTK_EDITABLE(dialog->search_entry), -1);
 }
 
 static void
@@ -193,24 +208,52 @@ transform_selected_to_sensitive(GBinding* binding, const GValue* from_value, GVa
 static void
 reload_items(FillPasswordDialog* dialog)
 {
-    MainWindow* main_win = MAIN_WINDOW(gtk_widget_get_root(GTK_WIDGET(dialog)));
+    if (!dialog || !dialog->selection) {
+        return;
+    }
+    GtkRoot* root = gtk_widget_get_root(GTK_WIDGET(dialog));
+    if (!root || !MAIN_IS_WINDOW(root)) {
+        return;
+    }
+    MainWindow* main_win = MAIN_WINDOW(root);
     orion::ProfileId profile_id = main_window_get_current_profile_id(main_win);
 
     const char* search_str = gtk_editable_get_text(GTK_EDITABLE(dialog->search_entry));
 
     GListStore* list = G_LIST_STORE(gtk_single_selection_get_model(dialog->selection));
+    orion::gtk::WeakRefWrapper dialog_weak(dialog);
     orion::gtk::WeakRefWrapper list_weak(list);
+    const uint64_t gen = ++dialog->search_gen;
 
     orion::GetPasswordItemIdsQuery query{
         .profile_id = profile_id,
         .search_text = search_str ? search_str : "",
     };
 
-    global_core_api->get_password_item_ids(query, [list_weak](orion::GetPasswordItemIdsReply reply){
+    global_core_api->get_password_item_ids(query, [dialog_weak, list_weak, gen](orion::GetPasswordItemIdsReply reply){
         VERIFY_LOG(reply.err);
 
-        global_core_api->get_password_items(reply.ids, [list_weak](orion::GetPasswordItemsReply reply){
-            VERIFY_LOG(reply.err);
+        auto dialog_check = dialog_weak.lock();
+        if (!dialog_check || APP_FILL_PASSWORD_DIALOG(dialog_check.get())->search_gen != gen) {
+            return;
+        }
+
+        if (reply.ids.empty()) {
+            auto list_strong = list_weak.lock();
+            if (!list_strong) return;
+            g_list_store_remove_all(G_LIST_STORE(list_strong.get()));
+            return;
+        }
+
+        global_core_api->get_password_items(reply.ids, [dialog_weak, list_weak, gen](orion::GetPasswordItemsReply items_reply){
+            VERIFY_LOG(items_reply.err);
+
+            auto dialog_strong = dialog_weak.lock();
+            if (!dialog_strong) return;
+            FillPasswordDialog* dlg = APP_FILL_PASSWORD_DIALOG(dialog_strong.get());
+            if (dlg->search_gen != gen || !dlg->selection) {
+                return;
+            }
 
             auto list_strong = list_weak.lock();
             if (!list_strong) return;
@@ -218,21 +261,163 @@ reload_items(FillPasswordDialog* dialog)
 
             g_list_store_remove_all(list);
 
-            for (orion::PasswordItemDto pass_item : reply.items) {
+            for (orion::PasswordItemDto pass_item : items_reply.items) {
                 gpointer item = passwords_columnview_item_new_from_dto(pass_item);
                 defer([item]{ g_object_unref(item); });
                 g_list_store_insert_sorted(list, item, column_view_compare_items, NULL);
             }
+
+            if (g_list_model_get_n_items(G_LIST_MODEL(list)) > 0) {
+                gtk_single_selection_set_selected(dlg->selection, 0);
+            }
         });
     });
+}
+
+static gboolean
+on_search_debounce_timeout(gpointer user_data)
+{
+    FillPasswordDialog* dialog = APP_FILL_PASSWORD_DIALOG(user_data);
+    dialog->search_debounce_id = 0;
+    reload_items(dialog);
+    return G_SOURCE_REMOVE;
 }
 
 static void
 on_search_entry_changed(GtkEditable*, gpointer user_data)
 {
     FillPasswordDialog* dialog = APP_FILL_PASSWORD_DIALOG(user_data);
+    if (!dialog->selection) {
+        return;
+    }
+    if (dialog->search_debounce_id != 0) {
+        g_source_remove(dialog->search_debounce_id);
+        dialog->search_debounce_id = 0;
+    }
+    dialog->search_debounce_id = g_timeout_add(45, on_search_debounce_timeout, dialog);
+}
 
-    reload_items(dialog);
+static void
+on_search_entry_activate(GtkEntry*, gpointer user_data)
+{
+    FillPasswordDialog* dialog = APP_FILL_PASSWORD_DIALOG(user_data);
+    if (dialog->selection &&
+        gtk_single_selection_get_selected(dialog->selection) != GTK_INVALID_LIST_POSITION) {
+        on_fill_button_clicked(nullptr, dialog);
+    }
+}
+
+static void
+on_column_view_activate(GtkColumnView*, guint position, gpointer user_data)
+{
+    FillPasswordDialog* dialog = APP_FILL_PASSWORD_DIALOG(user_data);
+    if (!dialog->selection) {
+        return;
+    }
+    gtk_single_selection_set_selected(dialog->selection, position);
+    on_fill_button_clicked(nullptr, dialog);
+}
+
+static bool
+dialog_is_widget_or_descendant_focused(GtkWidget* widget)
+{
+    if (!widget) {
+        return false;
+    }
+    if (gtk_widget_has_focus(widget)) {
+        return true;
+    }
+    GtkRoot* root = gtk_widget_get_root(widget);
+    if (!root) {
+        return false;
+    }
+    GtkWidget* focused = gtk_root_get_focus(root);
+    return focused && (focused == widget || gtk_widget_is_ancestor(focused, widget));
+}
+
+static gboolean
+on_fill_password_dialog_key_pressed(
+    GtkEventControllerKey*,
+    guint keyval,
+    guint,
+    GdkModifierType state,
+    gpointer user_data)
+{
+    FillPasswordDialog* dialog = APP_FILL_PASSWORD_DIALOG(user_data);
+    if (!dialog || !dialog->search_entry) {
+        return FALSE;
+    }
+
+    const GdkModifierType mods = static_cast<GdkModifierType>(
+        state & (GDK_CONTROL_MASK | GDK_ALT_MASK | GDK_SUPER_MASK | GDK_META_MASK)
+    );
+
+    // Ctrl+F focuses the search box
+    if ((state & GDK_CONTROL_MASK) && (keyval == GDK_KEY_f || keyval == GDK_KEY_F)) {
+        gtk_widget_grab_focus(GTK_WIDGET(dialog->search_entry));
+        gtk_editable_select_region(GTK_EDITABLE(dialog->search_entry), 0, -1);
+        return TRUE;
+    }
+
+    // Up/Down moves selection in the password list without leaving the search box
+    if (mods == 0 && (keyval == GDK_KEY_Down || keyval == GDK_KEY_Up)) {
+        if (dialog->selection) {
+            GListModel* model = G_LIST_MODEL(dialog->selection);
+            const guint n_items = g_list_model_get_n_items(model);
+            if (n_items > 0) {
+                const guint cur = gtk_single_selection_get_selected(dialog->selection);
+                guint next = 0;
+                if (cur == GTK_INVALID_LIST_POSITION) {
+                    next = 0;
+                } else if (keyval == GDK_KEY_Down) {
+                    next = std::min(cur + 1, n_items - 1);
+                } else {
+                    next = (cur > 0) ? (cur - 1) : 0;
+                }
+                gtk_single_selection_set_selected(dialog->selection, next);
+                gtk_column_view_scroll_to(dialog->column_view, next, nullptr, GTK_LIST_SCROLL_NONE, nullptr);
+                return TRUE;
+            }
+        }
+    }
+
+    // Type-anywhere-to-search: if focus wandered off search_entry (e.g. to the list),
+    // typing a printable character or BackSpace immediately routes into search_entry.
+    if (!dialog_is_widget_or_descendant_focused(GTK_WIDGET(dialog->search_entry)) && mods == 0) {
+        if (keyval == GDK_KEY_BackSpace) {
+            const char* cur = gtk_editable_get_text(GTK_EDITABLE(dialog->search_entry));
+            if (cur && cur[0] != '\0') {
+                const char* end = cur + std::strlen(cur);
+                const char* prev = g_utf8_prev_char(end);
+                std::string next(cur, static_cast<size_t>(prev - cur));
+                gtk_editable_set_text(GTK_EDITABLE(dialog->search_entry), next.c_str());
+            }
+            gtk_widget_grab_focus(GTK_WIDGET(dialog->search_entry));
+            gtk_editable_set_position(GTK_EDITABLE(dialog->search_entry), -1);
+            return TRUE;
+        }
+
+        const gunichar uni = gdk_keyval_to_unicode(keyval);
+        const bool is_space_on_button =
+            (uni == ' ') &&
+            ((dialog->cancel_button && dialog_is_widget_or_descendant_focused(dialog->cancel_button)) ||
+             (dialog->fill_button && dialog_is_widget_or_descendant_focused(GTK_WIDGET(dialog->fill_button))));
+        if (uni != 0 && !g_unichar_iscntrl(uni) && !is_space_on_button) {
+            char utf8[8] = {};
+            const int len = g_unichar_to_utf8(uni, utf8);
+            if (len > 0) {
+                const char* cur = gtk_editable_get_text(GTK_EDITABLE(dialog->search_entry));
+                std::string next = cur ? cur : "";
+                next.append(utf8, static_cast<size_t>(len));
+                gtk_editable_set_text(GTK_EDITABLE(dialog->search_entry), next.c_str());
+                gtk_widget_grab_focus(GTK_WIDGET(dialog->search_entry));
+                gtk_editable_set_position(GTK_EDITABLE(dialog->search_entry), -1);
+                return TRUE;
+            }
+        }
+    }
+
+    return FALSE;
 }
 
 static void
@@ -286,12 +471,47 @@ column_view_realize(GtkWidget* self, gpointer user_data)
     );
 }
 
+static gboolean
+focus_search_entry_idle(gpointer user_data)
+{
+    auto* weak = static_cast<orion::gtk::WeakRefWrapper*>(user_data);
+    if (auto strong = weak->lock()) {
+        FillPasswordDialog* self = APP_FILL_PASSWORD_DIALOG(strong.get());
+        if (self->search_entry && gtk_widget_get_mapped(GTK_WIDGET(self->search_entry))) {
+            gtk_widget_grab_focus(GTK_WIDGET(self->search_entry));
+            gtk_editable_set_position(GTK_EDITABLE(self->search_entry), -1);
+        }
+    }
+    return G_SOURCE_REMOVE;
+}
+
 static void
 on_fill_password_dialog_map(FillPasswordDialog* self)
 {
     if (self->chrome_card) {
         cirrus_glass_card_animate_entrance(CIRRUS_GLASS_CARD(self->chrome_card));
     }
+    if (self->search_entry) {
+        gtk_widget_grab_focus(GTK_WIDGET(self->search_entry));
+        gtk_editable_set_position(GTK_EDITABLE(self->search_entry), -1);
+        g_idle_add_full(
+            G_PRIORITY_DEFAULT_IDLE,
+            focus_search_entry_idle,
+            new orion::gtk::WeakRefWrapper(self),
+            [](gpointer p) { delete static_cast<orion::gtk::WeakRefWrapper*>(p); }
+        );
+    }
+}
+
+static void
+fill_password_dialog_dispose(GObject* obj)
+{
+    FillPasswordDialog* self = APP_FILL_PASSWORD_DIALOG(obj);
+    if (self->search_debounce_id != 0) {
+        g_source_remove(self->search_debounce_id);
+        self->search_debounce_id = 0;
+    }
+    G_OBJECT_CLASS(fill_password_dialog_parent_class)->dispose(obj);
 }
 
 static void
@@ -304,6 +524,7 @@ fill_password_dialog_init(FillPasswordDialog* self)
     wrap_in_section_card(self->list_card_host, GTK_WIDGET(self->list_card_content));
 
     GtkWidget* cancel_btn = cirrus_button_new(_("Cancel"), CK_BUTTON_SECONDARY);
+    self->cancel_button = cancel_btn;
     gtk_widget_set_size_request(cancel_btn, 88, -1);
     g_signal_connect(cancel_btn, "clicked", G_CALLBACK(on_cancel_button_clicked), self);
     gtk_box_append(self->footer_box, cancel_btn);
@@ -322,15 +543,26 @@ fill_password_dialog_init(FillPasswordDialog* self)
     g_object_unref(body);
     adw_dialog_set_child(ADW_DIALOG(self), self->chrome_card);
 
+    adw_dialog_set_focus(ADW_DIALOG(self), GTK_WIDGET(self->search_entry));
+
+    GtkEventController* key_ctrl = gtk_event_controller_key_new();
+    gtk_event_controller_set_propagation_phase(key_ctrl, GTK_PHASE_CAPTURE);
+    g_signal_connect(key_ctrl, "key-pressed", G_CALLBACK(on_fill_password_dialog_key_pressed), self);
+    gtk_widget_add_controller(GTK_WIDGET(self), key_ctrl);
+
     g_signal_connect(self, "map", G_CALLBACK(on_fill_password_dialog_map), NULL);
     g_signal_connect(self->column_view, "realize", G_CALLBACK(column_view_realize), self);
     g_signal_connect(self->column_view, "unrealize", G_CALLBACK(column_view_unrealize), self);
+    g_signal_connect(self->column_view, "activate", G_CALLBACK(on_column_view_activate), self);
     g_signal_connect(self->search_entry, "changed", G_CALLBACK(on_search_entry_changed), self);
+    g_signal_connect(self->search_entry, "activate", G_CALLBACK(on_search_entry_activate), self);
 }
 
 static void
 fill_password_dialog_class_init(FillPasswordDialogClass* klass)
 {
+    G_OBJECT_CLASS(klass)->dispose = fill_password_dialog_dispose;
+
     gtk_widget_class_set_template_from_resource(GTK_WIDGET_CLASS(klass), GRESOURCE_PREFIX "/src/window/fill_password_dialog.ui");
 
     gtk_widget_class_bind_template_child(GTK_WIDGET_CLASS(klass), FillPasswordDialog, sheet_body);

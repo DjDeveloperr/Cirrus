@@ -1239,12 +1239,15 @@ sync_popover_width(OrionAddressEntry* self)
             container_width = gtk_widget_get_width(GTK_WIDGET(root));
         }
     }
-    if (container_width > 360) {
-        target_outer_width = std::min(target_outer_width, container_width - 56);
+    if (container_width > 0) {
+        const int max_outer = (container_width > 360)
+            ? (container_width - 56)
+            : std::max(240, container_width - 24);
+        target_outer_width = std::min(target_outer_width, max_outer);
     }
 
     // Subtract CirrusGlassCard horizontal padding (2 * 8px = 16px).
-    int list_width = std::max(target_outer_width - 16, 300);
+    int list_width = std::max(220, target_outer_width - 16);
     gtk_widget_set_size_request(GTK_WIDGET(self->omnibox_list), list_width, -1);
     if (self->omnibox_clamp) {
         adw_clamp_set_maximum_size(self->omnibox_clamp, list_width);
@@ -1713,6 +1716,7 @@ rebuild_and_present_omnibox(OrionAddressEntry* self)
     sync_popover_width(self);
 
     if (gtk_widget_get_native(GTK_WIDGET(self))) {
+        orion::gtk::clamp_popover_to_window(self->omnibox_popover, GTK_WIDGET(self), 10, 12);
         if (!gtk_widget_get_visible(GTK_WIDGET(self->omnibox_popover))) {
             gtk_popover_popup(self->omnibox_popover);
             if (self->omnibox_glass_card) {
@@ -2372,7 +2376,9 @@ on_legacy_pointer_event(
         if (should_select && gtk_entry_get_text_length(GTK_ENTRY(self)) > 0) {
             g_idle_add_once([](gpointer data) {
                 OrionAddressEntry* entry = ORION_ADDRESS_ENTRY(data);
-                if (entry->focus_within && gtk_entry_get_text_length(GTK_ENTRY(entry)) > 0) {
+                if (entry->focus_within &&
+                    (!entry->state || !entry->state->user_is_editing) &&
+                    gtk_entry_get_text_length(GTK_ENTRY(entry)) > 0) {
                     gtk_editable_select_region(GTK_EDITABLE(entry), 0, -1);
                 }
                 g_object_unref(entry);
@@ -2481,6 +2487,10 @@ on_focus_leave(GtkEventControllerFocus* /*controller*/, OrionAddressEntry* self)
     gtk_editable_select_region(GTK_EDITABLE(self), 0, 0);
     gtk_editable_set_position(GTK_EDITABLE(self), 0);
     queue_titlebar_glass_redraw(self);
+
+    if (root && MAIN_IS_WINDOW(root)) {
+        main_window_maybe_rehide_toolbar_after_address_focus(MAIN_WINDOW(root));
+    }
 }
 
 static void
@@ -2708,17 +2718,53 @@ void
 orion_address_entry_focus_and_select(OrionAddressEntry* self)
 {
     g_return_if_fail(ORION_IS_ADDRESS_ENTRY(self));
+    const bool already_editing = self->focus_within && self->state && self->state->user_is_editing;
+    if (already_editing) {
+        return;
+    }
     if (self->state) {
         self->state->pointer_pressed_inside = false;
         self->state->select_all_on_release = false;
-        if (!self->focus_within || !self->state->user_is_editing) {
-            restore_full_url_for_focus(self);
+        restore_full_url_for_focus(self);
+    }
+    if (gtk_widget_grab_focus(GTK_WIDGET(self))) {
+        if (gtk_entry_get_text_length(GTK_ENTRY(self)) > 0) {
+            gtk_editable_select_region(GTK_EDITABLE(self), 0, -1);
         }
+    } else {
+        // When the top toolbar revealer was just unhidden (focus mode / fullscreen auto-hide),
+        // wait one idle pass for mapping before grabbing focus.
+        g_idle_add_once([](gpointer data) {
+            OrionAddressEntry* entry = ORION_ADDRESS_ENTRY(data);
+            if (!entry->state || !entry->state->user_is_editing) {
+                if (gtk_widget_grab_focus(GTK_WIDGET(entry)) &&
+                    gtk_entry_get_text_length(GTK_ENTRY(entry)) > 0) {
+                    gtk_editable_select_region(GTK_EDITABLE(entry), 0, -1);
+                }
+            }
+            g_object_unref(entry);
+        }, g_object_ref(self));
     }
-    gtk_widget_grab_focus(GTK_WIDGET(self));
-    if (gtk_entry_get_text_length(GTK_ENTRY(self)) > 0) {
-        gtk_editable_select_region(GTK_EDITABLE(self), 0, -1);
-    }
+}
+
+gboolean
+orion_address_entry_is_editing(OrionAddressEntry* self)
+{
+    g_return_val_if_fail(ORION_IS_ADDRESS_ENTRY(self), FALSE);
+    return (self->focus_within && self->state && self->state->user_is_editing) ? TRUE : FALSE;
+}
+
+gboolean
+orion_address_entry_is_omnibox_popover_open(OrionAddressEntry* self)
+{
+    g_return_val_if_fail(ORION_IS_ADDRESS_ENTRY(self), FALSE);
+    return (self->focus_within &&
+            self->state &&
+            self->omnibox_popover &&
+            gtk_widget_get_visible(GTK_WIDGET(self->omnibox_popover)) &&
+            !self->state->presented_items.empty())
+        ? TRUE
+        : FALSE;
 }
 
 void
@@ -2927,10 +2973,10 @@ on_observed_tab_page_loading_notify(GObject* /*page*/, GParamSpec* /*pspec*/, Or
     on_root_uri_notify(self);
 }
 
-static void
+static bool
 sync_observed_selected_page(OrionAddressEntry* self, MainWindow* win)
 {
-    if (!self || !self->state) return;
+    if (!self || !self->state) return false;
     ensure_tab_observers_inited(self->state);
 
     AdwTabPage* page = nullptr;
@@ -2954,14 +3000,28 @@ sync_observed_selected_page(OrionAddressEntry* self, MainWindow* win)
     }
 
     sync_observed_webview(self, win);
+    return !same;
 }
 
 static void
 on_adw_tab_view_selected_page_notify(GObject* /*adw_view*/, GParamSpec* /*pspec*/, OrionAddressEntry* self)
 {
+    bool page_changed = false;
     GtkRoot* root = gtk_widget_get_root(GTK_WIDGET(self));
     if (root && MAIN_IS_WINDOW(root)) {
-        sync_observed_selected_page(self, MAIN_WINDOW(root));
+        page_changed = sync_observed_selected_page(self, MAIN_WINDOW(root));
+    }
+    if (page_changed) {
+        orion_address_entry_popdown(self);
+        if (self->state) {
+            self->state->user_is_editing = false;
+            self->state->has_inline_completion = false;
+            self->state->inline_completed_text.clear();
+            self->state->inline_completed_url.clear();
+            self->state->inline_completed_title.clear();
+            self->state->raw_typed_text.clear();
+        }
+        clear_pending_navigation(self);
     }
     on_root_uri_notify(self);
 }
@@ -3112,6 +3172,7 @@ orion_address_entry_size_allocate(GtkWidget* widget, int width, int height, int 
     OrionAddressEntry* self = ORION_ADDRESS_ENTRY(widget);
     if (self->omnibox_popover && gtk_widget_get_visible(GTK_WIDGET(self->omnibox_popover))) {
         sync_popover_width(self);
+        orion::gtk::clamp_popover_to_window(self->omnibox_popover, GTK_WIDGET(self), 10, 12);
         gtk_popover_present(self->omnibox_popover);
     }
 }
@@ -3176,6 +3237,7 @@ orion_address_entry_init(OrionAddressEntry* self)
     gtk_popover_set_autohide(self->omnibox_popover, FALSE);
     gtk_widget_set_focusable(GTK_WIDGET(self->omnibox_popover), FALSE);
     gtk_widget_add_css_class(GTK_WIDGET(self->omnibox_popover), "cirrus-popover");
+    orion::gtk::install_popover_window_clamp(self->omnibox_popover, 10, 12);
 
     self->omnibox_list = GTK_LIST_BOX(gtk_list_box_new());
     gtk_list_box_set_selection_mode(self->omnibox_list, GTK_SELECTION_SINGLE);

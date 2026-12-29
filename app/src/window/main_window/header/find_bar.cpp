@@ -115,7 +115,7 @@ find_bar_close(FindBar* self)
     OrionWebviewTabContent* content = main_window_get_current_tab_content(win);
     if (!content) return;
 #if defined(ENABLE_WEBKIT) && ENABLE_WEBKIT
-    if (WebKitWebView* webview = orion_webview_tab_content_get_webview(content))
+    if (WebKitWebView* webview = orion_webview_tab_content_get_displayed_webview(content))
     {
         gtk_widget_grab_focus(GTK_WIDGET(webview));
         return;

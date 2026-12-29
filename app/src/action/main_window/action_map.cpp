@@ -210,6 +210,7 @@ static std::vector<ActionCallback> action_callbacks
 	ACTION(zoom_in),
 	ACTION(zoom_out),
 	ACTION(toggle_full_screen),
+	STATEFUL_ACTION(toggle_caret_browsing, false),
 	ACTION(show_blocked_popups),
 
 	// Main Menu: History
@@ -491,6 +492,9 @@ static std::vector<ActionCallback> action_callbacks
     ACTION(handle_ctrl_num_8),
     ACTION(handle_ctrl_num_9),
     ACTION(select_address_entry),
+    ACTION(cycle_focus_forward),
+    ACTION(cycle_focus_backward),
+    ACTION(show_shortcuts),
     ACTION(open_start_page),
     ACTION(show_page_tweaks),
     ACTION(show_privacy),

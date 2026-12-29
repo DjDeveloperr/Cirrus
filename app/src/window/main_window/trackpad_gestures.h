@@ -124,7 +124,8 @@ private:
     bool is_touchpad_scroll_event(GtkEventController* ctrl) const;
     void begin_scroll_gesture(double widget_x, double widget_y, bool has_pos);
     bool try_enter_horizontal_swipe();
-    void finish_scroll_gesture();
+    void finish_scroll_gesture(bool cancelled = false);
+    void execute_pending_navigation();
     void update_swipe_visuals();
     void start_pill_animation(PillAnimMode mode, bool is_back);
     void stop_pill_animation();
@@ -147,7 +148,8 @@ private:
 
     gboolean handle_pinch_begin(bool ctrl_held);
     gboolean handle_pinch_update(double scale, bool ctrl_held);
-    gboolean handle_pinch_end();
+    gboolean handle_pinch_end(bool cancelled);
+    void cancel_active_pinch();
     AdwTabPage* pick_overview_page_at_cursor() const;
     void select_overview_pinch_target_and_close();
     void start_pinch_reset_animation();
@@ -178,12 +180,14 @@ private:
     double m_accum_dx = 0.0;
     double m_accum_dy = 0.0;
     double m_swipe_raw_distance = 0.0;
+    double m_swipe_reverse_accum = 0.0;
     double m_last_swipe_vel_x = 0.0;
     gint64 m_gesture_start_us = 0;
     gint64 m_last_swipe_event_us = 0;
 
     // Async JS scroll-edge probe state
     uint64_t m_probe_generation = 0;
+    uint64_t m_initial_probe_generation = 0;
     bool m_probe_ready = false;
     bool m_horiz_probe_ready = false;
     bool m_probe_in_flight = false;
@@ -210,7 +214,9 @@ private:
     bool m_pull_refresh_probe_pending = false;
     bool m_pull_refresh_active = false;
     bool m_pull_refresh_armed = false;
+    bool m_rubber_spring_allow_refresh = false;
     bool m_refresh_spin_out = false;
+    double m_scrolled_down_from_top_px = 0.0;
     double m_refresh_angle_deg = 0.0;
     double m_refresh_spin_vel_deg = 0.0;
     GtkWidget* m_pull_refresh_icon = nullptr;

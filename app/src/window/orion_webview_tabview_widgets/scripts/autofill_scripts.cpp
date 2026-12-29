@@ -372,10 +372,29 @@ get_input_focus_script()
     return hosts;
   }
 
+  function getDeepActiveElement() {
+    let active = document.activeElement;
+    let depth = 0;
+    while (active && active.shadowRoot && active.shadowRoot.activeElement && depth++ < 8) {
+      active = active.shadowRoot.activeElement;
+    }
+    return active;
+  }
+
   function resolveFocusedInput(e) {
     let el = (e && typeof e.composedPath === 'function' && e.composedPath().length > 0)
       ? e.composedPath()[0]
       : (e ? e.target : null);
+
+    // Handle clicking a <label> associated with an <input>
+    if (el && el.tagName !== 'INPUT') {
+      if (el.tagName === 'LABEL' && el.control) {
+        el = el.control;
+      } else if (typeof el.closest === 'function') {
+        const label = el.closest('label');
+        if (label && label.control) el = label.control;
+      }
+    }
 
     // Unwrap delegatesFocus custom elements (e.g. Reddit <faceplate-text-input>)
     let depth = 0;
@@ -464,9 +483,14 @@ get_input_focus_script()
     return hasSiblingPasswordField(el);
   }
 
-  function autofillFocusHandler(e) {
+  let pointerDownFocusedEl = null;
+  let pointerDownX = 0;
+  let pointerDownY = 0;
+  let lastNotifiedEl = null;
+  let lastNotifiedAt = 0;
+
+  function notifyInputFocus(el, source) {
     if (window.__orionAutofilling) return;
-    const el = resolveFocusedInput(e);
     if (!el || el.disabled || el.readOnly) return;
 
     const htmlType = (el.type || 'text').toLowerCase();
@@ -482,8 +506,16 @@ get_input_focus_script()
 
     if (type === 'other') return;
 
+    const now = Date.now();
+    if (source === 'click' && el === lastNotifiedEl && (now - lastNotifiedAt) < 250) {
+      return;
+    }
+
     const rect = el.getBoundingClientRect();
     if (rect.width <= 1 || rect.height <= 1) return;
+
+    lastNotifiedEl = el;
+    lastNotifiedAt = now;
 
     window.webkit.messageHandlers.inputFocus.postMessage({
       type: type,
@@ -498,8 +530,61 @@ get_input_focus_script()
     });
   }
 
-  // Capture phase so modals/Web Components calling stopPropagation() cannot swallow focusin
+  function autofillFocusHandler(e) {
+    // focusin means focus just moved into this element; clear any pending re-click state
+    // so the click event from the same gesture will never double-trigger the popover.
+    pointerDownFocusedEl = null;
+    const el = resolveFocusedInput(e);
+    if (!el) return;
+    notifyInputFocus(el, 'focusin');
+  }
+
+  function autofillFocusOutHandler() {
+    lastNotifiedEl = null;
+    lastNotifiedAt = 0;
+  }
+
+  // Capture whether the target input was ALREADY focused before this pointer gesture
+  // changes focus. This cleanly distinguishes re-clicking a focused field (autofocused on
+  // page load or after dismissing the popover) from clicking an unfocused field.
+  function autofillPointerDownHandler(e) {
+    if (e.button !== 0) {
+      pointerDownFocusedEl = null;
+      return;
+    }
+    const el = resolveFocusedInput(e);
+    if (el && getDeepActiveElement() === el) {
+      pointerDownFocusedEl = el;
+      pointerDownX = e.clientX || 0;
+      pointerDownY = e.clientY || 0;
+    } else {
+      pointerDownFocusedEl = null;
+    }
+  }
+
+  function autofillClickHandler(e) {
+    if (e.button !== 0) return;
+    const wasFocusedEl = pointerDownFocusedEl;
+    pointerDownFocusedEl = null;
+    if (!wasFocusedEl) return;
+
+    const el = resolveFocusedInput(e);
+    if (!el || el !== wasFocusedEl) return;
+    if (getDeepActiveElement() !== el) return;
+
+    // Avoid reopening when dragging to select text inside the input.
+    const dx = (e.clientX || 0) - pointerDownX;
+    const dy = (e.clientY || 0) - pointerDownY;
+    if (Math.hypot(dx, dy) >= 8) return;
+
+    notifyInputFocus(el, 'click');
+  }
+
+  // Capture phase so modals/Web Components calling stopPropagation() cannot swallow events
   document.addEventListener('focusin', autofillFocusHandler, true);
+  document.addEventListener('focusout', autofillFocusOutHandler, true);
+  document.addEventListener('pointerdown', autofillPointerDownHandler, true);
+  document.addEventListener('click', autofillClickHandler, true);
 })();
 )";
 }

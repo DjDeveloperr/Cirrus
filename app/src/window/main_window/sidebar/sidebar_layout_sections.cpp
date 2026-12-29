@@ -18,6 +18,7 @@
 
 #include "sidebar_current_window_tabs_view.h"
 #include "util/design_util.h"
+#include "util/dialog_util.h"
 #include "util/favorites_util.h"
 #include "util/menu_util.h"
 #include "util/favicon_util.h"
@@ -465,6 +466,8 @@ on_favorite_tile_secondary_released(GtkGestureClick* gesture, int n_press, doubl
     GdkRectangle rect{static_cast<int>(x), static_cast<int>(y), 1, 1};
     gtk_popover_set_pointing_to(GTK_POPOVER(popover), &rect);
     gtk_popover_set_has_arrow(GTK_POPOVER(popover), FALSE);
+    orion::gtk::install_popover_window_clamp(GTK_POPOVER(popover), 0, 8);
+    orion::gtk::clamp_popover_to_window(GTK_POPOVER(popover), tile, 0, 8);
     gtk_popover_popup(GTK_POPOVER(popover));
     gtk_gesture_set_state(GTK_GESTURE(gesture), GTK_EVENT_SEQUENCE_CLAIMED);
 }

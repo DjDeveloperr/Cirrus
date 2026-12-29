@@ -53,6 +53,85 @@ has_compositor_glass_ancestor(GtkWidget* widget)
     return win && gtk_widget_has_css_class(win, "orion-compositor-glass");
 }
 
+inline GdkRGBA
+resolve_focus_accent_rgba(GtkWidget* widget, bool dark)
+{
+    GdkRGBA accent = dark
+        ? GdkRGBA{0.039f, 0.518f, 1.000f, 1.0f}  // #0A84FF
+        : GdkRGBA{0.000f, 0.478f, 1.000f, 1.0f}; // #007AFF
+    if (AdwStyleManager* sm = adw_style_manager_get_default()) {
+        if (adw_style_manager_get_system_supports_accent_colors(sm)) {
+            const AdwAccentColor ac = adw_style_manager_get_accent_color(sm);
+            if (ac != ADW_ACCENT_COLOR_BLUE) {
+                adw_accent_color_to_rgba(ac, &accent);
+            }
+        }
+    }
+    if (widget) {
+        if (GtkRoot* root = gtk_widget_get_root(widget);
+            root && GTK_IS_WIDGET(root) && gtk_widget_has_css_class(GTK_WIDGET(root), "orion-hc")) {
+            accent.alpha = 1.0f;
+        }
+    }
+    return accent;
+}
+
+// Draws a crisp, Safari/macOS-style keyboard-only focus ring around `rect`.
+// Strictly gated on gtk_widget_has_visible_focus() so mouse clicks never paint focus boxes.
+inline void
+draw_keyboard_focus_ring(
+    GtkWidget* widget,
+    GtkSnapshot* snapshot,
+    const graphene_rect_t* rect,
+    float radius,
+    bool dark)
+{
+    if (!widget || !snapshot || !rect) return;
+    if (!gtk_widget_has_visible_focus(widget) || !gtk_widget_is_sensitive(widget)) return;
+    if (rect->size.width <= 1.0f || rect->size.height <= 1.0f) return;
+
+    const GdkRGBA accent = resolve_focus_accent_rgba(widget, dark);
+    const float outset = 1.0f;
+    const graphene_rect_t ring_rect = GRAPHENE_RECT_INIT(
+        rect->origin.x - outset,
+        rect->origin.y - outset,
+        rect->size.width + outset * 2.0f,
+        rect->size.height + outset * 2.0f);
+    const float max_r = 0.5f * std::min(ring_rect.size.width, ring_rect.size.height);
+    const float ring_r = std::clamp(radius + outset, 0.0f, max_r);
+
+    // Soft outer accent halo
+    GskRoundedRect halo_rr;
+    gsk_rounded_rect_init_from_rect(&halo_rr, &ring_rect, ring_r);
+    GdkRGBA halo_col = accent;
+    halo_col.alpha = dark ? 0.34f : 0.28f;
+    gtk_snapshot_append_outset_shadow(snapshot, &halo_rr, &halo_col, 0.0f, 0.0f, 2.0f, 4.0f);
+
+    // Crisp 2px translucent accent stroke matching the control's squircle/capsule curvature
+    GdkRGBA stroke_top = accent;
+    stroke_top.alpha = dark ? 0.90f : 0.84f;
+    GdkRGBA stroke_bot = accent;
+    stroke_bot.alpha = dark ? 0.80f : 0.74f;
+    draw_squircle_rim(snapshot, &ring_rect, ring_r, 2.0f, &stroke_top, &stroke_bot);
+}
+
+void
+on_focus_visible_state_flags_changed(GtkWidget* widget, GtkStateFlags previous_flags, gpointer)
+{
+    const GtkStateFlags current = gtk_widget_get_state_flags(widget);
+    if (((current ^ previous_flags) & (GTK_STATE_FLAG_FOCUS_VISIBLE | GTK_STATE_FLAG_FOCUSED)) != 0) {
+        gtk_widget_queue_draw(widget);
+    }
+}
+
+inline void
+attach_focus_ring_redraw(GtkWidget* widget)
+{
+    g_signal_connect(
+        widget, "state-flags-changed",
+        G_CALLBACK(on_focus_visible_state_flags_changed), nullptr);
+}
+
 } // namespace
 
 /* =========================================================================
@@ -209,6 +288,26 @@ cirrus_glass_card_snapshot(GtkWidget* widget, GtkSnapshot* snapshot)
     }
 }
 
+static gboolean
+cirrus_glass_card_focus(GtkWidget* widget, GtkDirectionType direction)
+{
+    auto* self = CIRRUS_GLASS_CARD(widget);
+    if (!self->child || !gtk_widget_get_visible(self->child)) {
+        return FALSE;
+    }
+    return gtk_widget_child_focus(self->child, direction);
+}
+
+static gboolean
+cirrus_glass_card_grab_focus(GtkWidget* widget)
+{
+    auto* self = CIRRUS_GLASS_CARD(widget);
+    if (!self->child || !gtk_widget_get_visible(self->child)) {
+        return FALSE;
+    }
+    return gtk_widget_grab_focus(self->child);
+}
+
 static void
 cirrus_glass_card_dispose(GObject* object)
 {
@@ -228,6 +327,8 @@ cirrus_glass_card_class_init(CirrusGlassCardClass* klass)
     wc->measure = cirrus_glass_card_measure;
     wc->size_allocate = cirrus_glass_card_size_allocate;
     wc->snapshot = cirrus_glass_card_snapshot;
+    wc->focus = cirrus_glass_card_focus;
+    wc->grab_focus = cirrus_glass_card_grab_focus;
 }
 
 static void
@@ -574,6 +675,8 @@ cirrus_button_snapshot(GtkWidget* widget, GtkSnapshot* snapshot)
 
     gtk_snapshot_restore(snapshot);
 
+    draw_keyboard_focus_ring(widget, snapshot, &rect, radius, dark);
+
     if (!sensitive) {
         gtk_snapshot_pop(snapshot);
     }
@@ -629,6 +732,7 @@ cirrus_button_init(CirrusButton* self)
 
     gtk_widget_set_focusable(GTK_WIDGET(self), TRUE);
     gtk_widget_set_cursor_from_name(GTK_WIDGET(self), "pointer");
+    attach_focus_ring_redraw(GTK_WIDGET(self));
 
     GtkEventController* motion = gtk_event_controller_motion_new();
     g_signal_connect(motion, "enter", G_CALLBACK(btn_on_enter), self);
@@ -900,6 +1004,8 @@ cirrus_switch_snapshot(GtkWidget* widget, GtkSnapshot* snapshot)
     const GdkRGBA knob_bot{0.93f, 0.94f, 0.96f, 0.99f};
     draw_squircle_gradient(snapshot, &knob_rect, knob_r, &knob_top, &knob_bot);
 
+    draw_keyboard_focus_ring(widget, snapshot, &track_rect, track_r, dark);
+
     if (!sensitive) {
         gtk_snapshot_pop(snapshot);
     }
@@ -940,6 +1046,7 @@ cirrus_switch_init(CirrusSwitch* self)
     gtk_widget_set_focusable(GTK_WIDGET(self), TRUE);
     gtk_widget_set_valign(GTK_WIDGET(self), GTK_ALIGN_CENTER);
     gtk_widget_set_cursor_from_name(GTK_WIDGET(self), "pointer");
+    attach_focus_ring_redraw(GTK_WIDGET(self));
 
     GtkGesture* click = gtk_gesture_click_new();
     gtk_gesture_single_set_button(GTK_GESTURE_SINGLE(click), 1);
@@ -1303,15 +1410,71 @@ seg_on_leave(GtkEventControllerMotion*, gpointer user_data)
 }
 
 static void
+seg_select_and_emit(CirrusSegmented* self, guint next_idx)
+{
+    if (!self->labels || self->labels->empty()) return;
+    const guint clamped = std::min<guint>(next_idx, static_cast<guint>(self->labels->size() - 1));
+    if (clamped != self->selected) {
+        cirrus_segmented_set_selected(self, clamped);
+        g_signal_emit(self, seg_signals[SEG_SIG_SELECTED_CHANGED], 0, self->selected);
+    }
+}
+
+static void
 seg_on_released(GtkGestureClick*, int, double x, double y, gpointer user_data)
 {
     auto* self = CIRRUS_SEGMENTED(user_data);
+    if (!gtk_widget_is_sensitive(GTK_WIDGET(self))) return;
     const double h = gtk_widget_get_height(GTK_WIDGET(self));
     if (y < 0.0 || y > h) return;
     const int idx = seg_index_at_x(self, x);
-    if (idx >= 0 && static_cast<guint>(idx) != self->selected) {
-        cirrus_segmented_set_selected(self, static_cast<guint>(idx));
-        g_signal_emit(self, seg_signals[SEG_SIG_SELECTED_CHANGED], 0, self->selected);
+    if (idx >= 0) {
+        seg_select_and_emit(self, static_cast<guint>(idx));
+    }
+}
+
+static gboolean
+seg_on_key_pressed(GtkEventControllerKey*, guint keyval, guint, GdkModifierType, gpointer user_data)
+{
+    auto* self = CIRRUS_SEGMENTED(user_data);
+    if (!gtk_widget_is_sensitive(GTK_WIDGET(self)) || !self->labels || self->labels->empty()) {
+        return FALSE;
+    }
+    const guint n = static_cast<guint>(self->labels->size());
+    switch (keyval) {
+        case GDK_KEY_Left:
+        case GDK_KEY_KP_Left:
+        case GDK_KEY_Up:
+        case GDK_KEY_KP_Up: {
+            const guint prev = (self->selected == 0) ? (n - 1) : (self->selected - 1);
+            seg_select_and_emit(self, prev);
+            return TRUE;
+        }
+        case GDK_KEY_Right:
+        case GDK_KEY_KP_Right:
+        case GDK_KEY_Down:
+        case GDK_KEY_KP_Down: {
+            const guint next = (self->selected + 1) % n;
+            seg_select_and_emit(self, next);
+            return TRUE;
+        }
+        case GDK_KEY_Home:
+        case GDK_KEY_KP_Home:
+            seg_select_and_emit(self, 0);
+            return TRUE;
+        case GDK_KEY_End:
+        case GDK_KEY_KP_End:
+            seg_select_and_emit(self, n - 1);
+            return TRUE;
+        case GDK_KEY_space:
+        case GDK_KEY_Return:
+        case GDK_KEY_KP_Enter:
+            if (n > 1) {
+                seg_select_and_emit(self, (self->selected + 1) % n);
+            }
+            return TRUE;
+        default:
+            return FALSE;
     }
 }
 
@@ -1391,6 +1554,8 @@ cirrus_segmented_snapshot(GtkWidget* widget, GtkSnapshot* snapshot)
             &col, 12.0f, is_sel ? PANGO_WEIGHT_SEMIBOLD : PANGO_WEIGHT_MEDIUM,
             PANGO_ALIGN_CENTER, true);
     }
+
+    draw_keyboard_focus_ring(widget, snapshot, &track, track_r, dark);
 }
 
 static void
@@ -1423,6 +1588,7 @@ cirrus_segmented_class_init(CirrusSegmentedClass* klass)
     GtkWidgetClass* wc = GTK_WIDGET_CLASS(klass);
     wc->measure = cirrus_segmented_measure;
     wc->snapshot = cirrus_segmented_snapshot;
+    gtk_widget_class_set_accessible_role(wc, GTK_ACCESSIBLE_ROLE_RADIO_GROUP);
 
     seg_signals[SEG_SIG_SELECTED_CHANGED] = g_signal_new(
         "selected-changed", G_TYPE_FROM_CLASS(klass), G_SIGNAL_RUN_FIRST,
@@ -1435,7 +1601,9 @@ cirrus_segmented_init(CirrusSegmented* self)
     self->labels = new std::vector<std::string>();
     self->hovered_index = -1;
     self->thumb_spring.snap(0.0f);
+    gtk_widget_set_focusable(GTK_WIDGET(self), TRUE);
     gtk_widget_set_cursor_from_name(GTK_WIDGET(self), "pointer");
+    attach_focus_ring_redraw(GTK_WIDGET(self));
 
     GtkEventController* motion = gtk_event_controller_motion_new();
     g_signal_connect(motion, "motion", G_CALLBACK(seg_on_motion), self);
@@ -1446,6 +1614,10 @@ cirrus_segmented_init(CirrusSegmented* self)
     gtk_gesture_single_set_button(GTK_GESTURE_SINGLE(click), 1);
     g_signal_connect(click, "released", G_CALLBACK(seg_on_released), self);
     gtk_widget_add_controller(GTK_WIDGET(self), GTK_EVENT_CONTROLLER(click));
+
+    GtkEventController* key = gtk_event_controller_key_new();
+    g_signal_connect(key, "key-pressed", G_CALLBACK(seg_on_key_pressed), self);
+    gtk_widget_add_controller(GTK_WIDGET(self), key);
 }
 
 GtkWidget*
@@ -1561,15 +1733,68 @@ sld_ensure_tick(CirrusSlider* self)
 }
 
 static void
+sld_set_value_and_emit(CirrusSlider* self, double target)
+{
+    const double next = std::clamp(target, self->min_val, self->max_val);
+    if (std::fabs(next - self->value) > 1e-5) {
+        self->value = next;
+        gtk_widget_queue_draw(GTK_WIDGET(self));
+        g_signal_emit(self, sld_signals[SLD_SIG_VALUE_CHANGED], 0, self->value);
+    }
+}
+
+static void
 sld_update_from_x(CirrusSlider* self, double x)
 {
     const double w = std::max(1.0, static_cast<double>(gtk_widget_get_width(GTK_WIDGET(self))) - 18.0);
     const double frac = std::clamp((x - 9.0) / w, 0.0, 1.0);
     const double next = self->min_val + frac * (self->max_val - self->min_val);
-    if (std::fabs(next - self->value) > 1e-5) {
-        self->value = next;
-        gtk_widget_queue_draw(GTK_WIDGET(self));
-        g_signal_emit(self, sld_signals[SLD_SIG_VALUE_CHANGED], 0, self->value);
+    sld_set_value_and_emit(self, next);
+}
+
+static gboolean
+sld_on_key_pressed(GtkEventControllerKey*, guint keyval, guint, GdkModifierType state, gpointer user_data)
+{
+    auto* self = CIRRUS_SLIDER(user_data);
+    if (!gtk_widget_is_sensitive(GTK_WIDGET(self))) return FALSE;
+    const double range = self->max_val - self->min_val;
+    if (range <= 0.0) return FALSE;
+
+    const bool shift = (state & GDK_SHIFT_MASK) != 0;
+    const double step = range * (shift ? 0.10 : 0.05);
+    const double page_step = range * 0.15;
+
+    switch (keyval) {
+        case GDK_KEY_Left:
+        case GDK_KEY_KP_Left:
+        case GDK_KEY_Down:
+        case GDK_KEY_KP_Down:
+            sld_set_value_and_emit(self, self->value - step);
+            return TRUE;
+        case GDK_KEY_Right:
+        case GDK_KEY_KP_Right:
+        case GDK_KEY_Up:
+        case GDK_KEY_KP_Up:
+            sld_set_value_and_emit(self, self->value + step);
+            return TRUE;
+        case GDK_KEY_Page_Down:
+        case GDK_KEY_KP_Page_Down:
+            sld_set_value_and_emit(self, self->value - page_step);
+            return TRUE;
+        case GDK_KEY_Page_Up:
+        case GDK_KEY_KP_Page_Up:
+            sld_set_value_and_emit(self, self->value + page_step);
+            return TRUE;
+        case GDK_KEY_Home:
+        case GDK_KEY_KP_Home:
+            sld_set_value_and_emit(self, self->min_val);
+            return TRUE;
+        case GDK_KEY_End:
+        case GDK_KEY_KP_End:
+            sld_set_value_and_emit(self, self->max_val);
+            return TRUE;
+        default:
+            return FALSE;
     }
 }
 
@@ -1672,6 +1897,9 @@ cirrus_slider_snapshot(GtkWidget* widget, GtkSnapshot* snapshot)
     const GdkRGBA kt{1.0f, 1.0f, 1.0f, 0.99f};
     const GdkRGBA kb{0.92f, 0.93f, 0.95f, 0.99f};
     draw_squircle_gradient(snapshot, &knob, knob_d * 0.5f, &kt, &kb);
+
+    const graphene_rect_t focus_rect = GRAPHENE_RECT_INIT(1.0f, 1.0f, w - 2.0f, h - 2.0f);
+    draw_keyboard_focus_ring(widget, snapshot, &focus_rect, (h - 2.0f) * 0.5f, dark);
 }
 
 static void
@@ -1694,6 +1922,7 @@ cirrus_slider_class_init(CirrusSliderClass* klass)
     GtkWidgetClass* wc = GTK_WIDGET_CLASS(klass);
     wc->measure = cirrus_slider_measure;
     wc->snapshot = cirrus_slider_snapshot;
+    gtk_widget_class_set_accessible_role(wc, GTK_ACCESSIBLE_ROLE_SLIDER);
 
     sld_signals[SLD_SIG_VALUE_CHANGED] = g_signal_new(
         "value-changed", G_TYPE_FROM_CLASS(klass), G_SIGNAL_RUN_FIRST,
@@ -1707,7 +1936,9 @@ cirrus_slider_init(CirrusSlider* self)
     self->max_val = 1.0;
     self->value = 0.5;
     self->hover_spring.snap(0.0f);
+    gtk_widget_set_focusable(GTK_WIDGET(self), TRUE);
     gtk_widget_set_cursor_from_name(GTK_WIDGET(self), "pointer");
+    attach_focus_ring_redraw(GTK_WIDGET(self));
 
     GtkEventController* motion = gtk_event_controller_motion_new();
     g_signal_connect(motion, "enter", G_CALLBACK(sld_on_enter), self);
@@ -1719,6 +1950,10 @@ cirrus_slider_init(CirrusSlider* self)
     g_signal_connect(drag, "drag-update", G_CALLBACK(sld_on_drag_update), self);
     g_signal_connect(drag, "drag-end", G_CALLBACK(sld_on_drag_end), self);
     gtk_widget_add_controller(GTK_WIDGET(self), GTK_EVENT_CONTROLLER(drag));
+
+    GtkEventController* key = gtk_event_controller_key_new();
+    g_signal_connect(key, "key-pressed", G_CALLBACK(sld_on_key_pressed), self);
+    gtk_widget_add_controller(GTK_WIDGET(self), key);
 }
 
 GtkWidget*
@@ -1818,7 +2053,21 @@ static void
 lp_on_released(GtkGestureClick*, int, double, double, gpointer user_data)
 {
     auto* self = CIRRUS_LAYOUT_PREVIEW(user_data);
+    if (!gtk_widget_is_sensitive(GTK_WIDGET(self))) return;
     g_signal_emit(self, lp_signals[LP_SIG_CLICKED], 0);
+}
+
+static gboolean
+lp_on_key_pressed(GtkEventControllerKey*, guint keyval, guint, GdkModifierType, gpointer user_data)
+{
+    if (keyval == GDK_KEY_space || keyval == GDK_KEY_Return || keyval == GDK_KEY_KP_Enter) {
+        auto* self = CIRRUS_LAYOUT_PREVIEW(user_data);
+        if (gtk_widget_is_sensitive(GTK_WIDGET(self))) {
+            g_signal_emit(self, lp_signals[LP_SIG_CLICKED], 0);
+            return TRUE;
+        }
+    }
+    return FALSE;
 }
 
 static void
@@ -1863,6 +2112,8 @@ cirrus_layout_preview_snapshot(GtkWidget* widget, GtkSnapshot* snapshot)
             : GdkRGBA{0.10f, 0.11f, 0.14f, 0.82f * sel};
         draw_squircle_rim(snapshot, &card, 11.0f, 2.0f, &ring, &ring);
     }
+
+    draw_keyboard_focus_ring(widget, snapshot, &card, 11.0f, dark);
 
     // Wireframe browser chrome inside the preview card
     const float ix = card.origin.x + 7.0f;
@@ -1964,6 +2215,7 @@ cirrus_layout_preview_class_init(CirrusLayoutPreviewClass* klass)
     GtkWidgetClass* wc = GTK_WIDGET_CLASS(klass);
     wc->measure = cirrus_layout_preview_measure;
     wc->snapshot = cirrus_layout_preview_snapshot;
+    gtk_widget_class_set_accessible_role(wc, GTK_ACCESSIBLE_ROLE_RADIO);
 
     lp_signals[LP_SIG_CLICKED] = g_signal_new(
         "clicked", G_TYPE_FROM_CLASS(klass), G_SIGNAL_RUN_FIRST,
@@ -1976,7 +2228,9 @@ cirrus_layout_preview_init(CirrusLayoutPreview* self)
     self->label = new std::string();
     self->hover_spring.snap(0.0f);
     self->select_spring.snap(0.0f);
+    gtk_widget_set_focusable(GTK_WIDGET(self), TRUE);
     gtk_widget_set_cursor_from_name(GTK_WIDGET(self), "pointer");
+    attach_focus_ring_redraw(GTK_WIDGET(self));
 
     GtkEventController* motion = gtk_event_controller_motion_new();
     g_signal_connect(motion, "enter", G_CALLBACK(lp_on_enter), self);
@@ -1987,6 +2241,10 @@ cirrus_layout_preview_init(CirrusLayoutPreview* self)
     gtk_gesture_single_set_button(GTK_GESTURE_SINGLE(click), 1);
     g_signal_connect(click, "released", G_CALLBACK(lp_on_released), self);
     gtk_widget_add_controller(GTK_WIDGET(self), GTK_EVENT_CONTROLLER(click));
+
+    GtkEventController* key = gtk_event_controller_key_new();
+    g_signal_connect(key, "key-pressed", G_CALLBACK(lp_on_key_pressed), self);
+    gtk_widget_add_controller(GTK_WIDGET(self), key);
 }
 
 GtkWidget*

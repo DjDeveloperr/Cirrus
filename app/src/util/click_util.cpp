@@ -6,6 +6,7 @@
 #include <cstring>
 #include <common/src/defer.h>
 
+#include "util/dialog_util.h"
 #include "window/main_window/main_window.h"
 
 namespace orion::gtk {
@@ -240,22 +241,30 @@ button_released_handler(
 	};
 	gtk_popover_set_pointing_to(GTK_POPOVER(popover_menu), &rect);
 	gtk_popover_set_has_arrow(GTK_POPOVER(popover_menu), FALSE);
+	install_popover_window_clamp(GTK_POPOVER(popover_menu), 0, 8);
+	clamp_popover_to_window(GTK_POPOVER(popover_menu), parent, 0, 8);
 	gtk_popover_popup(GTK_POPOVER(popover_menu));
 
 	// Claiming is crucial, otherwise no more than a single right-click event will be triggered
 	gtk_gesture_set_state(GTK_GESTURE(click), GTK_EVENT_SEQUENCE_CLAIMED);
-    main_window_set_last_right_clicked_widget(MAIN_WINDOW(gtk_widget_get_root(widget)),GTK_WIDGET(widget));
+    if (GtkWindow* win = get_parent_window(widget); win && MAIN_IS_WINDOW(win)) {
+        main_window_set_last_right_clicked_widget(MAIN_WINDOW(win), GTK_WIDGET(widget));
+    }
 }
 
 void
 button_released_handler_manual_pos(GtkGestureClick* click, GtkPopoverMenu* popover_menu, GtkWidget* widget)
 {
 	gtk_popover_set_has_arrow(GTK_POPOVER(popover_menu), FALSE);
+	install_popover_window_clamp(GTK_POPOVER(popover_menu), 0, 8);
+	clamp_popover_to_window(GTK_POPOVER(popover_menu), nullptr, 0, 8);
 	gtk_popover_popup(GTK_POPOVER(popover_menu));
 
 	// Claiming is crucial, otherwise no more than a single right-click event will be triggered
 	gtk_gesture_set_state(GTK_GESTURE(click), GTK_EVENT_SEQUENCE_CLAIMED);
-    main_window_set_last_right_clicked_widget(MAIN_WINDOW(gtk_widget_get_root(widget)),GTK_WIDGET(widget));
+    if (GtkWindow* win = get_parent_window(widget); win && MAIN_IS_WINDOW(win)) {
+        main_window_set_last_right_clicked_widget(MAIN_WINDOW(win), GTK_WIDGET(widget));
+    }
 }
 
 void

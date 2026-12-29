@@ -4,15 +4,19 @@ template $DownloadsDialog: Gtk.Popover {
   has-arrow: false;
   position: bottom;
   autohide: true;
-  styles ["cirrus-popover"]
+  styles ["cirrus-popover", "orion-downloads-popover"]
 
   Box glass_host {
     orientation: vertical;
+    hexpand: true;
+    halign: fill;
 
     Box content_box {
       orientation: vertical;
       spacing: 0;
       width-request: 368;
+      hexpand: true;
+      halign: fill;
       styles ["orion-downloads-box"]
 
       Box header_row {
@@ -29,12 +33,16 @@ template $DownloadsDialog: Gtk.Popover {
         Label {
           label: _("Downloads");
           halign: start;
+          xalign: 0;
           hexpand: true;
+          ellipsize: end;
           styles ["cirrus-sheet-title"]
         }
 
         Box header_actions_box {
           orientation: horizontal;
+          halign: end;
+          hexpand: false;
           spacing: 6;
           valign: center;
         }
@@ -46,9 +54,13 @@ template $DownloadsDialog: Gtk.Popover {
       }
 
       ScrolledWindow listview_container {
+        hexpand: true;
+        halign: fill;
         max-content-height: 360;
         propagate-natural-height: true;
+        propagate-natural-width: false;
         hscrollbar-policy: never;
+        vscrollbar-policy: automatic;
         visible: bind template.show-listview;
 
         ListView downloads_listview {

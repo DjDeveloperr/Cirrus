@@ -30,6 +30,7 @@
 #include "orion_webview_tab_view.h"
 #include "orion_webview_tab_content.h"
 #include "orion_webview_tab_container.h"
+#include "orion_address_entry.h"
 
 #include "window/main_window/main_window.h"
 #include "window/main_window/tab_anim_box.h"
@@ -45,6 +46,7 @@ namespace {
         orion::gtk::WeakRefWrapper prev_selected_page_child_weak = orion::gtk::WeakRefWrapper(NULL);
         orion::TabId id_to_select = orion::TabId(0);
         orion::TabId id_to_focus_address = orion::TabId(0);
+        orion::TabId last_focused_address_tab_id = orion::TabId(0);
         orion::TabId last_flushed_selected_tab_id = orion::TabId(0);
         orion::TabId pending_unsuspend_tab_id = orion::TabId(0);
     };
@@ -80,6 +82,7 @@ struct _OrionWebviewTabView
     bool any_tab_playing_audio_unmuted = false;
 
     guint sync_selected_page_timer_id = 0;
+    guint focus_address_fallback_timer_id = 0;
     bool disposing = false;
 
     CppWrapper cpp_data;
@@ -1021,6 +1024,93 @@ orion_webview_tab_view_navigation_notify(OrionWebviewTabView* view)
 //region G_CALLBACKs
 
 
+static bool
+is_empty_or_start_page_content(OrionWebviewTabContent* content)
+{
+    if (!content) return false;
+    std::string uri = orion_webview_tab_content_get_uri(content).to_string();
+    return uri.empty() ||
+           uri == "about:blank" ||
+           uri == "orion://newtab" ||
+           uri == "orion://newtab/";
+}
+
+static bool
+should_focus_selected_tab_content(MainWindow* win, OrionWebviewTabView* view, OrionWebviewTabContent* content)
+{
+    if (!win || !view || !content) return false;
+    if (!gtk_window_is_active(GTK_WINDOW(win))) return false;
+    if (main_window_is_tab_overview_active_or_closing(win)) return false;
+    if (main_window_is_command_bar_open(win)) return false;
+    if (main_window_is_tab_switcher_visible(win)) return false;
+    if (main_window_get_find_bar_visible(win)) return false;
+
+    if (view->cpp_data.id_to_focus_address != orion::TabId(0) &&
+        orion_webview_tab_content_get_id(content) == view->cpp_data.id_to_focus_address) {
+        return false;
+    }
+
+    if (GListModel* dialogs = adw_application_window_get_dialogs(ADW_APPLICATION_WINDOW(win))) {
+        const guint n_dialogs = g_list_model_get_n_items(dialogs);
+        g_object_unref(dialogs);
+        if (n_dialogs > 0) return false;
+    }
+
+    GtkWidget* focus = gtk_window_get_focus(GTK_WINDOW(win));
+    if (focus && gtk_widget_get_ancestor(focus, GTK_TYPE_POPOVER) != nullptr) {
+        return false;
+    }
+
+    if (HeaderBar* hb = main_window_get_header_bar(win)) {
+        GtkEntry* entry = header_bar_get_address_entry(hb);
+        if (entry && ORION_IS_ADDRESS_ENTRY(entry) &&
+            orion_address_entry_is_editing(ORION_ADDRESS_ENTRY(entry))) {
+            return false;
+        }
+    }
+
+    if (focus) {
+        if (Sidebar* sb = main_window_get_sidebar(win)) {
+            if (focus == GTK_WIDGET(sb) || gtk_widget_is_ancestor(focus, GTK_WIDGET(sb))) {
+                for (GtkWidget* w = focus; w != nullptr && w != GTK_WIDGET(sb); w = gtk_widget_get_parent(w)) {
+                    if (GTK_IS_EDITABLE(w) || GTK_IS_TEXT(w) || GTK_IS_ENTRY(w) || GTK_IS_SEARCH_ENTRY(w)) {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+
+    return true;
+}
+
+static bool
+focus_tab_content_now(MainWindow* win, OrionWebviewTabContent* content)
+{
+    if (!win || !content) return false;
+    if (is_empty_or_start_page_content(content)) {
+        GtkWidget* focus = gtk_window_get_focus(GTK_WINDOW(win));
+        if (focus && !gtk_widget_get_mapped(focus)) {
+            gtk_window_set_focus(GTK_WINDOW(win), nullptr);
+        }
+        return true;
+    }
+
+#if defined(ENABLE_WEBKIT) && ENABLE_WEBKIT
+    if (WebKitWebView* webview = orion_webview_tab_content_get_displayed_webview(content)) {
+        if (gtk_widget_get_mapped(GTK_WIDGET(webview)) &&
+            gtk_widget_grab_focus(GTK_WIDGET(webview))) {
+            return true;
+        }
+    }
+#endif
+    if (gtk_widget_get_mapped(GTK_WIDGET(content)) &&
+        gtk_widget_grab_focus(GTK_WIDGET(content))) {
+        return true;
+    }
+    return false;
+}
+
 static void
 on_page_selected(AdwTabView* self, GParamSpec* pspec, gpointer user_data)
 {
@@ -1094,6 +1184,44 @@ on_page_selected(AdwTabView* self, GParamSpec* pspec, gpointer user_data)
                 // is updated accordingly
                 orion::gtk::set_boolean_action_state(G_ACTION_MAP(win), "edit-text-on-page", edit_text_on_page);
                 main_window_sync_trackpad_gestures(win);
+
+                if (should_focus_selected_tab_content(win, view, content)) {
+                    if (!focus_tab_content_now(win, content)) {
+                        struct TabFocusData {
+                            orion::gtk::WeakRefWrapper win_weak;
+                            orion::gtk::WeakRefWrapper view_weak;
+                            orion::gtk::WeakRefWrapper content_weak;
+                        };
+                        auto* focus_data = new TabFocusData{
+                            orion::gtk::WeakRefWrapper(win),
+                            orion::gtk::WeakRefWrapper(view),
+                            orion::gtk::WeakRefWrapper(content),
+                        };
+                        g_idle_add_full(
+                            G_PRIORITY_DEFAULT_IDLE,
+                            [](gpointer data) -> gboolean {
+                                auto* d = static_cast<TabFocusData*>(data);
+                                auto w_strong = d->win_weak.lock();
+                                auto v_strong = d->view_weak.lock();
+                                auto c_strong = d->content_weak.lock();
+                                if (!w_strong || !v_strong || !c_strong) {
+                                    return G_SOURCE_REMOVE;
+                                }
+                                MainWindow* w = MAIN_WINDOW(w_strong.get());
+                                OrionWebviewTabView* v = ORION_WEBVIEW_TAB_VIEW(v_strong.get());
+                                OrionWebviewTabContent* c = ORION_WEBVIEW_TAB_CONTENT(c_strong.get());
+                                if (main_window_get_current_tab_content(w) == c &&
+                                    should_focus_selected_tab_content(w, v, c)) {
+                                    focus_tab_content_now(w, c);
+                                }
+                                return G_SOURCE_REMOVE;
+                            },
+                            focus_data,
+                            [](gpointer data) {
+                                delete static_cast<TabFocusData*>(data);
+                            });
+                    }
+                }
             }
         }
     }
@@ -1989,15 +2117,48 @@ orion_webview_tab_view_new_tab_with_uri(
 
         if (focus_address_entry) {
             if (auto view_strong = view_weak.lock()) {
-                ORION_WEBVIEW_TAB_VIEW(view_strong.get())->cpp_data.id_to_focus_address = reply.id;
+                OrionWebviewTabView* tv = ORION_WEBVIEW_TAB_VIEW(view_strong.get());
+                if (tv->cpp_data.last_focused_address_tab_id != reply.id) {
+                    tv->cpp_data.id_to_focus_address = reply.id;
+                    g_clear_handle_id(&tv->focus_address_fallback_timer_id, g_source_remove);
+
+                    struct FallbackFocusData {
+                        orion::gtk::WeakRefWrapper view_weak;
+                        orion::gtk::WeakRefWrapper win_weak;
+                        orion::TabId tab_id;
+                    };
+                    auto* fb_data = new FallbackFocusData{
+                        orion::gtk::WeakRefWrapper(tv),
+                        win_weak,
+                        reply.id,
+                    };
+                    // Fallback focus trigger in case the tab was already attached before the callback ran.
+                    tv->focus_address_fallback_timer_id = g_timeout_add_full(
+                        G_PRIORITY_DEFAULT,
+                        60,
+                        [](gpointer user_data) -> gboolean {
+                            auto* d = static_cast<FallbackFocusData*>(user_data);
+                            if (auto v_strong = d->view_weak.lock()) {
+                                OrionWebviewTabView* v = ORION_WEBVIEW_TAB_VIEW(v_strong.get());
+                                v->focus_address_fallback_timer_id = 0;
+                                if (v->cpp_data.id_to_focus_address != d->tab_id) {
+                                    return G_SOURCE_REMOVE;
+                                }
+                                v->cpp_data.id_to_focus_address = orion::TabId(0);
+                                v->cpp_data.last_focused_address_tab_id = d->tab_id;
+                            }
+                            if (auto win_strong = d->win_weak.lock()) {
+                                MainWindow* w = MAIN_WINDOW(win_strong.get());
+                                g_action_group_activate_action(G_ACTION_GROUP(w), "select-address-entry", NULL);
+                            }
+                            return G_SOURCE_REMOVE;
+                        },
+                        fb_data,
+                        [](gpointer user_data) {
+                            delete static_cast<FallbackFocusData*>(user_data);
+                        });
+                }
             }
-            // Fallback focus trigger in case the tab was already attached before the callback ran.
-            global_core_api->async_after(std::chrono::milliseconds(60), [win_weak] {
-                auto win_strong = win_weak.lock();
-                if (!win_strong) return;
-                MainWindow* w = MAIN_WINDOW(win_strong.get());
-                g_action_group_activate_action(G_ACTION_GROUP(w), "select-address-entry", NULL);
-            });
         }
         if(autoselect)
         {
@@ -2329,14 +2490,37 @@ orion_webview_tab_view_handle_tab_change(OrionWebviewTabView* view, const orion:
                 if (to_focus_address)
                 {
                     view->cpp_data.id_to_focus_address = orion::TabId(0);
+                    view->cpp_data.last_focused_address_tab_id = tab_created.id;
+                    g_clear_handle_id(&view->focus_address_fallback_timer_id, g_source_remove);
                     GtkRoot* root = gtk_widget_get_root(GTK_WIDGET(view));
                     if (root && MAIN_IS_WINDOW(root)) {
                         MainWindow* main_win = MAIN_WINDOW(root);
-                        g_idle_add_once([](gpointer data) {
-                            MainWindow* w = MAIN_WINDOW(data);
-                            g_action_group_activate_action(G_ACTION_GROUP(w), "select-address-entry", NULL);
-                            g_object_unref(w);
-                        }, g_object_ref(main_win));
+                        struct IdleFocusData {
+                            orion::gtk::WeakRefWrapper view_weak;
+                            orion::gtk::WeakRefWrapper win_weak;
+                        };
+                        auto* idle_data = new IdleFocusData{
+                            orion::gtk::WeakRefWrapper(view),
+                            orion::gtk::WeakRefWrapper(main_win),
+                        };
+                        g_idle_add_full(
+                            G_PRIORITY_DEFAULT_IDLE,
+                            [](gpointer data) -> gboolean {
+                                auto* d = static_cast<IdleFocusData*>(data);
+                                if (auto v_strong = d->view_weak.lock()) {
+                                    OrionWebviewTabView* v = ORION_WEBVIEW_TAB_VIEW(v_strong.get());
+                                    g_clear_handle_id(&v->focus_address_fallback_timer_id, g_source_remove);
+                                }
+                                if (auto w_strong = d->win_weak.lock()) {
+                                    MainWindow* w = MAIN_WINDOW(w_strong.get());
+                                    g_action_group_activate_action(G_ACTION_GROUP(w), "select-address-entry", NULL);
+                                }
+                                return G_SOURCE_REMOVE;
+                            },
+                            idle_data,
+                            [](gpointer data) {
+                                delete static_cast<IdleFocusData*>(data);
+                            });
                     }
                 }
             }
@@ -2810,6 +2994,7 @@ orion_webview_tab_view_unmap(GtkWidget* widget, gpointer /*user_data*/)
         self->sync_selected_page_timer_id = 0;
         flush_selected_page_to_backend(self);
     }
+    g_clear_handle_id(&self->focus_address_fallback_timer_id, g_source_remove);
     // do not disconnect from other signals or observers here, we still want to get notified
     // even when the widget is hidden
 }
@@ -2894,6 +3079,7 @@ orion_webview_tab_view_dispose(GObject* object)
         self->sync_selected_page_timer_id = 0;
         flush_selected_page_to_backend(self);
     }
+    g_clear_handle_id(&self->focus_address_fallback_timer_id, g_source_remove);
     if(self->cpp_data.tabs_change_observer.has_value())
     {
         global_core_api->tabs_change().remove_observer(self->cpp_data.tabs_change_observer.value());

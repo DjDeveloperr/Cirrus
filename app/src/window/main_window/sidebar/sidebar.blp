@@ -38,6 +38,7 @@ template $Sidebar: Box {
 
       Label sidebar_label {
         label: _("Sidebar");
+        ellipsize: end;
         styles ["toolbar-item-label"]
       }
     }
@@ -81,6 +82,7 @@ template $Sidebar: Box {
           hscrollbar-policy: external;
           vscrollbar-policy: never;
           propagate-natural-width: false;
+          min-content-width: 0;
           propagate-natural-height: true;
           styles ["orion-workspace-strip"]
 
@@ -128,6 +130,8 @@ template $Sidebar: Box {
 
   Stack page_stack {
     vexpand: true;
+    hhomogeneous: false;
+    interpolate-size: false;
     StackPage {
       name: "windows";
       child: Box {
@@ -160,9 +164,12 @@ template $Sidebar: Box {
             hexpand: true;
 
             ScrolledWindow {
-              halign:center;
+              halign: fill;
+              hexpand: true;
+              hscrollbar-policy: external;
               vscrollbar-policy: never;
-              propagate-natural-width: true;
+              propagate-natural-width: false;
+              min-content-width: 0;
               /*
               Adw.ViewSwitcher {
                 stack: tabs_view_stack;
@@ -253,6 +260,7 @@ template $Sidebar: Box {
               margin-start: 8;
               margin-top: 6;
               margin-bottom: 4;
+              ellipsize: end;
               label: _("Pinned");
               styles ["orion-section-label"]
             }
@@ -263,10 +271,8 @@ template $Sidebar: Box {
             GridView pinned_tabs_grid_view {
               hexpand: false;
 
-              // Setting both min and max columns fixes an issue with empty space (empty
-              // row) at the end of the grid view when there are few items. This can be
-              // improved in the future using dynamic calculation.
-              min-columns: 6;
+              // Allow wrapping down to 1 column in narrow sidebars while capping classic icon grid at 6.
+              min-columns: 1;
               max-columns: 6;
 
               styles [
@@ -323,6 +329,7 @@ template $Sidebar: Box {
                       [overlay]
                       Button {
                         styles ["pinned-tab-audio-button"]
+                        focusable: false;
                         icon-name: bind $audio_indicator_icon_name(template.item as <Adw.TabPage>.child as <$OrionWebviewTabContainer>.is-muted) as <string>;
                         visible: bind $is_audio_indicator_visible(template.item as <Adw.TabPage>.child as <$OrionWebviewTabContainer>.is-playing-audio, template.item as <Adw.TabPage>.child as <$OrionWebviewTabContainer>.is-muted) as <bool>;
                         tooltip-text: bind $audio_indicator_tooltip(template.item as <Adw.TabPage>.child as <$OrionWebviewTabContainer>.is-muted) as <string>;
@@ -357,6 +364,7 @@ template $Sidebar: Box {
                       autohide: false;
                       has-arrow:false;
                       position: bottom;
+                      show => $on_sidebar_pinned_preview_show();
                       Box {
                         orientation: vertical;
                         Adw.Clamp {
@@ -398,6 +406,7 @@ template $Sidebar: Box {
                     }
                     PopoverMenu context_menu {
                       flags: nested;
+                      show => $on_sidebar_context_popover_show();
                     }
                     EventControllerMotion {
                       enter => $on_tab_event_controller_motion_enter(template);
@@ -428,6 +437,7 @@ template $Sidebar: Box {
             }
             Label {
               label: _("Today");
+              ellipsize: end;
               styles ["orion-section-label"]
             }
             Separator {
@@ -439,6 +449,9 @@ template $Sidebar: Box {
 
           ScrolledWindow tabs_scrolled_window {
             vexpand: true;
+            hscrollbar-policy: external;
+            propagate-natural-width: false;
+            min-content-width: 0;
             propagate-natural-height: true;
             $OrionTabsTransformBin tabs_overscroll_bin {
               child: Box {
@@ -475,7 +488,7 @@ template $Sidebar: Box {
                           actions: move;
                         }
                         hexpand: true;
-                        spacing: 8;
+                        spacing: 7;
                         styles ["hover-container", "orion-tab-row-inner"]
                       Expander {
                         margin-start: bind ($indent_to_margin(template.item as <Adw.TabPage>.child as <$OrionWebviewTabContainer>.indent)) as <int>;
@@ -558,6 +571,7 @@ template $Sidebar: Box {
                       }
                       Button {
                         styles ["small-padding", "hover-only"]
+                        focusable: false;
                         vexpand: false;
                         valign: center;
                         visible: bind $is_audio_indicator_visible(template.item as <Adw.TabPage>.child as <$OrionWebviewTabContainer>.is-playing-audio, template.item as <Adw.TabPage>.child as <$OrionWebviewTabContainer>.is-muted) as <bool>;
@@ -570,6 +584,8 @@ template $Sidebar: Box {
                       }
                       Button {
                         styles ["small-padding", "hover-only", "show-on-hover"]
+                        visible: false;
+                        focusable: false;
                         vexpand: false;
                         valign: center;
                         tooltip-text: _("Close Tab");
@@ -577,6 +593,7 @@ template $Sidebar: Box {
                           icon-name: "ph-x-symbolic";
                           pixel-size: 12;
                         }
+                        notify::root => $on_tab_close_button_notify_root();
                         clicked => $on_close_page_button_clicked();
                       }
                       GestureClick {
@@ -640,6 +657,7 @@ template $Sidebar: Box {
                       //please do not place any widgets after this PopoverMenu unless also modifying tab_list_item_right_click_cb() to accomodate
                       PopoverMenu context_menu {
                         flags: nested;
+                        show => $on_sidebar_context_popover_show();
                       }
                       EventControllerMotion {
                         enter => $on_tab_event_controller_motion_enter(template);
@@ -670,6 +688,7 @@ template $Sidebar: Box {
                   }
                   Label {
                     label: _("New Tab");
+                    ellipsize: end;
                     hexpand: true;
                     xalign: 0;
                   }
@@ -740,10 +759,14 @@ template $Sidebar: Box {
         Entry bookmarks_entry{
           placeholder-text: "Search Bookmarks";
           primary-icon-name: "loupe-large-symbolic";
+          width-chars: 1;
           margin-top: 6;
         }
         
         ScrolledWindow {
+              hscrollbar-policy: external;
+              propagate-natural-width: false;
+              min-content-width: 0;
               propagate-natural-height: true;
               hexpand:true;
               
@@ -772,10 +795,14 @@ template $Sidebar: Box {
         Entry reading_list_entry{
           placeholder-text: "Search Reading List";
           primary-icon-name: "loupe-large-symbolic";
+          width-chars: 1;
           margin-top: 6;
         }
 
         ScrolledWindow {
+          hscrollbar-policy: external;
+          propagate-natural-width: false;
+          min-content-width: 0;
           propagate-natural-height: true;
           vexpand:true;
           ListView reading_list_list_view {
@@ -801,6 +828,7 @@ template $Sidebar: Box {
                   }
                   Box {
                     margin-start: 8;
+                    hexpand: true;
                     orientation: vertical;
                     Label {
                       label: bind ($get_reading_list_title_from_item(template.item)) as <string>;
@@ -811,7 +839,7 @@ template $Sidebar: Box {
                       wrap-mode: none;
                       lines: 2;
                       max-width-chars: 40;
-                      width-chars: 12;
+                      width-chars: 1;
                       xalign: 0;
                     }
                     Label {
@@ -822,7 +850,7 @@ template $Sidebar: Box {
                       wrap-mode: none;
                       lines: 2;
                       max-width-chars: 40;
-                      width-chars: 12;
+                      width-chars: 1;
                       xalign: 0;
                     }
                     Label {
@@ -831,7 +859,7 @@ template $Sidebar: Box {
                       wrap: true;
                       lines: 2;
                       max-width-chars: 40;
-                      width-chars: 12;
+                      width-chars: 1;
                       xalign: 0;
                     }
                   }
@@ -866,7 +894,8 @@ template $Sidebar: Box {
       hexpand: true;
       hscrollbar-policy: external;
       vscrollbar-policy: never;
-      propagate-natural-width: true;
+      propagate-natural-width: false;
+      min-content-width: 0;
 
       Box space_dots_box {
         halign: center;

@@ -54,6 +54,7 @@ struct _TabSwitcher
 
     GtkGridView* tab_grid_view;
     GBinding* order_by_binding;
+    GWeakRef tab_view_ref;
     
     bool left_ctrl_pressed;
     bool right_ctrl_pressed;
@@ -77,6 +78,7 @@ static gboolean
 tab_switch_order_setting_transform_to(GBinding* binding, const GValue* from_val, GValue* to_val, gpointer user_data)
 {
     GVariant* var = g_value_get_variant(from_val);
+    if (!var) return false;
     
     size_t len;
     const char* parameter_string = g_variant_get_string(var, &len);
@@ -106,12 +108,14 @@ tab_switcher_set_tab_view(TabSwitcher* self, AdwTabView* tab_view)
         g_clear_pointer(&self->order_by_binding, g_binding_unbind);
     }
 
+    g_weak_ref_set(&self->tab_view_ref, tab_view);
+
     GtkSelectionModel* pages = adw_tab_view_get_pages(tab_view);
     defer([pages]{ g_object_unref(pages); });
     gpointer model = g_object_new(APP_TYPE_TAB_SWITCHER_MODEL, "model", pages, NULL);
     MainWindow* win = MAIN_WINDOW(gtk_widget_get_root(GTK_WIDGET(self)));
     GAction* setting = g_action_map_lookup_action(G_ACTION_MAP(win), "tab-switch-order");
-    self->order_by_binding = g_object_bind_property_full(setting, "state", model, "order-by", G_BINDING_DEFAULT, tab_switch_order_setting_transform_to, NULL, NULL, NULL);
+    self->order_by_binding = g_object_bind_property_full(setting, "state", model, "order-by", G_BINDING_SYNC_CREATE, tab_switch_order_setting_transform_to, NULL, NULL, NULL);
 
     gtk_grid_view_set_model(self->tab_grid_view, GTK_SELECTION_MODEL(model));
 
@@ -157,65 +161,40 @@ tab_switcher_increment_ctrl_count(TabSwitcher* self, bool is_left_control)
 }
 
 void
-tab_switcher_select_next_tab(TabSwitcher* self)
+tab_switcher_step(TabSwitcher* self, int delta)
 {
+    if (!self || !self->tab_grid_view) return;
     GtkSelectionModel* model = gtk_grid_view_get_model(self->tab_grid_view);
-    if(!model) return;
-    
+    if (!model) return;
+
     uint n_items = g_list_model_get_n_items(G_LIST_MODEL(model));
-    if(!n_items) return;
+    if (!n_items) return;
 
     GtkBitset* selection = gtk_selection_model_get_selection(model);
     defer([selection]{ gtk_bitset_unref(selection); });
 
-    if(!gtk_bitset_get_size(selection))
+    if (!gtk_bitset_get_size(selection))
     {
-        orion::log_debug("tab_switcher_select_next_tab(): no tab previously selected");
         gtk_selection_model_select_item(model, 0, true);
+        return;
     }
-    else
-    {
-        uint current_selected = gtk_bitset_get_nth(selection, 0);
-        if(current_selected == n_items-1)
-        {
-            gtk_selection_model_select_item(model, 0, true);
-        }
-        else
-        {
-            gtk_selection_model_select_item(model, current_selected+1, true);
-        }
-    }
+
+    int current_selected = static_cast<int>(gtk_bitset_get_nth(selection, 0));
+    int count = static_cast<int>(n_items);
+    int target = ((current_selected + delta) % count + count) % count;
+    gtk_selection_model_select_item(model, static_cast<guint>(target), true);
+}
+
+void
+tab_switcher_select_next_tab(TabSwitcher* self)
+{
+    tab_switcher_step(self, 1);
 }
 
 void
 tab_switcher_select_prev_tab(TabSwitcher* self)
 {
-    GtkSelectionModel* model = gtk_grid_view_get_model(self->tab_grid_view);
-    if(!model) return;
-    
-    uint n_items = g_list_model_get_n_items(G_LIST_MODEL(model));
-    if(!n_items) return;
-
-    GtkBitset* selection = gtk_selection_model_get_selection(model);
-    defer([selection]{ gtk_bitset_unref(selection); });
-
-    if(!gtk_bitset_get_size(selection))
-    {
-        orion::log_debug("tab_switcher_select_next_tab(): no tab previously selected");
-        gtk_selection_model_select_item(model, 0, true);
-    }
-    else
-    {
-        uint current_selected = gtk_bitset_get_nth(selection, 0);
-        if(current_selected == 0)
-        {
-            gtk_selection_model_select_item(model, n_items-1, true);
-        }
-        else
-        {
-            gtk_selection_model_select_item(model, current_selected-1, true);
-        }
-    }
+    tab_switcher_step(self, -1);
 }
 
 static void
@@ -223,8 +202,85 @@ tab_switcher_finish(TabSwitcher* self)
 {
     if(gtk_widget_get_visible(GTK_WIDGET(self)))
     {
-        tab_switcher_model_selection_finish(APP_TAB_SWITCHER_MODEL(gtk_grid_view_get_model(self->tab_grid_view)));
+        GtkSelectionModel* model = gtk_grid_view_get_model(self->tab_grid_view);
+        if (model) {
+            tab_switcher_model_selection_finish(APP_TAB_SWITCHER_MODEL(model));
+        }
         gtk_widget_set_visible(GTK_WIDGET(self), false);
+    }
+}
+
+void
+tab_switcher_cancel(TabSwitcher* self)
+{
+    if (!self) return;
+    if (gtk_widget_get_visible(GTK_WIDGET(self)))
+    {
+        gtk_widget_set_visible(GTK_WIDGET(self), false);
+    }
+}
+
+void
+tab_switcher_commit(TabSwitcher* self)
+{
+    if (!self) return;
+    tab_switcher_finish(self);
+}
+
+void
+tab_switcher_close_highlighted_tab(TabSwitcher* self)
+{
+    if (!self || !self->tab_grid_view) return;
+    GtkSelectionModel* model = gtk_grid_view_get_model(self->tab_grid_view);
+    if (!model) return;
+
+    uint n_items = g_list_model_get_n_items(G_LIST_MODEL(model));
+    if (n_items == 0) {
+        tab_switcher_cancel(self);
+        return;
+    }
+
+    GtkBitset* selection = gtk_selection_model_get_selection(model);
+    defer([selection]{ gtk_bitset_unref(selection); });
+    uint pos = gtk_bitset_get_size(selection) ? gtk_bitset_get_nth(selection, 0) : 0;
+    if (pos >= n_items) pos = n_items - 1;
+
+    gpointer item = g_list_model_get_item(G_LIST_MODEL(model), pos);
+    if (!item) return;
+    defer([item]{ g_object_unref(item); });
+    if (!ADW_IS_TAB_PAGE(item)) return;
+    AdwTabPage* page = ADW_TAB_PAGE(item);
+
+    gpointer tv_raw = g_weak_ref_get(&self->tab_view_ref);
+    AdwTabView* tab_view = tv_raw ? ADW_TAB_VIEW(tv_raw) : nullptr;
+    defer([tv_raw]{ if (tv_raw) g_object_unref(tv_raw); });
+    if (!tab_view) {
+        GtkRoot* root = gtk_widget_get_root(GTK_WIDGET(self));
+        if (root && MAIN_IS_WINDOW(root)) {
+            if (OrionWebviewTabView* otv = main_window_get_webview_tab_view(MAIN_WINDOW(root))) {
+                tab_view = orion_webview_tab_view_get_actual_view(otv);
+            }
+        }
+    }
+    if (!tab_view) return;
+
+    const bool will_close_switcher = (n_items <= 2);
+    if (will_close_switcher) {
+        tab_switcher_cancel(self);
+    }
+
+    adw_tab_view_close_page(tab_view, page);
+
+    if (!will_close_switcher && gtk_widget_get_visible(GTK_WIDGET(self))) {
+        uint after_n = g_list_model_get_n_items(G_LIST_MODEL(model));
+        if (after_n <= 1) {
+            tab_switcher_cancel(self);
+        } else if (after_n < n_items) {
+            gtk_selection_model_select_item(model, std::min(pos, after_n - 1), true);
+        } else {
+            uint next_pos = (pos + 1 < after_n) ? (pos + 1) : (pos > 0 ? pos - 1 : 0);
+            gtk_selection_model_select_item(model, next_pos, true);
+        }
     }
 }
 
@@ -269,6 +325,7 @@ tab_switcher_dispose(GObject* self)
         g_signal_handlers_disconnect_by_data(tab_switcher->tab_grid_view, prev_model);
         gtk_grid_view_set_model(tab_switcher->tab_grid_view, NULL);
     }
+    g_weak_ref_clear(&tab_switcher->tab_view_ref);
 
     G_OBJECT_CLASS(tab_switcher_parent_class)->dispose(self);
 }
@@ -285,6 +342,7 @@ static void
 tab_switcher_init(TabSwitcher* self)
 {
     std::construct_at(&self->cpp_wrapper);
+    g_weak_ref_init(&self->tab_view_ref, nullptr);
     gtk_widget_init_template(GTK_WIDGET(self));
 }
 
@@ -366,7 +424,7 @@ tab_switcher_class_init(TabSwitcherClass* klass)
 
 namespace {
     struct TabSwitcherModelCppWrapper {
-        orion::settings::TabSwitchOrder tab_switch_order;
+        orion::settings::TabSwitchOrder tab_switch_order = orion::settings::TabSwitchOrder::tab_order_in_window;
         //this is in reverse order since we can only push_back
         std::vector<uint> recently_used_tab_order;
     };
@@ -462,7 +520,7 @@ tab_switcher_model_wrapping_pos_to_real(TabSwitcherModel* self, uint wrapping_po
 static void
 tab_switcher_model_init(TabSwitcherModel* self)
 {
-
+    std::construct_at(&self->cpp_data);
 }
 
 static void
@@ -471,7 +529,7 @@ tab_switcher_model_dispose(GObject* self)
     TabSwitcherModel* model = reinterpret_cast<TabSwitcherModel*>(self);
     if(model->model)
     {
-        g_signal_handlers_disconnect_by_data(model, model->model);
+        g_signal_handlers_disconnect_by_data(model->model, model);
         g_clear_object(&model->model);
     }
     G_OBJECT_CLASS(tab_switcher_model_parent_class)->dispose(self);
@@ -486,7 +544,8 @@ tab_switcher_model_finalize(GObject* self)
         g_signal_handlers_disconnect_by_data(model->model, model);
         g_clear_object(&model->model);
     }
-    G_OBJECT_CLASS(tab_switcher_model_parent_class)->dispose(self);
+    std::destroy_at(&model->cpp_data);
+    G_OBJECT_CLASS(tab_switcher_model_parent_class)->finalize(self);
 }
 
 static void
@@ -495,23 +554,31 @@ tab_switcher_model_on_underlying_model_items_changed(GListModel *model, guint po
     TabSwitcherModel* self = APP_TAB_SWITCHER_MODEL(user_data);
     auto& recently_used_tab_order = self->cpp_data.recently_used_tab_order;
 
-    //indexes in recently used tab order after position need to either be deleted or shifted
+    // Indices in recently used tab order at or after position need to either be deleted or shifted.
     auto it = recently_used_tab_order.begin();
     while (it != recently_used_tab_order.end()) {
-        if (*it >= position && *it < (position + removed))
+        if (*it >= position)
         {
-            //deletes indices that are inside the removed range
-            if(*it < (position + removed))
+            // Deletes indices that are inside the removed range.
+            if (*it < (position + removed))
             {
                 it = recently_used_tab_order.erase(it);
             }
-            //shifts indices after modified range by added-removed
+            // Shifts indices after modified range by (added - removed).
             else
             {
-                *it += added - removed;
-                ++it;
+                const int shifted = static_cast<int>(*it) + static_cast<int>(added) - static_cast<int>(removed);
+                if (shifted < 0)
+                {
+                    it = recently_used_tab_order.erase(it);
+                }
+                else
+                {
+                    *it = static_cast<uint>(shifted);
+                    ++it;
+                }
             }
-        } 
+        }
         else
         {
             ++it;
@@ -519,7 +586,13 @@ tab_switcher_model_on_underlying_model_items_changed(GListModel *model, guint po
     }
     //TODO: improved items changed signal, currently just reports whole list as changed
     uint n_items = g_list_model_get_n_items(G_LIST_MODEL(model));
-    g_list_model_items_changed(G_LIST_MODEL(self), 0, n_items+removed-added, n_items); 
+    if (n_items == 0) {
+        self->selected_item = 0;
+    } else if (self->selected_item >= n_items) {
+        self->selected_item = n_items - 1;
+    }
+    guint old_n_items = (n_items + removed >= added) ? (n_items + removed - added) : 0;
+    g_list_model_items_changed(G_LIST_MODEL(self), 0, old_n_items, n_items);
 }
 
 static void
@@ -581,7 +654,7 @@ tab_switcher_model_set_underlying_model(TabSwitcherModel* self, GtkSelectionMode
     if(self->model)
     {
         self->cpp_data.recently_used_tab_order.clear();
-        g_signal_handlers_disconnect_by_data(self->model, model);
+        g_signal_handlers_disconnect_by_data(self->model, self);
         g_clear_object(&self->model);
     }
     if(model)
@@ -596,7 +669,7 @@ tab_switcher_model_set_underlying_model(TabSwitcherModel* self, GtkSelectionMode
         {
             orion::log_verbose("tab_switcher_model_set_underlying_model(): given selection model has no selection, should not happen with adw tab view pages");
         }
-        self->model = model;
+        self->model = GTK_SELECTION_MODEL(g_object_ref(model));
         g_signal_connect(model, "items-changed", G_CALLBACK(tab_switcher_model_on_underlying_model_items_changed), self);
         g_signal_connect(model, "selection-changed", G_CALLBACK(tab_switcher_model_on_underlying_model_selection_changed), self);
     }
@@ -616,7 +689,10 @@ tab_switcher_model_set_property(GObject* object, guint property_id, const GValue
 
         case TabSwitcherModelProps::PROP_ORDER_BY:
             self->cpp_data.tab_switch_order = static_cast<orion::settings::TabSwitchOrder>(g_value_get_enum(value));
-            g_list_model_items_changed(G_LIST_MODEL(self), 0, g_list_model_get_n_items(G_LIST_MODEL(self->model)), g_list_model_get_n_items(G_LIST_MODEL(self->model)));
+            if (self->model) {
+                guint n_items = g_list_model_get_n_items(G_LIST_MODEL(self->model));
+                g_list_model_items_changed(G_LIST_MODEL(self), 0, n_items, n_items);
+            }
             break;
 
         default:
@@ -812,7 +888,7 @@ tab_switcher_model_selection_init(TabSwitcherModel* model)
         // gtk_selection_model_selection_changed(GTK_SELECTION_MODEL(model), 0, 1);
         tab_switcher_model_select_item(GTK_SELECTION_MODEL(model), 0, true);
     }
-    else if(model->cpp_data.tab_switch_order == orion::settings::TabSwitchOrder::tab_order_in_window)
+    else
     {
         GtkBitset* selection = gtk_selection_model_get_selection(model->model);
         defer([selection]{ gtk_bitset_unref(selection); });
@@ -834,12 +910,21 @@ tab_switcher_model_selection_init(TabSwitcherModel* model)
 static void
 tab_switcher_model_selection_finish(TabSwitcherModel* model)
 {
-    if(!model->model)
+    if (!model || !model->model)
     {
         orion::log_debug("tab_switcher_model_selection_finish(): model does not have an underlying model set");
+        return;
     }
 
-    gtk_selection_model_select_item(model->model, tab_switcher_model_wrapping_pos_to_real(model, model->selected_item), true);
+    const guint n_items = g_list_model_get_n_items(G_LIST_MODEL(model->model));
+    if (n_items == 0) return;
+
+    const guint clamped_pos = std::min(model->selected_item, n_items - 1);
+    const guint real_pos = tab_switcher_model_wrapping_pos_to_real(model, clamped_pos);
+    if (real_pos != GTK_INVALID_LIST_POSITION && real_pos < n_items)
+    {
+        gtk_selection_model_select_item(model->model, real_pos, true);
+    }
 }
 
 //endregion TabSwitcher

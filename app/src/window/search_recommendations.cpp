@@ -30,6 +30,7 @@
 #include "search_recommendations.h"
 #include "start_page_settings_popover.h"
 #include "util/design_util.h"
+#include "util/dialog_util.h"
 #include "util/favorites_util.h"
 #include "util/favicon_util.h"
 #include "util/image_util.h"
@@ -2518,6 +2519,8 @@ on_show_preferences_popover_button_clicked(GtkButton* button, SearchRecommendati
     };
     gtk_popover_set_pointing_to(sr->show_preferences_popover, &rect);
     gtk_popover_set_has_arrow(sr->show_preferences_popover, TRUE);
+    orion::gtk::install_popover_window_clamp(sr->show_preferences_popover, 4, 10);
+    orion::gtk::clamp_popover_to_window(sr->show_preferences_popover, GTK_WIDGET(sr), 4, 10);
     gtk_popover_popup(sr->show_preferences_popover);
 }
 

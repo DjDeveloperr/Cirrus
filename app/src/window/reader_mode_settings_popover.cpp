@@ -17,6 +17,7 @@
 #include "reader_mode_settings_popover.h"
 #include "util/action_util.h"
 #include "util/css_util.h"
+#include "util/dialog_util.h"
 #include "window/main_window/main_window.h"
 
 namespace {
@@ -464,6 +465,7 @@ reader_mode_settings_popover_init(ReaderModeSettingsPopover* popover)
 
     cirrus_glass_card_set_child(CIRRUS_GLASS_CARD(glass_card), root_box);
     gtk_popover_set_child(GTK_POPOVER(popover), glass_card);
+    orion::gtk::install_popover_window_clamp(GTK_POPOVER(popover), 8, 10);
     popover->font_map_loaded = false;
 }
 

@@ -105,7 +105,7 @@ static void
 orion_refresh_icon_init(OrionRefreshIcon* self)
 {
     self->angle_deg = 0.0f;
-    self->pixel_size = 18;
+    self->pixel_size = 12;
     gtk_widget_set_can_target(GTK_WIDGET(self), FALSE);
 }
 
@@ -113,7 +113,7 @@ static GtkWidget*
 orion_refresh_icon_new(int pixel_size)
 {
     OrionRefreshIcon* self = ORION_REFRESH_ICON(g_object_new(ORION_TYPE_REFRESH_ICON, nullptr));
-    self->pixel_size = std::max(12, pixel_size);
+    self->pixel_size = std::max(10, pixel_size);
     return GTK_WIDGET(self);
 }
 
@@ -140,14 +140,17 @@ constexpr gint64 kSwipeProbeFailOpenUs = 160000; // 160ms max wait if page JS is
 constexpr double kSwipeCommitThresholdPx = 92.0;
 constexpr double kSwipeFlickMinDistPx = 48.0;
 constexpr double kSwipeFlickMinVelPxPerSec = 380.0;
+constexpr double kSwipeReverseSwitchPx = 18.0;
 constexpr double kSwipeMaxTravelPx = 76.0;
 constexpr double kSwipeResistanceTauPx = 96.0;
 constexpr double kSwipeFadeInPx = 26.0;
-constexpr int kSwipePillFallbackSizePx = 42;
-constexpr int kSwipePillEdgePaddingPx = 16;
+constexpr int kSwipePillFallbackSizePx = 24;
+constexpr int kSwipePillEdgePaddingPx = 10;
+constexpr double kGesturePillMinScale = 0.78;
+constexpr double kGesturePillArmedBumpScale = 0.04;
 constexpr gint64 kSwipeSpringBackDurationUs = 190000; // 190ms smooth spring-back
 constexpr gint64 kSwipeFadeOutDurationUs = 115000;    // 115ms crisp slide-back before committing nav
-constexpr guint kSwipeInactivityTimeoutMs = 500;
+constexpr guint kSwipeInactivityTimeoutMs = 2500;     // Safety net only (never fires while briefly pausing fingers)
 
 // Two-finger pinch-to-zoom & Tab Overview tuning
 constexpr double kMagnificationMin = 1.0;
@@ -175,10 +178,11 @@ constexpr double kRubberbandCoeff = 0.55;
 constexpr double kRubberbandMaxOffsetPx = 150.0;
 constexpr double kPullRefreshRevealStartPx = 44.0;
 constexpr double kPullRefreshThresholdPx = 114.0;
-constexpr int kPullRefreshTopPaddingPx = 12;
+constexpr int kPullRefreshTopPaddingPx = 10;
 constexpr double kPullRefreshMaxPullDeg = 270.0;
 constexpr double kPullRefreshOverpullMaxDeg = 30.0;
 constexpr double kPullRefreshReleaseSpinVelDegPerSec = 320.0;
+constexpr double kPullRefreshDownScrollCancelPx = 60.0;
 constexpr double kRubberSpringOmega = 16.5;       // rad/s (~340ms crisp settle)
 constexpr double kRubberSettleEpsPx = 0.25;
 constexpr double kRubberSettleVelEps = 4.0;
@@ -354,7 +358,7 @@ TrackpadGestures::TrackpadGestures(const TrackpadGestureWidgets& widgets)
         while (GtkWidget* ch = gtk_widget_get_first_child(m_widgets.pull_refresh_pill)) {
             gtk_box_remove(GTK_BOX(m_widgets.pull_refresh_pill), ch);
         }
-        m_pull_refresh_icon = orion_refresh_icon_new(18);
+        m_pull_refresh_icon = orion_refresh_icon_new(12);
         gtk_widget_set_halign(m_pull_refresh_icon, GTK_ALIGN_CENTER);
         gtk_widget_set_valign(m_pull_refresh_icon, GTK_ALIGN_CENTER);
         gtk_widget_set_hexpand(m_pull_refresh_icon, TRUE);
@@ -379,6 +383,7 @@ TrackpadGestures::TrackpadGestures(const TrackpadGestureWidgets& widgets)
     }
 
     hide_swipe_pills();
+    hide_pull_refresh_pill();
 }
 
 TrackpadGestures::~TrackpadGestures()
@@ -394,7 +399,7 @@ void TrackpadGestures::dispose()
     m_alive.reset();
 
     stop_pill_animation();
-    stop_pinch_reset_animation();
+    cancel_active_pinch();
     reset_rubberband_immediately();
     reset_three_finger_swipe_immediately();
     clear_inactivity_timer();
@@ -481,17 +486,23 @@ void TrackpadGestures::update_passive_edge_state(
     m_passive_at_bottom = at_bottom;
     m_passive_y_blocked = y_blocked;
 
-    // Keep live deceleration edge-impact bounce responsive when scrolling hits an edge
-    // right before fingers lift.
+    // Keep live edge state accurate both when hitting an edge and when scrolling away from one.
     if (hit_top_now && !y_blocked) {
         m_probe_can_scroll_up = false;
         m_probe_overscroll_y_blocked = false;
         m_probe_ready = true;
+    } else if (!at_top && !m_rubber_active) {
+        m_probe_can_scroll_up = true;
     }
     if (hit_bottom_now && !y_blocked) {
         m_probe_can_scroll_down = false;
         m_probe_overscroll_y_blocked = false;
         m_probe_ready = true;
+    } else if (!at_bottom && !m_rubber_active) {
+        m_probe_can_scroll_down = true;
+    }
+    if (y_blocked) {
+        m_probe_overscroll_y_blocked = true;
     }
 }
 #endif
@@ -565,6 +576,11 @@ void TrackpadGestures::on_window_active_notify(GObject* obj, GParamSpec* /*pspec
 {
     auto* self = static_cast<TrackpadGestures*>(user_data);
     if (self->m_disposed || !obj || !GTK_IS_WINDOW(obj)) return;
+    if (!gtk_window_is_active(GTK_WINDOW(obj))) {
+        self->cancel_active_swipe();
+        self->cancel_active_pinch();
+        self->reset_three_finger_swipe_immediately();
+    }
     if (self->m_widgets.liquid_glass_view) {
         gtk_widget_queue_draw(GTK_WIDGET(self->m_widgets.liquid_glass_view));
     }
@@ -602,11 +618,14 @@ void TrackpadGestures::cancel_active_swipe()
     m_accum_dx = 0.0;
     m_accum_dy = 0.0;
     m_swipe_raw_distance = 0.0;
+    m_swipe_reverse_accum = 0.0;
     ++m_probe_generation;
+    m_initial_probe_generation = 0;
     if (m_probe_cancellable) {
         g_cancellable_cancel(m_probe_cancellable);
         g_clear_object(&m_probe_cancellable);
     }
+    m_probe_in_flight = false;
     clear_inactivity_timer();
     stop_pill_animation();
     hide_swipe_pills();
@@ -765,14 +784,30 @@ void TrackpadGestures::begin_scroll_gesture(double widget_x, double widget_y, bo
 
     sync_active_webview();
 
-    // If the user catches a rubberband spring mid-bounce, seamlessly hand control back to fingers
+    // If a committed horizontal swipe navigation is waiting for its FadeOut slide to finish
+    // when the user immediately starts a new gesture, flush the navigation instead of dropping it.
+    if (m_pending_nav_dir != 0) {
+        stop_pill_animation();
+        hide_swipe_pills();
+        execute_pending_navigation();
+    }
+
+    // If the user catches a rubberband spring mid-bounce, seamlessly hand control back to fingers.
+    // Preserve pull-to-refresh eligibility if we are catching a top-edge pull that already started at scrollTop==0.
     m_rubber_speculative = false;
+    bool caught_refresh_eligible_spring = false;
     if (m_rubber_tick_id != 0 && std::abs(m_rubber_y) > kRubberSettleEpsPx) {
+        caught_refresh_eligible_spring = (m_rubber_y > 0.0 && m_rubber_spring_allow_refresh);
         stop_rubber_spring();
         m_rubber_active = true;
         m_rubber_edge_sign = (m_rubber_y >= 0.0) ? 1 : -1;
         m_rubber_raw_y = inverse_apple_rubberband(m_rubber_y, viewport_height());
+    } else if (m_rubber_tick_id != 0) {
+        stop_rubber_spring();
+        apply_rubber_offset(0.0);
     }
+    m_rubber_spring_allow_refresh = false;
+    m_scrolled_down_from_top_px = 0.0;
 
     m_last_scroll_vel_y = 0.0;
     m_last_scroll_event_us = 0;
@@ -799,10 +834,10 @@ void TrackpadGestures::begin_scroll_gesture(double widget_x, double widget_y, bo
 #endif
 
     m_swipe_state = (can_horizontal_swipe && !m_rubber_active) ? SwipeState::Probing : SwipeState::LockedScroll;
-    m_pending_nav_dir = 0;
     m_accum_dx = 0.0;
     m_accum_dy = 0.0;
     m_swipe_raw_distance = 0.0;
+    m_swipe_reverse_accum = 0.0;
     m_last_swipe_vel_x = 0.0;
     m_gesture_start_us = g_get_monotonic_time();
     m_last_swipe_event_us = 0;
@@ -816,6 +851,7 @@ void TrackpadGestures::begin_scroll_gesture(double widget_x, double widget_y, bo
     m_horiz_probe_ready = false;
     m_pull_refresh_eligible = false;
     m_pull_refresh_probe_pending = false;
+    const bool allow_refresh_start = (!m_rubber_active || caught_refresh_eligible_spring);
     const bool seeded_from_passive =
         !orion_webview_tab_content_is_on_custom_widget(content) && m_passive_edge_valid;
     if (seeded_from_passive) {
@@ -826,14 +862,16 @@ void TrackpadGestures::begin_scroll_gesture(double widget_x, double widget_y, bo
         m_probe_can_scroll_right = false;
         m_probe_overscroll_blocked = false;
         m_probe_ready = true;
-        // Only allow pull-to-refresh when the gesture deliberately begins at scrollTop==0
-        // (never when scrolling up from mid-page into the top edge, and never when catching a bounce).
-        m_pull_refresh_eligible = !m_rubber_active && !m_probe_can_scroll_up && !m_probe_overscroll_y_blocked;
-    } else if (!m_rubber_active) {
+        // Allow pull-to-refresh when the gesture deliberately begins at scrollTop==0
+        // (or catches a top-edge pull spring that began at scrollTop==0), never when
+        // scrolling up from mid-page into the top edge or catching a deceleration bounce.
+        m_pull_refresh_eligible = allow_refresh_start && !m_probe_can_scroll_up && !m_probe_overscroll_y_blocked;
+    } else if (allow_refresh_start) {
         m_pull_refresh_probe_pending = true;
     }
 
     start_scroll_edge_probe(px, py, !seeded_from_passive);
+    m_initial_probe_generation = m_probe_generation;
     arm_inactivity_timer();
 }
 
@@ -1063,11 +1101,16 @@ void TrackpadGestures::on_scroll_edge_probe_finished(
     }
     self->m_probe_ready = true;
     self->m_horiz_probe_ready = true;
+    const bool is_initial_probe = (ctx->generation == self->m_initial_probe_generation);
     if (self->m_pull_refresh_probe_pending) {
         self->m_pull_refresh_probe_pending = false;
         self->m_pull_refresh_eligible =
             !self->m_probe_can_scroll_up && !self->m_probe_overscroll_y_blocked;
-    } else if (self->m_probe_can_scroll_up || self->m_probe_overscroll_y_blocked) {
+    } else if (self->m_probe_overscroll_y_blocked ||
+               (is_initial_probe && self->m_probe_can_scroll_up)) {
+        // Only the gesture's initial cursor-targeted probe disqualifies pull-to-refresh when
+        // starting over a scrolled document/nested container; later mid-gesture re-probes after
+        // reversing back to 0 (with tiny downward overshoot) must not permanently kill the spinner.
         self->m_pull_refresh_eligible = false;
     }
 
@@ -1153,6 +1196,7 @@ bool TrackpadGestures::try_enter_horizontal_swipe()
 
     stop_pill_animation();
     m_swipe_raw_distance = std::max(0.0, abs_dx - kSwipeDeadzonePx);
+    m_swipe_reverse_accum = 0.0;
     m_last_swipe_event_us = g_get_monotonic_time();
     update_swipe_visuals();
     return true;
@@ -1225,11 +1269,14 @@ void TrackpadGestures::update_pull_refresh_visuals()
             hide_pull_refresh_pill();
         } else {
             m_pull_refresh_armed = false;
-            set_pill_scale(pill, 0.45);
+            set_pill_scale(pill, kGesturePillMinScale);
             gtk_widget_remove_css_class(pill, "armed");
             gtk_widget_set_opacity(pill, 0.0);
             if (gtk_widget_get_visible(pill)) {
                 gtk_widget_set_visible(pill, FALSE);
+                if (m_widgets.liquid_glass_view) {
+                    gtk_widget_queue_draw(GTK_WIDGET(m_widgets.liquid_glass_view));
+                }
             }
         }
         return;
@@ -1254,7 +1301,9 @@ void TrackpadGestures::update_pull_refresh_visuals()
         }
     }
 
-    const double scale = 0.45 + 0.55 * ease_out_cubic(progress) + (m_pull_refresh_armed ? 0.08 : 0.0);
+    const double scale = kGesturePillMinScale +
+                         (1.0 - kGesturePillMinScale) * ease_out_cubic(progress) +
+                         (m_pull_refresh_armed ? kGesturePillArmedBumpScale : 0.0);
     set_pill_scale(pill, scale);
 
     if (!gtk_widget_get_visible(pill)) {
@@ -1290,6 +1339,8 @@ void TrackpadGestures::reset_rubberband_immediately()
     m_rubber_edge_sign = 0;
     m_pull_refresh_eligible = false;
     m_pull_refresh_probe_pending = false;
+    m_rubber_spring_allow_refresh = false;
+    m_scrolled_down_from_top_px = 0.0;
     m_rubber_raw_y = 0.0;
     m_rubber_vel_y = 0.0;
     m_last_scroll_vel_y = 0.0;
@@ -1332,7 +1383,7 @@ gboolean TrackpadGestures::on_rubber_spring_tick(
         return G_SOURCE_REMOVE;
     }
 
-    const gint64 now = gdk_frame_clock_get_frame_time(frame_clock);
+    const gint64 now = frame_clock ? gdk_frame_clock_get_frame_time(frame_clock) : g_get_monotonic_time();
     if (self->m_rubber_spring_last_us == 0) {
         self->m_rubber_spring_last_us = now;
         return G_SOURCE_CONTINUE;
@@ -1358,8 +1409,10 @@ gboolean TrackpadGestures::on_rubber_spring_tick(
 
     if (std::abs(x1) < kRubberSettleEpsPx && std::abs(v1) < kRubberSettleVelEps) {
         self->m_rubber_vel_y = 0.0;
-        self->apply_rubber_offset(0.0);
+        self->m_rubber_spring_allow_refresh = false;
+        self->m_rubber_spring_last_us = 0;
         self->m_rubber_tick_id = 0;
+        self->apply_rubber_offset(0.0);
         return G_SOURCE_REMOVE;
     }
 
@@ -1396,14 +1449,16 @@ bool TrackpadGestures::handle_vertical_rubberband(double dx, double dy)
     if (m_rubber_active) {
         m_rubber_raw_y -= dy;
 
-        // If the user reverses fingers back past neutral, release seamlessly to normal scrolling
+        // If the user reverses fingers back to neutral, seat cleanly at 0.0 and consume
+        // this zero-crossing frame so leftover reversal delta doesn't jolt WebKit past scrollTop==0.
         if ((m_rubber_edge_sign > 0 && m_rubber_raw_y <= 0.0) ||
             (m_rubber_edge_sign < 0 && m_rubber_raw_y >= 0.0)) {
             m_rubber_active = false;
+            m_rubber_speculative = false;
             m_rubber_edge_sign = 0;
             m_rubber_raw_y = 0.0;
             apply_rubber_offset(0.0);
-            return false;
+            return true;
         }
 
         apply_rubber_offset(compute_apple_rubberband(m_rubber_raw_y, viewport_height()));
@@ -1423,6 +1478,8 @@ bool TrackpadGestures::handle_vertical_rubberband(double dx, double dy)
     if (dy < 0.0) {
         if (!m_probe_can_scroll_up) {
             stop_rubber_spring();
+            m_rubber_spring_allow_refresh = false;
+            m_scrolled_down_from_top_px = 0.0;
             m_rubber_active = true;
             m_rubber_speculative = m_probe_in_flight;
             m_rubber_edge_sign = 1;
@@ -1444,12 +1501,22 @@ bool TrackpadGestures::handle_vertical_rubberband(double dx, double dy)
     if (dy > 0.0) {
         if (!m_probe_can_scroll_down) {
             stop_rubber_spring();
+            m_rubber_spring_allow_refresh = false;
+            hide_pull_refresh_pill();
             m_rubber_active = true;
             m_rubber_speculative = m_probe_in_flight;
             m_rubber_edge_sign = -1;
             m_rubber_raw_y = -dy;
             apply_rubber_offset(compute_apple_rubberband(m_rubber_raw_y, viewport_height()));
             return true;
+        }
+        // User is actually scrolling downward into the page: only disqualify pull-to-refresh
+        // after deliberate downward reading scroll (small overshoot when returning to 0 stays eligible).
+        if (m_pull_refresh_eligible) {
+            m_scrolled_down_from_top_px += dy;
+            if (m_scrolled_down_from_top_px > kPullRefreshDownScrollCancelPx) {
+                m_pull_refresh_eligible = false;
+            }
         }
         if (!m_probe_in_flight && (now_us - m_last_probe_us) >= kEdgeReprobeIntervalUs) {
             double px = m_has_cursor_pos ? m_cursor_x : (m_widgets.page_tabview_box ? gtk_widget_get_width(m_widgets.page_tabview_box) * 0.5 : 0.0);
@@ -1473,7 +1540,7 @@ void TrackpadGestures::on_scroll_decelerate(
         return;
     }
     if (!self->m_widgets.liquid_glass_view) return;
-    if (self->m_rubber_active || self->m_rubber_tick_id != 0) return;
+    if (self->m_rubber_active || self->m_rubber_tick_id != 0 || self->m_pill_tick_id != 0) return;
     if (!self->m_probe_ready || self->m_probe_overscroll_y_blocked) return;
 
     // If user flicks sharply into an edge while already at that edge, bounce off with a
@@ -1483,9 +1550,11 @@ void TrackpadGestures::on_scroll_decelerate(
     }
 
     if (vel_y < -120.0 && !self->m_probe_can_scroll_up) {
+        self->m_rubber_spring_allow_refresh = false;
         double impulse = std::clamp(-vel_y * 0.42, 0.0, 2400.0);
         self->start_rubber_spring(impulse);
     } else if (vel_y > 120.0 && !self->m_probe_can_scroll_down) {
+        self->m_rubber_spring_allow_refresh = false;
         double impulse = std::clamp(-vel_y * 0.42, -2400.0, 0.0);
         self->start_rubber_spring(impulse);
     }
@@ -1562,7 +1631,8 @@ gboolean TrackpadGestures::on_scroll(
     // Active horizontal history swipe takes exclusive control until release
     if (self->m_swipe_state == SwipeState::SwipingBack || self->m_swipe_state == SwipeState::SwipingForward) {
         self->arm_inactivity_timer();
-        const double delta_towards_commit = (self->m_swipe_state == SwipeState::SwipingBack) ? -dx : dx;
+        const bool is_back = (self->m_swipe_state == SwipeState::SwipingBack);
+        const double delta_towards_commit = is_back ? -dx : dx;
         const gint64 now_us = g_get_monotonic_time();
         if (self->m_last_swipe_event_us > 0) {
             double dt = static_cast<double>(now_us - self->m_last_swipe_event_us) / 1e6;
@@ -1572,7 +1642,38 @@ gboolean TrackpadGestures::on_scroll(
             }
         }
         self->m_last_swipe_event_us = now_us;
-        self->m_swipe_raw_distance = std::max(0.0, self->m_swipe_raw_distance + delta_towards_commit);
+
+        const double next_raw = self->m_swipe_raw_distance + delta_towards_commit;
+        if (next_raw > 0.0) {
+            self->m_swipe_raw_distance = next_raw;
+            self->m_swipe_reverse_accum = 0.0;
+            self->update_swipe_visuals();
+            return TRUE;
+        }
+
+        // User reversed back to (or past) 0 without lifting fingers.
+        self->m_swipe_raw_distance = 0.0;
+        self->m_swipe_reverse_accum += -next_raw;
+
+        // If user keeps swiping past 0 into the opposite history direction, smoothly switch pills.
+        if (self->m_swipe_reverse_accum >= kSwipeReverseSwitchPx && self->can_handle_page_gesture()) {
+            OrionWebviewTabView* tab_view = main_window_get_webview_tab_view(self->m_widgets.window);
+            const bool can_switch = tab_view && !self->m_probe_overscroll_blocked &&
+                (is_back
+                    ? (!self->m_probe_can_scroll_right && orion_webview_tab_view_can_go_forward(tab_view))
+                    : (!self->m_probe_can_scroll_left && orion_webview_tab_view_can_go_back(tab_view)));
+            if (can_switch) {
+                const double carry = self->m_swipe_reverse_accum - kSwipeReverseSwitchPx;
+                self->m_swipe_state = is_back ? SwipeState::SwipingForward : SwipeState::SwipingBack;
+                self->m_pill_is_back = !is_back;
+                self->m_swipe_raw_distance = carry;
+                self->m_swipe_reverse_accum = 0.0;
+                self->m_last_swipe_vel_x = -self->m_last_swipe_vel_x;
+                self->update_swipe_visuals();
+                return TRUE;
+            }
+        }
+
         self->update_swipe_visuals();
         return TRUE;
     }
@@ -1629,7 +1730,7 @@ void TrackpadGestures::on_scroll_end(GtkEventControllerScroll* /*ctrl*/, gpointe
     self->finish_scroll_gesture();
 }
 
-void TrackpadGestures::finish_scroll_gesture()
+void TrackpadGestures::finish_scroll_gesture(bool cancelled)
 {
     clear_inactivity_timer();
 
@@ -1639,27 +1740,32 @@ void TrackpadGestures::finish_scroll_gesture()
     double accum_dy = m_accum_dy;
     double release_vel_x = m_last_swipe_vel_x;
     bool was_rubber = m_rubber_active;
-    bool trigger_refresh = was_rubber && (m_rubber_edge_sign == 1) && m_pull_refresh_armed;
+    int rubber_edge_sign = m_rubber_edge_sign;
+    bool was_eligible = m_pull_refresh_eligible;
+    bool trigger_refresh = !cancelled && was_rubber && (rubber_edge_sign == 1) && m_pull_refresh_armed;
 
     m_swipe_state = SwipeState::Idle;
     m_pending_nav_dir = 0;
     m_accum_dx = 0.0;
     m_accum_dy = 0.0;
     m_swipe_raw_distance = 0.0;
+    m_swipe_reverse_accum = 0.0;
     m_last_swipe_vel_x = 0.0;
     m_last_swipe_event_us = 0;
     m_pull_refresh_armed = false;
     m_pull_refresh_eligible = false;
     m_pull_refresh_probe_pending = false;
+    m_scrolled_down_from_top_px = 0.0;
 
     if (was_rubber || (std::abs(m_rubber_y) > kRubberSettleEpsPx && m_rubber_tick_id == 0)) {
         m_rubber_active = false;
         m_rubber_speculative = false;
         m_rubber_edge_sign = 0;
         m_rubber_raw_y = 0.0;
-        double release_v = std::clamp(m_last_scroll_vel_y * 0.25, -1400.0, 1400.0);
+        double release_v = cancelled ? 0.0 : std::clamp(m_last_scroll_vel_y * 0.25, -1400.0, 1400.0);
         m_last_scroll_vel_y = 0.0;
         m_last_scroll_event_us = 0;
+        m_rubber_spring_allow_refresh = (was_rubber && rubber_edge_sign == 1 && was_eligible && !trigger_refresh);
         if (trigger_refresh && can_handle_page_gesture()) {
             m_refresh_spin_out = true;
             m_refresh_spin_vel_deg = kPullRefreshReleaseSpinVelDegPerSec;
@@ -1671,7 +1777,7 @@ void TrackpadGestures::finish_scroll_gesture()
     }
 
     // Handle ultra-fast horizontal flicks that released before the async JS probe returned
-    if (state == SwipeState::Probing && can_handle_page_gesture()) {
+    if (!cancelled && state == SwipeState::Probing && can_handle_page_gesture()) {
         double abs_dx = std::abs(accum_dx);
         double abs_dy = std::abs(accum_dy);
         if (abs_dx >= (kSwipeDeadzonePx + kSwipeCommitThresholdPx) &&
@@ -1697,9 +1803,9 @@ void TrackpadGestures::finish_scroll_gesture()
 
     bool is_back = (state == SwipeState::SwipingBack);
     bool committed = false;
-    bool should_commit =
-        (raw >= kSwipeCommitThresholdPx) ||
-        (raw >= kSwipeFlickMinDistPx && release_vel_x >= kSwipeFlickMinVelPxPerSec);
+    bool should_commit = !cancelled &&
+        ((raw >= kSwipeCommitThresholdPx) ||
+         (raw >= kSwipeFlickMinDistPx && release_vel_x >= kSwipeFlickMinVelPxPerSec));
 
     if (should_commit && can_handle_page_gesture()) {
         OrionWebviewTabView* tab_view = main_window_get_webview_tab_view(m_widgets.window);
@@ -1717,23 +1823,61 @@ void TrackpadGestures::finish_scroll_gesture()
     start_pill_animation(committed ? PillAnimMode::FadeOut : PillAnimMode::SpringBack, is_back);
 }
 
+void TrackpadGestures::execute_pending_navigation()
+{
+    const int nav_dir = m_pending_nav_dir;
+    m_pending_nav_dir = 0;
+    if (nav_dir == 0 || m_disposed || !can_handle_page_gesture()) return;
+    if (OrionWebviewTabView* tab_view = main_window_get_webview_tab_view(m_widgets.window)) {
+        if (nav_dir < 0 && orion_webview_tab_view_can_go_back(tab_view)) {
+            orion_webview_tab_view_go_back(tab_view);
+        } else if (nav_dir > 0 && orion_webview_tab_view_can_go_forward(tab_view)) {
+            orion_webview_tab_view_go_forward(tab_view);
+        }
+    }
+}
+
 void TrackpadGestures::update_swipe_visuals()
 {
     GtkWidget* active_pill = m_pill_is_back ? m_widgets.swipe_back_pill : m_widgets.swipe_forward_pill;
     GtkWidget* other_pill = m_pill_is_back ? m_widgets.swipe_forward_pill : m_widgets.swipe_back_pill;
 
     if (other_pill && gtk_widget_get_visible(other_pill)) {
-        gtk_widget_set_visible(other_pill, FALSE);
+        set_pill_scale(other_pill, 1.0);
+        set_pill_tx(other_pill, 0.0);
+        gtk_widget_set_opacity(other_pill, 0.0);
         gtk_widget_remove_css_class(other_pill, "armed");
+        gtk_widget_set_visible(other_pill, FALSE);
     }
     if (!active_pill) return;
+
+    if (m_swipe_raw_distance <= 0.01) {
+        m_pill_travel = 0.0;
+        m_swipe_page_offset_x = 0.0;
+        m_pill_opacity = 0.0;
+        m_pill_scale = kGesturePillMinScale;
+        gtk_widget_remove_css_class(active_pill, "armed");
+        set_pill_scale(active_pill, kGesturePillMinScale);
+        set_pill_tx(active_pill, 0.0);
+        gtk_widget_set_opacity(active_pill, 0.0);
+        if (gtk_widget_get_visible(active_pill)) {
+            gtk_widget_set_visible(active_pill, FALSE);
+        }
+        apply_overscroll_offsets();
+        if (m_widgets.liquid_glass_view) {
+            gtk_widget_queue_draw(GTK_WIDGET(m_widgets.liquid_glass_view));
+        }
+        return;
+    }
 
     m_pill_travel = compute_swipe_travel(m_swipe_raw_distance);
     m_swipe_page_offset_x = m_pill_is_back ? m_pill_travel : -m_pill_travel;
     const double progress = std::clamp(m_swipe_raw_distance / kSwipeCommitThresholdPx, 0.0, 1.0);
     m_pill_opacity = std::clamp(m_swipe_raw_distance / kSwipeFadeInPx, 0.0, 1.0);
     const bool armed = (m_swipe_raw_distance >= kSwipeCommitThresholdPx);
-    m_pill_scale = 0.45 + 0.55 * ease_out_cubic(progress) + (armed ? 0.08 : 0.0);
+    m_pill_scale = kGesturePillMinScale +
+                   (1.0 - kGesturePillMinScale) * ease_out_cubic(progress) +
+                   (armed ? kGesturePillArmedBumpScale : 0.0);
 
     if (armed) {
         gtk_widget_add_css_class(active_pill, "armed");
@@ -1761,6 +1905,7 @@ void TrackpadGestures::start_pill_animation(PillAnimMode mode, bool is_back)
     GtkWidget* pill = is_back ? m_widgets.swipe_back_pill : m_widgets.swipe_forward_pill;
     if (!pill || !gtk_widget_get_visible(pill) || !m_widgets.page_content_overlay) {
         hide_swipe_pills();
+        execute_pending_navigation();
         return;
     }
 
@@ -1812,7 +1957,6 @@ void TrackpadGestures::hide_swipe_pills()
         gtk_widget_set_opacity(m_widgets.swipe_forward_pill, 0.0);
         gtk_widget_set_visible(m_widgets.swipe_forward_pill, FALSE);
     }
-    hide_pull_refresh_pill();
 }
 
 gboolean TrackpadGestures::on_pill_anim_tick(
@@ -1847,12 +1991,12 @@ gboolean TrackpadGestures::on_pill_anim_tick(
     if (self->m_pill_anim_mode == PillAnimMode::FadeOut) {
         self->m_pill_travel = self->m_pill_anim_start_travel * (1.0 - eased);
         self->m_swipe_page_offset_x = self->m_pill_anim_start_page_x * (1.0 - eased);
-        self->m_pill_scale = self->m_pill_anim_start_scale + 0.14 * eased;
+        self->m_pill_scale = self->m_pill_anim_start_scale + 0.06 * eased;
         self->m_pill_opacity = self->m_pill_anim_start_opacity * (1.0 - eased);
     } else {
         self->m_pill_travel = self->m_pill_anim_start_travel * (1.0 - eased);
         self->m_swipe_page_offset_x = self->m_pill_anim_start_page_x * (1.0 - eased);
-        self->m_pill_scale = self->m_pill_anim_start_scale + (0.45 - self->m_pill_anim_start_scale) * eased;
+        self->m_pill_scale = self->m_pill_anim_start_scale + (kGesturePillMinScale - self->m_pill_anim_start_scale) * eased;
         self->m_pill_opacity = self->m_pill_anim_start_opacity * (1.0 - eased);
     }
 
@@ -1865,23 +2009,13 @@ gboolean TrackpadGestures::on_pill_anim_tick(
     }
 
     if (progress >= 1.0) {
-        const int nav_dir = self->m_pending_nav_dir;
-        self->m_pending_nav_dir = 0;
         self->m_pill_tick_id = 0;
         self->m_pill_anim_mode = PillAnimMode::None;
         self->hide_swipe_pills();
 
         // Execute navigation AFTER the GPU slide-back animation completes so WebKit never
         // stalls or jitters mid-animation.
-        if (nav_dir != 0 && self->can_handle_page_gesture()) {
-            if (OrionWebviewTabView* tab_view = main_window_get_webview_tab_view(self->m_widgets.window)) {
-                if (nav_dir < 0 && orion_webview_tab_view_can_go_back(tab_view)) {
-                    orion_webview_tab_view_go_back(tab_view);
-                } else if (nav_dir > 0 && orion_webview_tab_view_can_go_forward(tab_view)) {
-                    orion_webview_tab_view_go_forward(tab_view);
-                }
-            }
-        }
+        self->execute_pending_navigation();
         return G_SOURCE_REMOVE;
     }
     return G_SOURCE_CONTINUE;
@@ -1907,7 +2041,8 @@ gboolean TrackpadGestures::on_swipe_inactivity_timeout(gpointer user_data)
     auto* self = static_cast<TrackpadGestures*>(user_data);
     self->m_swipe_inactivity_timer_id = 0;
     if (!self->m_disposed && self->m_swipe_state != SwipeState::Idle) {
-        self->finish_scroll_gesture();
+        // Safety net for missed scroll-end: always cancel cleanly without committing reload/nav.
+        self->finish_scroll_gesture(/*cancelled=*/true);
     }
     return G_SOURCE_REMOVE;
 }
@@ -1957,8 +2092,9 @@ gboolean TrackpadGestures::on_pinch_event(
         case GDK_TOUCHPAD_GESTURE_PHASE_UPDATE:
             return self->handle_pinch_update(gdk_touchpad_event_get_pinch_scale(event), ctrl_held);
         case GDK_TOUCHPAD_GESTURE_PHASE_END:
+            return self->handle_pinch_end(/*cancelled=*/false);
         case GDK_TOUCHPAD_GESTURE_PHASE_CANCEL:
-            return self->handle_pinch_end();
+            return self->handle_pinch_end(/*cancelled=*/true);
         default:
             return FALSE;
     }
@@ -2058,11 +2194,34 @@ gboolean TrackpadGestures::on_pinch_reset_tick(
     return G_SOURCE_CONTINUE;
 }
 
+void TrackpadGestures::cancel_active_pinch()
+{
+    stop_pinch_reset_animation();
+    if (m_widgets.liquid_glass_view && m_pinch_visual_scale < 0.999) {
+        orion_liquid_glass_view_set_pinch_scale(m_widgets.liquid_glass_view, 1.0);
+    }
+    g_weak_ref_set(&m_pinch_target_page_ref, nullptr);
+    m_pinch_active = false;
+    m_pinch_started_in_overview = false;
+    m_pinch_native_mag_seen = false;
+    m_pinch_fallback_active = false;
+    m_pinch_ctrl_zoom = false;
+    m_pinch_layout_zoom_active = false;
+    m_pinch_overview_tracking = false;
+    m_pinch_overview_triggered = false;
+    m_pinch_event_count = 0;
+    m_pinch_max_scale = 1.0;
+    m_pinch_visual_scale = 1.0;
+}
+
 gboolean TrackpadGestures::handle_pinch_begin(bool ctrl_held)
 {
     bool overview_open = m_widgets.tab_overview && adw_tab_overview_get_open(m_widgets.tab_overview);
 
     stop_pinch_reset_animation();
+    if (m_widgets.liquid_glass_view && m_pinch_visual_scale < 0.999) {
+        orion_liquid_glass_view_set_pinch_scale(m_widgets.liquid_glass_view, 1.0);
+    }
     m_pinch_active = true;
     m_pinch_started_in_overview = overview_open;
     m_pinch_native_mag_seen = false;
@@ -2192,6 +2351,16 @@ gboolean TrackpadGestures::handle_pinch_update(double scale, bool ctrl_held)
     void* wv = nullptr;
 #endif
 
+    // If the user pinched in partway toward Tab Overview and then reversed to pinch OUT,
+    // cleanly exit overview tracking and restore full 1.0 scale before zoom handling runs.
+    if (m_pinch_overview_tracking && (scale >= 1.0 || m_pinch_max_scale >= kPinchOverviewMaxOutScale)) {
+        m_pinch_overview_tracking = false;
+        m_pinch_visual_scale = 1.0;
+        if (m_widgets.liquid_glass_view) {
+            orion_liquid_glass_view_set_pinch_scale(m_widgets.liquid_glass_view, 1.0);
+        }
+    }
+
     // Lightweight GPU finger-tracked pinch-in at 1.0x gives crisp tactile resistance
     // (1.0 -> 0.97) and hands off seamlessly into AdwTabOverview's spring without a snap-back jump.
     if (!m_pinch_fallback_active &&
@@ -2245,26 +2414,28 @@ gboolean TrackpadGestures::handle_pinch_update(double scale, bool ctrl_held)
     return FALSE;
 }
 
-gboolean TrackpadGestures::handle_pinch_end()
+gboolean TrackpadGestures::handle_pinch_end(bool cancelled)
 {
     bool consume = m_pinch_overview_triggered || m_pinch_overview_tracking ||
                    m_pinch_fallback_active || m_pinch_ctrl_zoom || m_pinch_layout_zoom_active;
 
-    if (m_pinch_active && m_pinch_started_in_overview && !m_pinch_overview_triggered &&
+    if (!cancelled && m_pinch_active && m_pinch_started_in_overview && !m_pinch_overview_triggered &&
         m_pinch_max_scale >= kPinchOverviewReleaseCloseScale &&
         m_widgets.tab_overview && adw_tab_overview_get_open(m_widgets.tab_overview))
     {
         select_overview_pinch_target_and_close();
         consume = true;
     } else if (m_pinch_overview_tracking && !m_pinch_overview_triggered) {
-        if (m_pinch_visual_scale <= kPinchOverviewReleaseOpenScale) {
+        if (!cancelled && m_pinch_visual_scale <= kPinchOverviewReleaseOpenScale) {
             main_window_show_tab_overview(m_widgets.window);
         }
+        start_pinch_reset_animation();
+    } else if (m_pinch_visual_scale < 0.999) {
         start_pinch_reset_animation();
     }
 
 #if defined(ENABLE_WEBKIT) && ENABLE_WEBKIT
-    if (m_pinch_active && !m_pinch_started_in_overview && !m_pinch_overview_triggered &&
+    if (!cancelled && m_pinch_active && !m_pinch_started_in_overview && !m_pinch_overview_triggered &&
         !m_pinch_overview_tracking && m_widgets.window)
     {
         OrionWebviewTabContent* content = main_window_get_current_tab_content(m_widgets.window);
@@ -2300,11 +2471,14 @@ gboolean TrackpadGestures::handle_pinch_end()
     g_weak_ref_set(&m_pinch_target_page_ref, nullptr);
     m_pinch_active = false;
     m_pinch_started_in_overview = false;
+    m_pinch_native_mag_seen = false;
     m_pinch_fallback_active = false;
     m_pinch_ctrl_zoom = false;
     m_pinch_layout_zoom_active = false;
     m_pinch_overview_tracking = false;
     m_pinch_overview_triggered = false;
+    m_pinch_event_count = 0;
+    m_pinch_max_scale = 1.0;
     return consume ? TRUE : FALSE;
 }
 
@@ -2346,16 +2520,15 @@ gboolean TrackpadGestures::on_three_finger_swipe_event(
 gboolean TrackpadGestures::handle_three_finger_begin()
 {
     if (!can_handle_page_gesture()) {
-        m_three_finger_state = ThreeFingerSwipeState::Idle;
+        reset_three_finger_swipe_immediately();
         return FALSE;
     }
 
-    stop_three_finger_spring();
+    // Flush any active morph-pill spring cleanly to 0 before probing, so if this
+    // new 3-finger gesture turns out to be horizontal (e.g. compositor workspace switch),
+    // the sidebar morph pill is never left frozen mid-air.
+    reset_three_finger_swipe_immediately();
     m_three_finger_state = ThreeFingerSwipeState::Probing;
-    m_three_finger_acc_x = 0.0;
-    m_three_finger_acc_y = 0.0;
-    m_three_finger_progress = 0.0;
-    m_three_finger_vel_y = 0.0;
     m_three_finger_last_us = g_get_monotonic_time();
     // Never consume BEGIN so compositor 3-finger horizontal gestures are undisturbed
     return FALSE;

@@ -178,8 +178,16 @@ void main_window_show_popup_blocked_message(MainWindow* self);
 
 void main_window_show_command_bar(MainWindow* self, const std::string& initial_text, bool replace_current_tab);
 void main_window_close_command_bar(MainWindow* self);
+void main_window_toggle_command_bar(MainWindow* self, bool replace_current_tab);
+void main_window_toggle_command_bar_tabs(MainWindow* self);
 gboolean main_window_is_command_bar_open(MainWindow* self);
 void main_window_invalidate_command_bar_library(MainWindow* self);
+void main_window_reveal_toolbar_for_address_focus(MainWindow* self);
+void main_window_maybe_rehide_toolbar_after_address_focus(MainWindow* self);
+void main_window_cycle_focus_region(MainWindow* self, gboolean backwards);
+gboolean main_window_handle_tab_switcher_key(MainWindow* self, guint keyval, GdkModifierType state);
+gboolean main_window_is_tab_switcher_visible(MainWindow* self);
+gboolean main_window_is_omnibox_popover_open(MainWindow* self);
 const std::map<orion::WindowId, OrionWebviewTabView*>& main_window_get_tab_view_map(MainWindow* self);
 
 #if defined(ENABLE_WEBKIT) && ENABLE_WEBKIT

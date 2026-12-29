@@ -83,12 +83,22 @@ empty_candidates()
     return k_empty;
 }
 
+enum class ExtraActionTag : uint64_t {
+    none = 0,
+    new_private_window = 1,
+    bookmarks = 2,
+    toggle_reader = 3,
+    mute_tab = 4,
+    keyboard_shortcuts = 5,
+};
+
 struct CommandBarState {
     bool is_open = false;
     bool closing_anim = false;
     bool pending_async_rebuild = false;
     bool new_tab_mode = true;
     bool setting_text = false;
+    bool opened_with_scope = false;
     std::optional<Kind> scope;
     std::string query;
 
@@ -144,7 +154,6 @@ G_DEFINE_TYPE(CommandBar, command_bar, ADW_TYPE_BIN)
 static void command_bar_rebuild(CommandBar* self, bool keep_selection);
 static void command_bar_select_index(CommandBar* self, int index, bool scroll);
 static void command_bar_update_chrome(CommandBar* self);
-static void command_bar_dismiss(CommandBar* self);
 static void command_bar_invoke_entry(CommandBar* self, const RowEntry& entry, bool alternate);
 
 static std::string
@@ -247,7 +256,7 @@ focus_active_page(MainWindow* win)
     OrionWebviewTabContent* content = main_window_get_current_tab_content(win);
     if (!content) return;
 #if defined(ENABLE_WEBKIT) && ENABLE_WEBKIT
-    if (WebKitWebView* webview = orion_webview_tab_content_get_webview(content)) {
+    if (WebKitWebView* webview = orion_webview_tab_content_get_displayed_webview(content)) {
         gtk_widget_grab_focus(GTK_WIDGET(webview));
         return;
     }
@@ -599,8 +608,20 @@ command_bar_rebuild(CommandBar* self, bool keep_selection)
                 }
             }
         }
-        command_bar_select_index(self, next_idx, false);
+        if (!keep_selection || next_idx == 0) {
+            if (self->results_scroll) {
+                if (GtkAdjustment* vadj = gtk_scrolled_window_get_vadjustment(self->results_scroll)) {
+                    gtk_adjustment_set_value(vadj, 0.0);
+                }
+            }
+        }
+        const bool should_scroll = keep_selection && next_idx > 0;
+        command_bar_select_index(self, next_idx, should_scroll);
         queue_favicons(self);
+    } else if (self->results_scroll) {
+        if (GtkAdjustment* vadj = gtk_scrolled_window_get_vadjustment(self->results_scroll)) {
+            gtk_adjustment_set_value(vadj, 0.0);
+        }
     }
 }
 
@@ -638,6 +659,7 @@ set_scope(CommandBar* self, std::optional<Kind> scope)
 {
     if (self->state->scope == scope) return;
     self->state->scope = scope;
+    self->state->opened_with_scope = false;
     command_bar_update_chrome(self);
     command_bar_rebuild(self, false);
 }
@@ -741,20 +763,38 @@ build_base_actions(MainWindow* win)
         return c;
     };
 
+    auto make_extra_action = [](ExtraActionTag tag, const char* title, const char* icon, const char* keywords, const char* detail) {
+        Candidate c;
+        c.kind = Kind::action;
+        c.action = Action::none;
+        c.tag = static_cast<uint64_t>(tag);
+        c.title = title;
+        c.icon_name = icon;
+        c.keywords = keywords;
+        c.detail = detail;
+        prepare_candidate(c);
+        return c;
+    };
+
     gboolean sidebar_shown = orion::gtk::get_boolean_action_state(G_ACTION_MAP(win), "toggle-sidebar");
 
     return {
-        make_action(Action::new_tab, _("New tab"), "ph-plus-symbolic", "open blank start page", ""),
+        make_action(Action::new_tab, _("New tab"), "ph-plus-symbolic", "open blank start page", "Ctrl+T"),
         make_action(Action::reopen_closed_tab, _("Reopen closed tab"), "ph-clock-counter-clockwise-symbolic", "undo restore last", "Ctrl+Shift+T"),
         make_action(Action::settings, _("Settings"), "ph-gear-symbolic", "preferences options", "Ctrl+,"),
-        make_action(Action::downloads, _("Downloads"), "ph-download-simple-symbolic", "files", ""),
-        make_action(Action::history, _("History"), "ph-clock-counter-clockwise-symbolic", "library visited", "Ctrl+Y"),
+        make_action(Action::downloads, _("Downloads"), "ph-download-simple-symbolic", "files", "Ctrl+J"),
+        make_action(Action::history, _("History"), "ph-clock-counter-clockwise-symbolic", "library visited", "Ctrl+H"),
+        make_extra_action(ExtraActionTag::bookmarks, _("Bookmarks"), "ph-book-symbolic", "favorites library manager", "Ctrl+Shift+O"),
         make_action(Action::toggle_sidebar, sidebar_shown ? _("Hide sidebar") : _("Show sidebar"),
-            "ph-sidebar-symbolic", "toggle sidebar panel tabs", "Ctrl+Alt+S"),
-        make_action(Action::tab_overview, _("Tab overview"), "ph-squares-four-symbolic", "all tabs grid", ""),
+            "ph-sidebar-symbolic", "toggle sidebar panel tabs", "Ctrl+Shift+L"),
+        make_action(Action::tab_overview, _("Tab overview"), "ph-squares-four-symbolic", "all tabs grid", "Ctrl+Shift+Space"),
+        make_extra_action(ExtraActionTag::toggle_reader, _("Reader mode"), "ph-book-open-text-symbolic", "toggle reader view article reading", "F9"),
+        make_extra_action(ExtraActionTag::mute_tab, _("Mute tab"), "ph-speaker-x-symbolic", "unmute audio sound silence", "Ctrl+M"),
         make_action(Action::add_bookmark, _("Bookmark this page"), "ph-star-symbolic", "add star favorite save", "Ctrl+D"),
         make_action(Action::find_in_page, _("Find in page"), "ph-magnifying-glass-symbolic", "search text", "Ctrl+F"),
         make_action(Action::new_window, _("New window"), "ph-app-window-symbolic", "open", "Ctrl+N"),
+        make_extra_action(ExtraActionTag::new_private_window, _("Private window"), "ph-detective-symbolic", "new private incognito window", "Ctrl+Shift+N"),
+        make_extra_action(ExtraActionTag::keyboard_shortcuts, _("Keyboard Shortcuts"), "keyboard3-symbolic", "hotkeys keybindings help cheatsheet", "Ctrl+?"),
     };
 }
 
@@ -1078,14 +1118,36 @@ command_bar_invoke_entry(CommandBar* self, const RowEntry& entry, bool alternate
         case Action::find_in_page:
             gtk_widget_activate_action(GTK_WIDGET(win), "win.find", nullptr);
             break;
+        case Action::none:
+            switch (static_cast<ExtraActionTag>(c.tag)) {
+                case ExtraActionTag::new_private_window:
+                    gtk_widget_activate_action(GTK_WIDGET(win), "win.new-private-window", nullptr);
+                    break;
+                case ExtraActionTag::bookmarks:
+                    gtk_widget_activate_action(GTK_WIDGET(win), "win.show-bookmarks", nullptr);
+                    break;
+                case ExtraActionTag::toggle_reader:
+                    gtk_widget_activate_action(GTK_WIDGET(win), "win.toggle-reader", nullptr);
+                    break;
+                case ExtraActionTag::mute_tab:
+                    gtk_widget_activate_action(GTK_WIDGET(win), "win.mute-current-tab", nullptr);
+                    break;
+                case ExtraActionTag::keyboard_shortcuts:
+                    gtk_widget_activate_action(GTK_WIDGET(win), "win.show-shortcuts", nullptr);
+                    break;
+                default:
+                    break;
+            }
+            break;
         default:
             break;
     }
 }
 
-static void
+void
 command_bar_dismiss(CommandBar* self)
 {
+    g_return_if_fail(APP_IS_COMMAND_BAR(self));
     orion::gtk::GObjectPtr restore = self->state->restore_focus_widget.lock();
     MainWindow* win = orion::gtk::get_root_main_window(GTK_WIDGET(self));
     command_bar_close(self);
@@ -1203,6 +1265,22 @@ on_command_bar_key_pressed(GtkEventControllerKey* controller, guint keyval, guin
             flush_query(self);
             move_selection(self, -1, true);
             return TRUE;
+        case GDK_KEY_n:
+        case GDK_KEY_N:
+            if (ctrl && !alt && !shift) {
+                flush_query(self);
+                move_selection(self, 1, true);
+                return TRUE;
+            }
+            return FALSE;
+        case GDK_KEY_p:
+        case GDK_KEY_P:
+            if (ctrl && !alt && !shift) {
+                flush_query(self);
+                move_selection(self, -1, true);
+                return TRUE;
+            }
+            return FALSE;
         case GDK_KEY_Page_Down:
             flush_query(self);
             move_selection(self, 5, false);
@@ -1228,13 +1306,15 @@ on_command_bar_key_pressed(GtkEventControllerKey* controller, guint keyval, guin
             }
             // Swallow Tab / Ctrl+Tab / Alt+Tab while the bar is open
             return TRUE;
-        case GDK_KEY_Escape:
-            if (self->state->scope) {
+        case GDK_KEY_Escape: {
+            bool empty_input = gtk_entry_get_text_length(self->search_entry) == 0;
+            if (self->state->scope && !(self->state->opened_with_scope && empty_input)) {
                 set_scope(self, std::nullopt);
             } else {
                 command_bar_dismiss(self);
             }
             return TRUE;
+        }
         case GDK_KEY_BackSpace:
             if (self->state->scope && gtk_entry_get_text_length(self->search_entry) == 0) {
                 set_scope(self, std::nullopt);
@@ -1365,6 +1445,7 @@ command_bar_open(CommandBar* self, const std::string& initial_text, bool replace
             self->state->new_tab_mode = next_mode;
             if (requested_scope.has_value()) {
                 self->state->scope = requested_scope;
+                self->state->opened_with_scope = false;
             }
             command_bar_update_chrome(self);
             if (scope_changed || trim_copy(self->state->query).empty()) {
@@ -1388,6 +1469,7 @@ command_bar_open(CommandBar* self, const std::string& initial_text, bool replace
     self->state->pending_async_rebuild = false;
     self->state->new_tab_mode = !replace_current_tab;
     self->state->scope = requested_scope;
+    self->state->opened_with_scope = requested_scope.has_value();
     self->state->session_generation++;
     guint64 generation = self->state->session_generation;
 
@@ -1441,6 +1523,26 @@ command_bar_open(CommandBar* self, const std::string& initial_text, bool replace
     if (!fresh) {
         load_library_async(self, win, generation);
     }
+}
+
+void
+command_bar_toggle_tabs_scope(CommandBar* self)
+{
+    g_return_if_fail(APP_IS_COMMAND_BAR(self));
+    if (self->state->is_open) {
+        if (self->state->scope == Kind::tab) {
+            command_bar_dismiss(self);
+        } else {
+            set_scope(self, Kind::tab);
+            gtk_widget_grab_focus(GTK_WIDGET(self->search_entry));
+        }
+        return;
+    }
+
+    MainWindow* win = orion::gtk::get_root_main_window(GTK_WIDGET(self));
+    if (!win) return;
+    command_bar_set_next_open_scope(GTK_WIDGET(win), Kind::tab);
+    command_bar_open(self, "", /*replace_current_tab=*/true);
 }
 
 void

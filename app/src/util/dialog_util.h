@@ -70,4 +70,12 @@ void move_child_from_box_to_box_before_sibling(GtkBox* source, GtkWidget* child,
 
 void move_all_children_from_box_to_box(GtkBox* source, GtkBox* target);
 
+// Clamps a bottom/top-positioned GtkPopover horizontally within its toplevel GtkWindow bounds
+// (with `edge_margin` px breathing room from left/right window edges), preserving `y_offset`.
+void clamp_popover_to_window(GtkPopover* popover, GtkWidget* anchor = nullptr, int y_offset = 8, int edge_margin = 10);
+
+// Connects a "show" handler that automatically calls clamp_popover_to_window() every time
+// the popover opens (safe to call multiple times on the same popover).
+void install_popover_window_clamp(GtkPopover* popover, int y_offset = 8, int edge_margin = 10);
+
 } // namespace orion::gtk

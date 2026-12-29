@@ -1699,7 +1699,7 @@ namespace {
 constexpr double kVerticalOverscrollMaxPullPx = 54.0;
 constexpr double kVerticalOverscrollWheelStepPx = 28.0;
 constexpr guint kVerticalOverscrollWheelDebounceMs = 90;
-constexpr guint kVerticalOverscrollTouchpadSafetyMs = 200;
+constexpr guint kVerticalOverscrollTouchpadSafetyMs = 2000;
 constexpr cirruskit::SpringConfig kVerticalOverscrollSpringConfig{420.0f, 34.0f, 1.0f};
 constexpr const char* kVerticalOverscrollStateKey = "orion-vertical-tabs-overscroll-state";
 
@@ -1725,6 +1725,7 @@ struct VerticalTabsOverscrollState {
     double raw_y = 0.0;
     double overscroll_y = 0.0;
     bool locked_horizontal = false;
+    bool gesture_axis_decided = false;
     cirruskit::Spring spring;
     guint tick_id = 0;
     gint64 last_tick_us = 0;
@@ -1780,6 +1781,7 @@ struct VerticalTabsOverscrollState {
         stop_spring_tick();
         raw_y = 0.0;
         locked_horizontal = false;
+        gesture_axis_decided = false;
         spring.snap(0.0f);
         if (reset_visual) {
             apply_offset(0.0);
@@ -1799,6 +1801,7 @@ struct VerticalTabsOverscrollState {
         clear_debounce_timer();
         raw_y = 0.0;
         locked_horizontal = false;
+        gesture_axis_decided = false;
 
         if (std::fabs(overscroll_y) < 0.15) {
             stop_spring_tick();
@@ -1815,6 +1818,9 @@ struct VerticalTabsOverscrollState {
         if (GtkWidget* bin = GTK_WIDGET(g_weak_ref_get(&bin_weak))) {
             tick_id = gtk_widget_add_tick_callback(bin, on_spring_tick, this, nullptr);
             g_object_unref(bin);
+        } else {
+            spring.snap(0.0f);
+            overscroll_y = 0.0;
         }
     }
 
@@ -1852,14 +1858,23 @@ struct VerticalTabsOverscrollState {
         return G_SOURCE_CONTINUE;
     }
 
-    static void on_scroll_begin(GtkEventControllerScroll* /*ctrl*/, gpointer user_data)
+    static void on_scroll_begin(GtkEventControllerScroll* ctrl, gpointer user_data)
     {
         auto* self = static_cast<VerticalTabsOverscrollState*>(user_data);
+        GdkEvent* ev = gtk_event_controller_get_current_event(GTK_EVENT_CONTROLLER(ctrl));
+        if (ev && gdk_event_get_event_type(ev) == GDK_SCROLL) {
+            const GdkModifierType mods = gdk_event_get_modifier_state(ev);
+            if (mods & (GDK_CONTROL_MASK | GDK_ALT_MASK | GDK_SUPER_MASK | GDK_META_MASK)) {
+                return;
+            }
+        }
         self->clear_debounce_timer();
         self->locked_horizontal = false;
+        self->gesture_axis_decided = false;
         if (self->tick_id != 0 && std::fabs(self->overscroll_y) > 0.15) {
             self->stop_spring_tick();
             self->raw_y = inverse_rubberband(self->overscroll_y, kVerticalOverscrollMaxPullPx);
+            self->gesture_axis_decided = true;
         }
     }
 
@@ -1882,10 +1897,22 @@ struct VerticalTabsOverscrollState {
                        (gdk_scroll_event_get_direction(ev) != GDK_SCROLL_SMOOTH);
         }
 
-        if (std::fabs(self->raw_y) < 0.01) {
+        if (is_wheel) {
+            self->locked_horizontal = false;
+            self->gesture_axis_decided = false;
             if (std::fabs(dx) > std::fabs(dy) * 0.85 && std::fabs(dx) > 0.5) {
-                self->locked_horizontal = true;
                 return FALSE;
+            }
+        } else if (std::fabs(self->raw_y) < 0.01) {
+            if (!self->gesture_axis_decided) {
+                if (std::fabs(dx) > std::fabs(dy) * 0.85 && std::fabs(dx) > 0.5) {
+                    self->locked_horizontal = true;
+                    self->gesture_axis_decided = true;
+                    return FALSE;
+                }
+                if (std::fabs(dy) > 0.5) {
+                    self->gesture_axis_decided = true;
+                }
             }
             if (self->locked_horizontal) {
                 return FALSE;
@@ -1913,13 +1940,21 @@ struct VerticalTabsOverscrollState {
 
         const double delta_y = is_wheel ? (dy * kVerticalOverscrollWheelStepPx) : dy;
 
+        // If catching an active spring-back mid-flight without an intervening scroll-begin,
+        // seamlessly recover raw_y from current overscroll_y so there is zero visual snap.
+        if (std::fabs(self->raw_y) < 0.01 && self->tick_id != 0 && std::fabs(self->overscroll_y) > 0.15) {
+            self->stop_spring_tick();
+            self->raw_y = inverse_rubberband(self->overscroll_y, kVerticalOverscrollMaxPullPx);
+            self->gesture_axis_decided = true;
+        }
+
         if (std::fabs(self->raw_y) > 0.01) {
             const double next_raw = self->raw_y - delta_y;
             if ((self->raw_y > 0.0 && next_raw <= 0.0) || (self->raw_y < 0.0 && next_raw >= 0.0)) {
                 self->clear_debounce_timer();
                 self->raw_y = 0.0;
                 self->apply_offset(0.0);
-                return FALSE;
+                return TRUE;
             }
             self->raw_y = next_raw;
             self->apply_offset(damped_rubberband(self->raw_y, kVerticalOverscrollMaxPullPx));
@@ -1955,18 +1990,18 @@ struct VerticalTabsOverscrollState {
 // Live 3-Finger Vertical Tab-Switch Morphing Pill Indicator
 // ============================================================================
 
-constexpr double kPi = 3.14159265358979323846;
 constexpr const char* kTabMorphStateKey = "orion-sidebar-tab-morph-state";
 
 struct SidebarTabMorphState {
     GWeakRef sidebar_weak;
     GWeakRef overlay_weak;
     GWeakRef indicator_weak;
+    GWeakRef last_active_page_weak;
     GdkRectangle rect{0, 0, 0, 0};
-    graphene_rect_t last_active_rect{};
+    graphene_rect_t current_rect{};
     graphene_rect_t anim_from_rect{};
     graphene_rect_t anim_to_rect{};
-    bool has_last_active_rect = false;
+    bool has_current_rect = false;
     bool active = false;
     bool swipe_driving = false;
     AdwAnimation* switch_anim = nullptr;
@@ -1977,9 +2012,10 @@ struct SidebarTabMorphState {
         g_weak_ref_init(&sidebar_weak, sidebar);
         g_weak_ref_init(&overlay_weak, overlay);
         g_weak_ref_init(&indicator_weak, indicator);
+        g_weak_ref_init(&last_active_page_weak, nullptr);
     }
 
-    void stop_switch_anim()
+    void stop_switch_anim(bool keep_visual = false)
     {
         if (settle_idle_id != 0) {
             g_source_remove(settle_idle_id);
@@ -1990,18 +2026,27 @@ struct SidebarTabMorphState {
             adw_animation_pause(switch_anim);
             g_clear_object(&switch_anim);
         }
-        if (GtkOverlay* overlay = GTK_OVERLAY(g_weak_ref_get(&overlay_weak))) {
-            gtk_widget_remove_css_class(GTK_WIDGET(overlay), "orion-sidebar-tab-switching");
-            g_object_unref(overlay);
+        if (!keep_visual) {
+            active = false;
+            if (GtkWidget* indicator = GTK_WIDGET(g_weak_ref_get(&indicator_weak))) {
+                gtk_widget_set_opacity(indicator, 0.0);
+                gtk_widget_set_visible(indicator, FALSE);
+                g_object_unref(indicator);
+            }
+            if (GtkOverlay* overlay = GTK_OVERLAY(g_weak_ref_get(&overlay_weak))) {
+                gtk_widget_remove_css_class(GTK_WIDGET(overlay), "orion-sidebar-tab-switching");
+                g_object_unref(overlay);
+            }
         }
     }
 
     ~SidebarTabMorphState()
     {
-        stop_switch_anim();
+        stop_switch_anim(false);
         g_weak_ref_clear(&sidebar_weak);
         g_weak_ref_clear(&overlay_weak);
         g_weak_ref_clear(&indicator_weak);
+        g_weak_ref_clear(&last_active_page_weak);
     }
 };
 
@@ -2022,34 +2067,25 @@ on_sidebar_switch_anim_value(double value, gpointer user_data)
     });
 
     const double t = std::clamp(value, 0.0, 1.0);
-    const double mid_arc = std::sin(kPi * t);
+    const double cur_x = static_cast<double>(state->anim_from_rect.origin.x) +
+                         static_cast<double>(state->anim_to_rect.origin.x - state->anim_from_rect.origin.x) * t;
+    const double cur_y = static_cast<double>(state->anim_from_rect.origin.y) +
+                         static_cast<double>(state->anim_to_rect.origin.y - state->anim_from_rect.origin.y) * t;
+    const double cur_w = static_cast<double>(state->anim_from_rect.size.width) +
+                         static_cast<double>(state->anim_to_rect.size.width - state->anim_from_rect.size.width) * t;
+    const double cur_h = static_cast<double>(state->anim_from_rect.size.height) +
+                         static_cast<double>(state->anim_to_rect.size.height - state->anim_from_rect.size.height) * t;
 
-    const double base_x = static_cast<double>(state->anim_from_rect.origin.x) +
-                          static_cast<double>(state->anim_to_rect.origin.x - state->anim_from_rect.origin.x) * t;
-    const double base_y = static_cast<double>(state->anim_from_rect.origin.y) +
-                          static_cast<double>(state->anim_to_rect.origin.y - state->anim_from_rect.origin.y) * t;
-    const double base_w = static_cast<double>(state->anim_from_rect.size.width) +
-                          static_cast<double>(state->anim_to_rect.size.width - state->anim_from_rect.size.width) * t;
-    const double base_h = static_cast<double>(state->anim_from_rect.size.height) +
-                          static_cast<double>(state->anim_to_rect.size.height - state->anim_from_rect.size.height) * t;
-
-    const double stretch_y = 4.0 * mid_arc;
-    const double taper_x = 4.0 * mid_arc;
-    const double morph_w = std::max(24.0, base_w - taper_x);
-    const double morph_h = std::max(16.0, base_h + stretch_y);
-    const double morph_x = base_x + (base_w - morph_w) * 0.5;
-    const double morph_y = base_y - stretch_y * 0.5;
-
-    state->rect.x = static_cast<int>(std::lround(morph_x));
-    state->rect.y = static_cast<int>(std::lround(morph_y));
-    state->rect.width = static_cast<int>(std::lround(morph_w));
-    state->rect.height = static_cast<int>(std::lround(morph_h));
-    state->last_active_rect = GRAPHENE_RECT_INIT(
-        static_cast<float>(morph_x),
-        static_cast<float>(morph_y),
-        static_cast<float>(morph_w),
-        static_cast<float>(morph_h));
-    state->has_last_active_rect = true;
+    state->rect.x = static_cast<int>(std::lround(cur_x));
+    state->rect.y = static_cast<int>(std::lround(cur_y));
+    state->rect.width = std::max(1, static_cast<int>(std::lround(cur_w)));
+    state->rect.height = std::max(1, static_cast<int>(std::lround(cur_h)));
+    state->current_rect = GRAPHENE_RECT_INIT(
+        static_cast<float>(cur_x),
+        static_cast<float>(cur_y),
+        static_cast<float>(cur_w),
+        static_cast<float>(cur_h));
+    state->has_current_rect = true;
     state->active = true;
 
     gtk_widget_set_opacity(indicator, 1.0);
@@ -2066,8 +2102,8 @@ on_sidebar_switch_anim_done(AdwAnimation* anim, gpointer user_data)
     if (state->switch_anim == anim) {
         g_clear_object(&state->switch_anim);
     }
-    state->last_active_rect = state->anim_to_rect;
-    state->has_last_active_rect = true;
+    state->current_rect = state->anim_to_rect;
+    state->has_current_rect = true;
     state->active = false;
 
     if (GtkWidget* indicator = GTK_WIDGET(g_weak_ref_get(&state->indicator_weak))) {
@@ -2101,7 +2137,7 @@ on_tabs_morph_overlay_get_child_position(
 }
 
 GtkWidget*
-find_tab_row_inner_in_container(GtkWidget* container, AdwTabPage* page)
+find_tab_row_in_container(GtkWidget* container, AdwTabPage* page)
 {
     if (!container || !page) return nullptr;
     for (GtkWidget* item_w = gtk_widget_get_first_child(container);
@@ -2113,8 +2149,8 @@ find_tab_row_inner_in_container(GtkWidget* container, AdwTabPage* page)
         if (child && ORION_IS_TAB_ANIM_BOX(child) &&
             orion_tab_anim_box_get_page(ORION_TAB_ANIM_BOX(child)) == page)
         {
-            GtkWidget* inner = orion_tab_anim_box_unwrap(child);
-            return inner ? inner : child;
+            // Return the GtkListItemWidget/row itself so bounds match `row:selected` pixel-for-pixel.
+            return item_w;
         }
     }
     return nullptr;
@@ -2125,17 +2161,29 @@ find_sidebar_tab_row_for_page(Sidebar* sidebar, AdwTabPage* page)
 {
     if (!sidebar || !page) return nullptr;
     if (adw_tab_page_get_pinned(page)) {
-        if (GtkWidget* found = find_tab_row_inner_in_container(
+        if (GtkWidget* found = find_tab_row_in_container(
                 GTK_WIDGET(sidebar_get_pinned_tabs_grid_view(sidebar)), page)) {
             return found;
         }
     }
-    if (GtkWidget* found = find_tab_row_inner_in_container(
+    if (GtkWidget* found = find_tab_row_in_container(
             GTK_WIDGET(sidebar_get_tabs_list_view(sidebar)), page)) {
         return found;
     }
-    return find_tab_row_inner_in_container(
+    return find_tab_row_in_container(
         GTK_WIDGET(sidebar_get_pinned_tabs_grid_view(sidebar)), page);
+}
+
+static bool
+rect_is_visible_in_overlay(const graphene_rect_t& r, GtkWidget* overlay)
+{
+    const float ow = static_cast<float>(gtk_widget_get_width(overlay));
+    const float oh = static_cast<float>(gtk_widget_get_height(overlay));
+    if (ow <= 0.0f || oh <= 0.0f || r.size.width < 16.0f || r.size.height < 16.0f) {
+        return false;
+    }
+    return (r.origin.y + r.size.height) > 0.0f && r.origin.y < oh &&
+           (r.origin.x + r.size.width) > 0.0f && r.origin.x < ow;
 }
 
 static gboolean
@@ -2160,43 +2208,84 @@ on_sidebar_animate_selection_idle(gpointer user_data)
         g_object_unref(indicator);
     });
 
-    if (!gtk_widget_get_mapped(GTK_WIDGET(overlay))) return G_SOURCE_REMOVE;
+    if (!gtk_widget_get_mapped(GTK_WIDGET(overlay))) {
+        state->stop_switch_anim(false);
+        return G_SOURCE_REMOVE;
+    }
 
     MainWindow* win = orion::gtk::get_root_main_window(GTK_WIDGET(sidebar));
     OrionWebviewTabView* otv = win ? main_window_get_webview_tab_view(win) : nullptr;
     AdwTabView* adw_tv = otv ? orion_webview_tab_view_get_actual_view(otv) : nullptr;
     AdwTabPage* active_page = adw_tv ? adw_tab_view_get_selected_page(adw_tv) : nullptr;
-    if (!active_page) return G_SOURCE_REMOVE;
+    if (!active_page) {
+        state->stop_switch_anim(false);
+        return G_SOURCE_REMOVE;
+    }
+
+    AdwTabPage* prev_page = ADW_TAB_PAGE(g_weak_ref_get(&state->last_active_page_weak));
+    defer([prev_page]{ if (prev_page) g_object_unref(prev_page); });
 
     GtkWidget* active_row = find_sidebar_tab_row_for_page(sidebar, active_page);
     graphene_rect_t dst_rect{};
     if (!active_row || !gtk_widget_compute_bounds(active_row, GTK_WIDGET(overlay), &dst_rect) ||
-        dst_rect.size.width < 4.0f || dst_rect.size.height < 4.0f)
+        !rect_is_visible_in_overlay(dst_rect, GTK_WIDGET(overlay)))
     {
+        g_weak_ref_set(&state->last_active_page_weak, active_page);
+        state->stop_switch_anim(false);
         return G_SOURCE_REMOVE;
     }
 
-    if (!state->has_last_active_rect || !adw_get_enable_animations(GTK_WIDGET(overlay))) {
-        state->last_active_rect = dst_rect;
-        state->has_last_active_rect = true;
+    // Update remembered active page before checking whether to animate.
+    g_weak_ref_set(&state->last_active_page_weak, active_page);
+
+    if (!adw_get_enable_animations(GTK_WIDGET(overlay)) || !prev_page || prev_page == active_page) {
+        state->current_rect = dst_rect;
+        state->has_current_rect = true;
+        state->stop_switch_anim(false);
         return G_SOURCE_REMOVE;
     }
 
-    const float dy = std::fabs(dst_rect.origin.y - state->last_active_rect.origin.y);
-    const float dx = std::fabs(dst_rect.origin.x - state->last_active_rect.origin.x);
+    // Compute fresh source rect: if already mid-flight, seamlessly continue from the live
+    // interpolated rect; otherwise measure the previous tab's exact current row bounds so
+    // scrolling, resizing, or inserting/closing tabs can never produce a stale teleport.
+    graphene_rect_t src_rect{};
+    bool has_src = false;
+    if (state->switch_anim && state->has_current_rect) {
+        src_rect = state->current_rect;
+        has_src = rect_is_visible_in_overlay(src_rect, GTK_WIDGET(overlay));
+    } else if (GtkWidget* prev_row = find_sidebar_tab_row_for_page(sidebar, prev_page)) {
+        if (gtk_widget_compute_bounds(prev_row, GTK_WIDGET(overlay), &src_rect)) {
+            has_src = rect_is_visible_in_overlay(src_rect, GTK_WIDGET(overlay));
+        }
+    }
+
+    if (!has_src) {
+        state->current_rect = dst_rect;
+        state->has_current_rect = true;
+        state->stop_switch_anim(false);
+        return G_SOURCE_REMOVE;
+    }
+
+    const float dy = std::fabs(dst_rect.origin.y - src_rect.origin.y);
+    const float dx = std::fabs(dst_rect.origin.x - src_rect.origin.x);
     if (dy < 2.0f && dx < 2.0f) {
-        state->last_active_rect = dst_rect;
+        state->current_rect = dst_rect;
+        state->has_current_rect = true;
+        state->stop_switch_anim(false);
         return G_SOURCE_REMOVE;
     }
 
-    state->stop_switch_anim();
-    state->anim_from_rect = state->last_active_rect;
+    state->stop_switch_anim(/*keep_visual=*/true);
+    state->anim_from_rect = src_rect;
     state->anim_to_rect = dst_rect;
     gtk_widget_add_css_class(GTK_WIDGET(overlay), "orion-sidebar-tab-switching");
+    on_sidebar_switch_anim_value(0.0, state);
 
     AdwAnimationTarget* target = adw_callback_animation_target_new(on_sidebar_switch_anim_value, state, nullptr);
-    AdwAnimation* anim = adw_timed_animation_new(GTK_WIDGET(overlay), 0.0, 1.0, 210, target);
-    adw_timed_animation_set_easing(ADW_TIMED_ANIMATION(anim), ADW_EASE_OUT_EXPO);
+    AdwSpringParams* spring = adw_spring_params_new(/*damping_ratio=*/1.0, /*mass=*/1.0, /*stiffness=*/560.0);
+    AdwAnimation* anim = adw_spring_animation_new(GTK_WIDGET(overlay), 0.0, 1.0, spring, target);
+    adw_spring_params_unref(spring);
+    adw_spring_animation_set_clamp(ADW_SPRING_ANIMATION(anim), TRUE);
     g_signal_connect(anim, "done", G_CALLBACK(on_sidebar_switch_anim_done), state);
     state->switch_anim = anim;
     adw_animation_play(anim);
@@ -2290,6 +2379,7 @@ sidebar_current_window_tabs_view_set_swipe_progress(Sidebar* self, double progre
         state->swipe_driving = false;
         if (!state->switch_anim) {
             state->active = false;
+            gtk_widget_remove_css_class(GTK_WIDGET(overlay), "orion-sidebar-tab-switching");
             if (gtk_widget_get_visible(indicator)) {
                 gtk_widget_set_opacity(indicator, 0.0);
                 gtk_widget_set_visible(indicator, FALSE);
@@ -2298,7 +2388,7 @@ sidebar_current_window_tabs_view_set_swipe_progress(Sidebar* self, double progre
         return;
     }
 
-    state->stop_switch_anim();
+    state->stop_switch_anim(/*keep_visual=*/true);
     state->swipe_driving = true;
 
     MainWindow* win = orion::gtk::get_root_main_window(GTK_WIDGET(self));
@@ -2307,9 +2397,11 @@ sidebar_current_window_tabs_view_set_swipe_progress(Sidebar* self, double progre
     AdwTabPage* active_page = adw_tv ? adw_tab_view_get_selected_page(adw_tv) : nullptr;
     if (!active_page) {
         state->active = false;
+        gtk_widget_remove_css_class(GTK_WIDGET(overlay), "orion-sidebar-tab-switching");
         gtk_widget_set_visible(indicator, FALSE);
         return;
     }
+    g_weak_ref_set(&state->last_active_page_weak, active_page);
 
     GtkWidget* active_row = find_sidebar_tab_row_for_page(self, active_page);
     graphene_rect_t src_rect{};
@@ -2317,6 +2409,7 @@ sidebar_current_window_tabs_view_set_swipe_progress(Sidebar* self, double progre
         src_rect.size.width < 1.0f || src_rect.size.height < 1.0f)
     {
         state->active = false;
+        gtk_widget_remove_css_class(GTK_WIDGET(overlay), "orion-sidebar-tab-switching");
         gtk_widget_set_visible(indicator, FALSE);
         return;
     }
@@ -2335,37 +2428,33 @@ sidebar_current_window_tabs_view_set_swipe_progress(Sidebar* self, double progre
         dst_rect.size.width < 1.0f || dst_rect.size.height < 1.0f)
     {
         dst_rect = src_rect;
-        dst_rect.origin.y += static_cast<float>(dir) * (src_rect.size.height + 4.0f);
+        dst_rect.origin.y += static_cast<float>(dir) * (src_rect.size.height + 2.0f);
     }
 
     const double t = std::clamp(std::fabs(progress), 0.0, 1.0);
-    const double mid_arc = std::sin(kPi * t);
+    const double cur_x = static_cast<double>(src_rect.origin.x) +
+                         static_cast<double>(dst_rect.origin.x - src_rect.origin.x) * t;
+    const double cur_y = static_cast<double>(src_rect.origin.y) +
+                         static_cast<double>(dst_rect.origin.y - src_rect.origin.y) * t;
+    const double cur_w = static_cast<double>(src_rect.size.width) +
+                         static_cast<double>(dst_rect.size.width - src_rect.size.width) * t;
+    const double cur_h = static_cast<double>(src_rect.size.height) +
+                         static_cast<double>(dst_rect.size.height - src_rect.size.height) * t;
 
-    const double base_x = static_cast<double>(src_rect.origin.x) +
-                          static_cast<double>(dst_rect.origin.x - src_rect.origin.x) * t;
-    const double base_y = static_cast<double>(src_rect.origin.y) +
-                          static_cast<double>(dst_rect.origin.y - src_rect.origin.y) * t;
-    const double base_w = static_cast<double>(src_rect.size.width) +
-                          static_cast<double>(dst_rect.size.width - src_rect.size.width) * t;
-    const double base_h = static_cast<double>(src_rect.size.height) +
-                          static_cast<double>(dst_rect.size.height - src_rect.size.height) * t;
-
-    // Subtle Apple liquid mid-flight liquid stretch & horizontal taper
-    const double stretch_y = 5.0 * mid_arc;
-    const double taper_x = 6.0 * mid_arc;
-    const double morph_w = std::max(24.0, base_w - taper_x);
-    const double morph_h = std::max(16.0, base_h + stretch_y);
-    const double morph_x = base_x + (base_w - morph_w) * 0.5;
-    const double morph_y = base_y - stretch_y * 0.5;
-
-    state->rect.x = static_cast<int>(std::lround(morph_x));
-    state->rect.y = static_cast<int>(std::lround(morph_y));
-    state->rect.width = static_cast<int>(std::lround(morph_w));
-    state->rect.height = static_cast<int>(std::lround(morph_h));
+    state->rect.x = static_cast<int>(std::lround(cur_x));
+    state->rect.y = static_cast<int>(std::lround(cur_y));
+    state->rect.width = std::max(1, static_cast<int>(std::lround(cur_w)));
+    state->rect.height = std::max(1, static_cast<int>(std::lround(cur_h)));
+    state->current_rect = GRAPHENE_RECT_INIT(
+        static_cast<float>(cur_x),
+        static_cast<float>(cur_y),
+        static_cast<float>(cur_w),
+        static_cast<float>(cur_h));
+    state->has_current_rect = true;
     state->active = true;
 
-    const double opacity = std::clamp(std::fabs(progress) / 0.06, 0.0, 1.0);
-    gtk_widget_set_opacity(indicator, opacity);
+    gtk_widget_add_css_class(GTK_WIDGET(overlay), "orion-sidebar-tab-switching");
+    gtk_widget_set_opacity(indicator, 1.0);
     if (!gtk_widget_get_visible(indicator)) {
         gtk_widget_set_visible(indicator, TRUE);
     }

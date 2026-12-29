@@ -143,6 +143,7 @@ void reset_zoom(GSimpleAction* self, GVariant* parameter, gpointer user_data);
 void zoom_in(GSimpleAction* self, GVariant* parameter, gpointer user_data);
 void zoom_out(GSimpleAction* self, GVariant* parameter, gpointer user_data);
 void toggle_full_screen(GSimpleAction* self, GVariant* parameter, gpointer user_data);
+void toggle_caret_browsing(GSimpleAction* self, GVariant* parameter, gpointer user_data);
 void show_blocked_popups(GSimpleAction* self, GVariant* parameter, gpointer user_data);
 
 //-------------------------------------------------------------------------
@@ -472,6 +473,9 @@ void handle_ctrl_num_7(GSimpleAction* self, GVariant* parameter, gpointer user_d
 void handle_ctrl_num_8(GSimpleAction* self, GVariant* parameter, gpointer user_data);
 void handle_ctrl_num_9(GSimpleAction* self, GVariant* parameter, gpointer user_data);
 void select_address_entry(GSimpleAction* self, GVariant* parameter, gpointer user_data);
+void cycle_focus_forward(GSimpleAction* self, GVariant* parameter, gpointer user_data);
+void cycle_focus_backward(GSimpleAction* self, GVariant* parameter, gpointer user_data);
+void show_shortcuts(GSimpleAction* self, GVariant* parameter, gpointer user_data);
 void open_start_page(GSimpleAction* self, GVariant* parameter, gpointer user_data);
 void show_page_tweaks(GSimpleAction* self, GVariant* parameter, gpointer user_data);
 void show_privacy(GSimpleAction* self, GVariant* parameter, gpointer user_data);

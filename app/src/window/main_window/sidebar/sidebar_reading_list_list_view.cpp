@@ -1,4 +1,5 @@
 #include "sidebar_reading_list_list_view.h"
+#include "util/dialog_util.h"
 #include "util/favicon_util.h"
 #include "util/html_description_util.h"
 #include "util/menu_util.h"
@@ -183,6 +184,8 @@ on_reading_list_list_view_secondary_released(GtkGestureClick* gesture, gint n_pr
 
     GdkRectangle rec = {.x = (int)x, .y = (int)y, .width = 1, .height = 1};
     gtk_popover_set_pointing_to(GTK_POPOVER(popover), &rec);
+    orion::gtk::install_popover_window_clamp(GTK_POPOVER(popover), 0, 8);
+    orion::gtk::clamp_popover_to_window(GTK_POPOVER(popover), parent, 0, 8);
     gtk_popover_popup(GTK_POPOVER(popover));
 
 }
@@ -239,6 +242,8 @@ on_reading_list_list_view_row_secondary_released(GtkGestureClick* gesture, gint 
 
     GdkRectangle rec = {.x = (int)x, .y = (int)y, .width = 1, .height = 1};
     gtk_popover_set_pointing_to(GTK_POPOVER(popover), &rec);
+    orion::gtk::install_popover_window_clamp(GTK_POPOVER(popover), 0, 8);
+    orion::gtk::clamp_popover_to_window(GTK_POPOVER(popover), parent, 0, 8);
     gtk_popover_popup(GTK_POPOVER(popover));
 }
 

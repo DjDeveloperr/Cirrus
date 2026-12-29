@@ -16,3 +16,7 @@ bool tab_switcher_is_ctrl_pressed(TabSwitcher* self);
 void tab_switcher_prepare_for_show(TabSwitcher* self);
 void tab_switcher_select_next_tab(TabSwitcher* self);
 void tab_switcher_select_prev_tab(TabSwitcher* self);
+void tab_switcher_cancel(TabSwitcher* self);
+void tab_switcher_commit(TabSwitcher* self);
+void tab_switcher_step(TabSwitcher* self, int delta);
+void tab_switcher_close_highlighted_tab(TabSwitcher* self);

@@ -1022,6 +1022,7 @@ on_reader_button_clicked(GtkButton* button, HeaderBar* self)
         gtk_popover_set_pointing_to(popover, &rect);
         gtk_popover_set_has_arrow(popover, TRUE);
         gtk_popover_set_autohide(popover, TRUE);
+        orion::gtk::clamp_popover_to_window(popover, GTK_WIDGET(win), 6, 10);
 
         
         //error already prevented by force grabbing focus
@@ -1114,6 +1115,7 @@ on_extension_button_clicked(GtkButton* button, ExtensionButton* extension_button
 	};
 	gtk_popover_set_pointing_to(self->extension_popover, &rect);
 	gtk_popover_set_has_arrow(self->extension_popover, TRUE);
+	orion::gtk::clamp_popover_to_window(self->extension_popover, GTK_WIDGET(self), 6, 10);
 	gtk_popover_popup(self->extension_popover);
 }
 
@@ -1130,7 +1132,7 @@ set_button_image(GtkButton* button, const guint8* data, gsize size)
         return false;
     }
     UNIQUE_PTR(GtkWidget, g_object_unref) image(gtk_image_new_from_paintable(GDK_PAINTABLE(texture.get())));
-    gtk_image_set_pixel_size(GTK_IMAGE(image.get()), 17);
+    gtk_image_set_pixel_size(GTK_IMAGE(image.get()), 20);
     gtk_button_set_child(button, image.release());
     gtk_button_set_has_frame(button, false);
     return true;
@@ -1447,6 +1449,7 @@ header_bar_overflow_menu_popover_show(GtkWidget* widget, gpointer user_data)
     
     GMenuModel* main_menu = header_bar_create_overflow_menu(header_bar);
     gtk_popover_menu_set_menu_model(popover_menu, main_menu);
+    orion::gtk::clamp_popover_to_window(GTK_POPOVER(popover_menu), nullptr, 6, 10);
 }
 
 static void
@@ -2702,6 +2705,7 @@ on_back_button_secondary_released(GtkButton* button, gint n_press, gdouble x, gd
     GtkPopover* popover = GTK_POPOVER(popover_widget);
     g_signal_connect_object(win, "notify::back-list", G_CALLBACK(reload_back_list), popover, G_CONNECT_DEFAULT);
     g_signal_connect_object(popover, "closed", G_CALLBACK(clear_popover), win, G_CONNECT_DEFAULT);
+    orion::gtk::clamp_popover_to_window(popover, popover_parent, 6, 10);
 
     gtk_popover_popup(popover);
 }
@@ -2725,6 +2729,7 @@ on_forward_button_secondary_released(GtkButton* button, gint n_press, gdouble x,
     GtkPopover* popover = GTK_POPOVER(popover_widget);
     g_signal_connect_object(win, "notify::forward-list", G_CALLBACK(reload_forward_list), popover, G_CONNECT_DEFAULT);
     g_signal_connect_object(popover, "closed", G_CALLBACK(clear_popover), win, G_CONNECT_DEFAULT);
+    orion::gtk::clamp_popover_to_window(popover, popover_parent, 6, 10);
 
     gtk_popover_popup(popover);
 }

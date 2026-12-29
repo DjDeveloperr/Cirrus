@@ -105,6 +105,8 @@ new_tab_button_context_menu(GtkGestureClick* click, gdouble x, gdouble y, GtkPop
             gtk_popover_set_pointing_to(GTK_POPOVER(popover_menu), &rect);
             gtk_popover_set_has_arrow(GTK_POPOVER(popover_menu), FALSE);
             gtk_popover_menu_set_menu_model(popover_menu, G_MENU_MODEL(root));
+            orion::gtk::install_popover_window_clamp(GTK_POPOVER(popover_menu), 0, 8);
+            orion::gtk::clamp_popover_to_window(GTK_POPOVER(popover_menu), nullptr, 0, 8);
             gtk_popover_popup(GTK_POPOVER(popover_menu));
         });
     });
