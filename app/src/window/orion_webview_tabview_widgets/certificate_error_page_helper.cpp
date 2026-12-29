@@ -79,11 +79,11 @@ CertificateErrorPageBuilder::load()
             .set("WarningText", safe_warning)
             .set("SkipButton", button_text)
             .set("Theme", is_dark ? "dark" : "light")
-            .set("ThemeColor", is_dark ? "#131114" : "#f5f0f0");
+            .set("ThemeColor", is_dark ? "#141416" : "#f6f6f7");
 
     const GdkRGBA bg = is_dark
-        ? GdkRGBA{19.0f / 255.0f, 17.0f / 255.0f, 20.0f / 255.0f, 1.0f}
-        : GdkRGBA{245.0f / 255.0f, 240.0f / 255.0f, 240.0f / 255.0f, 1.0f};
+        ? GdkRGBA{20.0f / 255.0f, 20.0f / 255.0f, 22.0f / 255.0f, 1.0f}
+        : GdkRGBA{246.0f / 255.0f, 246.0f / 255.0f, 247.0f / 255.0f, 1.0f};
     if (ORION_IS_WEBKIT_WEBVIEW(web_view)) {
         orion_webkit_webview_prepare_internal_error_page(ORION_WEBKIT_WEBVIEW(web_view), &bg);
     }

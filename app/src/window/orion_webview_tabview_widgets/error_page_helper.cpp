@@ -66,11 +66,11 @@ ErrorPageBuilder::load()
             .set("reloadWithoutCB-style", hide_adblocker_btn ? "style=\"display:none\"" : "")
             .set("appkit-accent-color", get_accent_color_hex(GTK_WIDGET(webView)))
             .set("Theme", is_dark ? "dark" : "light")
-            .set("ThemeColor", is_dark ? "#111318" : "#eef2f7");
+            .set("ThemeColor", is_dark ? "#141416" : "#f6f6f7");
 
     const GdkRGBA bg = is_dark
-        ? GdkRGBA{17.0f / 255.0f, 19.0f / 255.0f, 24.0f / 255.0f, 1.0f}
-        : GdkRGBA{238.0f / 255.0f, 242.0f / 255.0f, 247.0f / 255.0f, 1.0f};
+        ? GdkRGBA{20.0f / 255.0f, 20.0f / 255.0f, 22.0f / 255.0f, 1.0f}
+        : GdkRGBA{246.0f / 255.0f, 246.0f / 255.0f, 247.0f / 255.0f, 1.0f};
     if (ORION_IS_WEBKIT_WEBVIEW(webView)) {
         orion_webkit_webview_prepare_internal_error_page(ORION_WEBKIT_WEBVIEW(webView), &bg);
     }

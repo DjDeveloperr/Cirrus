@@ -987,9 +987,18 @@ workspace_strip_populate(Sidebar* self, const std::vector<orion::WindowDto>& win
         gtk_box_remove(self->workspace_strip_box, ch);
     }
 
+    // Keep the sidebar header clean when only the default unnamed "Main" space exists.
+    // Once the user creates a second space or gives this space a custom name, show the pills.
+    const bool show_space_pills =
+        windows.size() > 1 || (windows.size() == 1 && !windows[0].name.empty());
+
     for (size_t i = 0; i < windows.size(); ++i) {
         const orion::WindowDto& w = windows[i];
         self->cpp_wrapper.workspace_ids.push_back(w.id);
+
+        if (!show_space_pills) {
+            continue;
+        }
 
         const bool is_active = (w.id == current_id);
         std::string label_text = w.name;
@@ -1075,6 +1084,10 @@ workspace_strip_sync_active_class(Sidebar* self)
 
     if (found) {
         workspace_schedule_scroll_active(self);
+    } else if (self->cpp_wrapper.workspace_ids.size() == 1 &&
+               self->cpp_wrapper.workspace_ids[0] == current_id) {
+        // Default single unnamed "Main" space intentionally hides its pill.
+        return;
     } else {
         sidebar_refresh_workspaces(self);
     }
