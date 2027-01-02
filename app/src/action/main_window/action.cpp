@@ -4922,42 +4922,23 @@ enum class AdjacentTabGroupDirection { previous, next };
 void
 go_to_adjacent_tab_group(MainWindow* win, AdjacentTabGroupDirection direction)
 {
-    orion::ProfileId profile_id = main_window_get_current_profile_id(win);
+    const auto& ids = main_window_get_space_ids(win);
+    if (ids.size() <= 1) return;
+
     orion::WindowId window_id = main_window_get_window_id(win);
-    orion::gtk::WeakRefWrapper weak_win(win);
+    auto it = std::find(ids.begin(), ids.end(), window_id);
+    if (it == ids.end()) {
+        main_window_switch_to_window_id_in_place(win, ids.front());
+        return;
+    }
 
-    global_core_api->get_window_ids({.profile_id=profile_id},
-        [window_id,direction,weak_win](orion::GetWindowIdsReply reply){
+    const size_t current_index = static_cast<size_t>(std::distance(ids.begin(), it));
+    const size_t target_index = (direction == AdjacentTabGroupDirection::next)
+        ? ((current_index + 1) % ids.size())
+        : ((current_index == 0) ? (ids.size() - 1) : (current_index - 1));
+    if (target_index == current_index || target_index >= ids.size()) return;
 
-        VERIFY_LOG(reply.err);
-        auto win_ref = weak_win.lock();
-        if(!win_ref) return;
-        MainWindow* win = MAIN_WINDOW(win_ref.get());
-
-        if (reply.ids.size() <= 1) return; // No other windows to switch to
-        auto it = std::find(reply.ids.begin(), reply.ids.end(), window_id);
-        if (it == reply.ids.end()) {
-            orion::log_error("Current window ID not found in the list of window IDs");
-            return;
-        }
-        auto current_index = static_cast<size_t>(std::distance(reply.ids.begin(), it));
-        if (current_index >= reply.ids.size()) {
-            orion::log_error("Current index is out of bounds");
-            return;
-        }
-        size_t target_index;
-        if (direction == AdjacentTabGroupDirection::next) {
-            target_index = (current_index + 1) % reply.ids.size();
-        } else {
-            target_index = (current_index == 0) ? reply.ids.size() - 1 : current_index - 1;
-        }
-        if (target_index == current_index || target_index >= reply.ids.size()) {
-            orion::log_warning("Target index is out of bounds or the same as current index");
-            return;
-        }
-        
-        main_window_switch_to_window_id_in_place(win, reply.ids.at(target_index));
-    });
+    main_window_switch_to_window_id_in_place(win, ids.at(target_index));
 }
 
 void
@@ -7852,13 +7833,22 @@ duplicate_window(GSimpleAction* self, GVariant* parameter, gpointer user_data)
         }
 
         const auto& window = reply.windows.front();
+        auto win_check = win_weak.lock();
+        bool in_current_window_spaces = false;
+        if (win_check && !window.is_private) {
+            MainWindow* mw = MAIN_WINDOW(win_check.get());
+            const auto& owned = main_window_get_space_ids(mw);
+            in_current_window_spaces =
+                std::find(owned.begin(), owned.end(), window_id) != owned.end();
+        }
 
-        // By default, the duplicated window name should be empty (it is an Unsaved Tab Group)
         std::string name = "";
-
         if (window.is_private) {
-            // The duplicated private window name should be "Copy of X" where X is the original window name
             name = orion::text::translatef("Copy of %1$s", window.name.c_str());
+        } else if (in_current_window_spaces) {
+            name = window.name.empty()
+                ? std::string(_("Space Copy"))
+                : orion::text::translatef("Copy of %1$s", window.name.c_str());
         }
 
         orion::DuplicateWindowQuery query{
@@ -7866,12 +7856,27 @@ duplicate_window(GSimpleAction* self, GVariant* parameter, gpointer user_data)
             .name = name,
         };
 
-        global_core_api->duplicate_window(query, [win_weak,window](orion::DuplicateWindowReply reply){
+        global_core_api->duplicate_window(query, [win_weak,window,in_current_window_spaces](orion::DuplicateWindowReply reply){
             VERIFY_LOG(reply.err);
 
             auto win_ptr = win_weak.lock();
             if(!win_ptr) return;
             MainWindow* win = MAIN_WINDOW(win_ptr.get());
+
+            if (in_current_window_spaces && !window.is_private) {
+                orion::UpdateWindowQuery upd{};
+                upd.id = reply.new_window_id;
+                upd.is_tab_group = false;
+                upd.update_is_tab_group = true;
+                upd.has_ui_window = false;
+                upd.update_has_ui_window = true;
+                global_core_api->update_window(upd, [](orion::Error err) { VERIFY_LOG(err); });
+
+                main_window_add_space(win, reply.new_window_id);
+                main_window_switch_to_window_id_in_place(win, reply.new_window_id);
+                return;
+            }
+
             ProfileId profile_id = main_window_get_current_profile_id(win);
             PrivateMode private_mode = window.is_private ? PrivateMode::yes : PrivateMode::no;
 
@@ -7914,25 +7919,20 @@ switch_main_windows_to_different_window_id(ProfileId profile_id, WindowId window
             for (UiWindowId ui_id : main_windows) {
                 MainWindow* main_window = MAIN_WINDOW(ui_id.value);
 
-                // try to switch to the first non-suspended window that is not the current one
-                for (const auto& window : window_dtos) {
-                    if (window.id != window_id && !window.is_suspended) {
-                        main_window_switch_to_window_id_in_place(main_window, window.id);
-                        return;
+                // First try another space owned by THIS MainWindow so windows stay isolated.
+                bool switched = false;
+                const auto& owned_spaces = main_window_get_space_ids(main_window);
+                for (orion::WindowId sid : owned_spaces) {
+                    if (sid != window_id) {
+                        main_window_switch_to_window_id_in_place(main_window, sid);
+                        switched = true;
+                        break;
                     }
                 }
+                if (switched) continue;
 
-                // try to switch to the first window that is not the current one
-                for (const auto& window : window_dtos) {
-                    if (window.id != window_id) {
-                        main_window_switch_to_window_id_in_place(main_window, window.id);
-                        return;
-                    }
-                }
-
-                // no windows left to switch to - close the main window
-                orion::log_debug("switch_main_windows_to_different_window_id: no other windows in profile %lu, closing main window %p",
-                    main_window_get_current_profile_id(main_window),
+                // no spaces left in this window to switch to - close the main window
+                orion::log_debug("switch_main_windows_to_different_window_id: no other spaces in window %p, closing main window",
                     main_window
                 );
                 main_window_close(main_window);
@@ -7981,10 +7981,14 @@ on_delete_stored_window_confirmation(AdwAlertDialog* self, gchar* response, gpoi
 
     ProfileId profile_id = main_window_get_current_profile_id(main_window);
 
+    // Detach from this window's per-window space list (and promote owner / switch space if needed)
+    // before deleting the backend window so this OS window stays alive cleanly.
+    main_window_remove_space(main_window, window_id);
+
     global_core_api->delete_windows({window_id}, [window_id,profile_id](orion::Error err){
         VERIFY_LOG(err);
 
-        // in each main window, switch to the first existing window if the current one is deleted        
+        // in each main window, switch to the first existing space if the current one is deleted
         switch_main_windows_to_different_window_id(profile_id, window_id);
     });
 }
@@ -8013,7 +8017,8 @@ delete_window(GSimpleAction* self, GVariant* parameter, gpointer user_data)
             if (!win_ptr) return;
             MainWindow* win = MAIN_WINDOW(win_ptr.get());
 
-            const char* window_group_name = window.name.c_str();
+            const std::string fallback_name = window.name.empty() ? std::string(_("Space")) : window.name;
+            const char* window_group_name = fallback_name.c_str();
             int tabs_count = reply.ids.size();
 
             AdwDialog* dialog = adw_alert_dialog_new(NULL, NULL);
@@ -8197,6 +8202,10 @@ open_window_in_separate_window(GSimpleAction* self, GVariant* parameter, gpointe
 {
     MainWindow* win = MAIN_WINDOW(user_data);
     orion::WindowId window_id = static_cast<orion::WindowId>(g_variant_get_int64(parameter));
+    const auto& owned = main_window_get_space_ids(win);
+    if (owned.size() > 1 && std::find(owned.begin(), owned.end(), window_id) != owned.end()) {
+        main_window_remove_space(win, window_id);
+    }
     open_window_in_separate_window_internal(window_id);
 }
 
@@ -8868,11 +8877,17 @@ void
 new_saved_window(GSimpleAction* self, GVariant* parameter, gpointer user_data)
 {
     MainWindow* win = MAIN_WINDOW(user_data);
-    // Saved Tab Group is never private
+    if (main_window_get_private_mode(win) == orion::PrivateMode::yes) {
+        return;
+    }
+
+    const size_t next_space_num = main_window_get_space_ids(win).size() + 1;
     orion::CreateWindowQuery query{
         .profile_id = main_window_get_current_profile_id(win),
-        .template_name = _("Tab Group"),
+        .name = std::string(_("Space ")) + std::to_string(next_space_num),
         .icon_name = "window-flat-symbolic",
+        .is_tab_group = false,
+        .has_ui_window = false,
     };
 
     orion::gtk::WeakRefWrapper win_weak(win);
@@ -8905,8 +8920,8 @@ new_saved_window(GSimpleAction* self, GVariant* parameter, gpointer user_data)
                 if (!win_ptr) return;
                 MainWindow* main_window = MAIN_WINDOW(win_ptr.get());
 
+                main_window_add_space(main_window, window_id);
                 main_window_switch_to_window_id_in_place(main_window, window_id);
-                edit_window_group_internal(window_id, main_window, true);
             });
         });
     });

@@ -65,6 +65,9 @@ struct CppWrapper {
 
     // Workspace strip state
     std::vector<orion::WindowId> workspace_ids;
+    orion::WindowId renaming_workspace_id{0};
+    GtkWidget* renaming_pill_box = nullptr;
+    GtkWidget* renaming_hidden_pill = nullptr;
     uint64_t workspace_reload_generation = 0;
     gulong workspace_window_id_handler_id = 0;
     guint workspace_scroll_idle_id = 0;
@@ -981,6 +984,348 @@ workspace_schedule_scroll_active(Sidebar* self)
 }
 
 static void
+workspace_cancel_inline_rename(Sidebar* self)
+{
+    if (!self) return;
+    GtkWidget* edit_box = self->cpp_wrapper.renaming_pill_box;
+    GtkWidget* hidden_pill = self->cpp_wrapper.renaming_hidden_pill;
+    self->cpp_wrapper.renaming_workspace_id = orion::WindowId(0);
+    self->cpp_wrapper.renaming_pill_box = nullptr;
+    self->cpp_wrapper.renaming_hidden_pill = nullptr;
+
+    if (edit_box && self->workspace_strip_box &&
+        gtk_widget_get_parent(edit_box) == GTK_WIDGET(self->workspace_strip_box))
+    {
+        gtk_box_remove(self->workspace_strip_box, edit_box);
+    }
+    if (hidden_pill && GTK_IS_WIDGET(hidden_pill)) {
+        gtk_widget_set_visible(hidden_pill, TRUE);
+    }
+}
+
+struct WorkspaceInlineRenameCtx {
+    orion::gtk::WeakRefWrapper sidebar_weak;
+    orion::WindowId window_id;
+    std::string original_raw_name;
+    GtkWidget* pill = nullptr;
+    GtkWidget* label = nullptr;
+    GtkWidget* edit_box = nullptr;
+    GtkWidget* entry = nullptr;
+    bool finished = false;
+};
+
+static void
+workspace_finish_inline_rename(WorkspaceInlineRenameCtx* ctx, bool commit)
+{
+    if (!ctx || ctx->finished) return;
+    ctx->finished = true;
+
+    std::string new_name;
+    if (commit && ctx->entry && GTK_IS_EDITABLE(ctx->entry)) {
+        const char* raw = gtk_editable_get_text(GTK_EDITABLE(ctx->entry));
+        new_name = raw ? raw : "";
+        const auto first = new_name.find_first_not_of(" \t\r\n");
+        if (first == std::string::npos) {
+            new_name.clear();
+        } else {
+            const auto last = new_name.find_last_not_of(" \t\r\n");
+            new_name = new_name.substr(first, last - first + 1);
+        }
+    }
+
+    auto sb_strong = ctx->sidebar_weak.lock();
+    Sidebar* sb = sb_strong ? APP_SIDEBAR(sb_strong.get()) : nullptr;
+
+    if (commit && !new_name.empty() && new_name != ctx->original_raw_name) {
+        if (ctx->label && GTK_IS_LABEL(ctx->label)) {
+            gtk_label_set_text(GTK_LABEL(ctx->label), new_name.c_str());
+            const int label_chars = static_cast<int>(g_utf8_strlen(new_name.c_str(), -1));
+            gtk_label_set_width_chars(GTK_LABEL(ctx->label), std::clamp(label_chars, 2, 12));
+        }
+        if (ctx->pill && GTK_IS_WIDGET(ctx->pill)) {
+            gtk_widget_set_tooltip_text(ctx->pill, new_name.c_str());
+            g_object_set_data_full(
+                G_OBJECT(ctx->pill),
+                "orion-workspace-raw-name",
+                g_strdup(new_name.c_str()),
+                g_free);
+            g_object_set_data_full(
+                G_OBJECT(ctx->pill),
+                "orion-workspace-display-name",
+                g_strdup(new_name.c_str()),
+                g_free);
+        }
+
+        orion::UpdateWindowQuery query{};
+        query.id = ctx->window_id;
+        query.name = new_name;
+        query.update_name = true;
+        global_core_api->update_window(query, [](orion::Error err) { VERIFY_LOG(err); });
+    }
+
+    if (sb) {
+        workspace_cancel_inline_rename(sb);
+    }
+}
+
+static void
+workspace_start_inline_rename(Sidebar* self, orion::WindowId wid)
+{
+    if (!self || !self->workspace_strip_box) return;
+    workspace_cancel_inline_rename(self);
+
+    GtkWidget* target_pill = nullptr;
+    for (GtkWidget* ch = gtk_widget_get_first_child(GTK_WIDGET(self->workspace_strip_box));
+         ch != nullptr;
+         ch = gtk_widget_get_next_sibling(ch))
+    {
+        if (!gtk_widget_has_css_class(ch, "orion-workspace-pill")) continue;
+        const orion::WindowId pill_id(
+            static_cast<int64_t>(GPOINTER_TO_SIZE(g_object_get_data(G_OBJECT(ch), "orion-workspace-window-id"))));
+        if (pill_id == wid) {
+            target_pill = ch;
+            break;
+        }
+    }
+    if (!target_pill) return;
+
+    const char* raw_cstr = static_cast<const char*>(
+        g_object_get_data(G_OBJECT(target_pill), "orion-workspace-raw-name"));
+    const char* disp_cstr = static_cast<const char*>(
+        g_object_get_data(G_OBJECT(target_pill), "orion-workspace-display-name"));
+    GtkWidget* label_widget = static_cast<GtkWidget*>(
+        g_object_get_data(G_OBJECT(target_pill), "orion-workspace-label"));
+    const std::string raw_name = raw_cstr ? raw_cstr : "";
+    const std::string initial_text = !raw_name.empty() ? raw_name : (disp_cstr ? disp_cstr : "");
+
+    const std::string space_cls = orion::design::space_css_class(wid.value);
+
+    GtkWidget* edit_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 5);
+    gtk_widget_add_css_class(edit_box, "orion-workspace-pill");
+    gtk_widget_add_css_class(edit_box, "active");
+    gtk_widget_add_css_class(edit_box, "orion-workspace-pill-renaming");
+    gtk_widget_add_css_class(edit_box, space_cls.c_str());
+    gtk_widget_set_valign(edit_box, GTK_ALIGN_CENTER);
+
+    GtkWidget* dot = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+    gtk_widget_add_css_class(dot, "orion-workspace-dot");
+    gtk_widget_add_css_class(dot, space_cls.c_str());
+    gtk_widget_set_halign(dot, GTK_ALIGN_CENTER);
+    gtk_widget_set_valign(dot, GTK_ALIGN_CENTER);
+    gtk_box_append(GTK_BOX(edit_box), dot);
+
+    GtkWidget* entry = gtk_entry_new();
+    gtk_widget_add_css_class(entry, "orion-workspace-rename-entry");
+    gtk_entry_set_has_frame(GTK_ENTRY(entry), FALSE);
+    gtk_editable_set_text(GTK_EDITABLE(entry), initial_text.c_str());
+    gtk_editable_set_width_chars(GTK_EDITABLE(entry), 10);
+    gtk_editable_set_max_width_chars(GTK_EDITABLE(entry), 18);
+    gtk_widget_set_valign(entry, GTK_ALIGN_CENTER);
+    gtk_box_append(GTK_BOX(edit_box), entry);
+
+    auto* ctx = new WorkspaceInlineRenameCtx{
+        .sidebar_weak = orion::gtk::WeakRefWrapper(self),
+        .window_id = wid,
+        .original_raw_name = raw_name,
+        .pill = target_pill,
+        .label = label_widget,
+        .edit_box = edit_box,
+        .entry = entry,
+        .finished = false,
+    };
+    g_object_set_data_full(
+        G_OBJECT(edit_box),
+        "orion-workspace-rename-ctx",
+        ctx,
+        [](gpointer p) { delete static_cast<WorkspaceInlineRenameCtx*>(p); });
+
+    g_signal_connect(entry, "activate", G_CALLBACK(+[](GtkEntry*, gpointer user_data) {
+        workspace_finish_inline_rename(static_cast<WorkspaceInlineRenameCtx*>(user_data), true);
+    }), ctx);
+
+    GtkEventController* key_ctrl = gtk_event_controller_key_new();
+    g_signal_connect(key_ctrl, "key-pressed", G_CALLBACK(+[](
+        GtkEventControllerKey*, guint keyval, guint, GdkModifierType, gpointer user_data) -> gboolean {
+        if (keyval == GDK_KEY_Escape) {
+            workspace_finish_inline_rename(static_cast<WorkspaceInlineRenameCtx*>(user_data), false);
+            return TRUE;
+        }
+        return FALSE;
+    }), ctx);
+    gtk_widget_add_controller(entry, key_ctrl);
+
+    GtkEventController* focus_ctrl = gtk_event_controller_focus_new();
+    g_signal_connect(focus_ctrl, "leave", G_CALLBACK(+[](GtkEventControllerFocus*, gpointer user_data) {
+        workspace_finish_inline_rename(static_cast<WorkspaceInlineRenameCtx*>(user_data), true);
+    }), ctx);
+    gtk_widget_add_controller(entry, focus_ctrl);
+
+    gtk_box_insert_child_after(self->workspace_strip_box, edit_box, target_pill);
+    gtk_widget_set_visible(target_pill, FALSE);
+
+    self->cpp_wrapper.renaming_workspace_id = wid;
+    self->cpp_wrapper.renaming_pill_box = edit_box;
+    self->cpp_wrapper.renaming_hidden_pill = target_pill;
+
+    gtk_widget_grab_focus(entry);
+    gtk_editable_select_region(GTK_EDITABLE(entry), 0, -1);
+}
+
+static void
+unparent_workspace_popover(GtkWidget* popover)
+{
+    if (popover && gtk_widget_get_parent(popover)) {
+        gtk_widget_unparent(popover);
+    }
+}
+
+static gboolean
+unparent_workspace_popover_idle(gpointer popover)
+{
+    unparent_workspace_popover(GTK_WIDGET(popover));
+    g_object_unref(popover);
+    return G_SOURCE_REMOVE;
+}
+
+static void
+on_workspace_popover_closed(GtkPopover* popover, gpointer /*user_data*/)
+{
+    g_idle_add(unparent_workspace_popover_idle, g_object_ref(popover));
+}
+
+static void
+on_workspace_pill_destroy(GtkWidget* /*pill*/, gpointer popover)
+{
+    unparent_workspace_popover(GTK_WIDGET(popover));
+}
+
+static void
+on_workspace_pill_primary_pressed(GtkGestureClick* gesture, gint n_press, gdouble /*x*/, gdouble /*y*/, gpointer user_data)
+{
+    if (n_press != 2) return;
+    Sidebar* self = APP_SIDEBAR(user_data);
+    GtkWidget* pill = gtk_event_controller_get_widget(GTK_EVENT_CONTROLLER(gesture));
+    if (!self || !pill) return;
+
+    const orion::WindowId wid(
+        static_cast<int64_t>(GPOINTER_TO_SIZE(g_object_get_data(G_OBJECT(pill), "orion-workspace-window-id"))));
+    gtk_gesture_set_state(GTK_GESTURE(gesture), GTK_EVENT_SEQUENCE_CLAIMED);
+    workspace_start_inline_rename(self, wid);
+}
+
+struct WorkspaceRenameActionData {
+    orion::gtk::WeakRefWrapper sidebar_weak;
+    orion::WindowId wid;
+};
+
+static gboolean
+on_workspace_rename_idle(gpointer p)
+{
+    auto* id = static_cast<WorkspaceRenameActionData*>(p);
+    if (auto sb_strong = id->sidebar_weak.lock()) {
+        workspace_start_inline_rename(APP_SIDEBAR(sb_strong.get()), id->wid);
+    }
+    return G_SOURCE_REMOVE;
+}
+
+static void
+on_workspace_rename_action_activate(GSimpleAction*, GVariant*, gpointer user_data)
+{
+    auto* d = static_cast<WorkspaceRenameActionData*>(user_data);
+    auto* idle_data = new WorkspaceRenameActionData{d->sidebar_weak, d->wid};
+    g_idle_add_full(
+        G_PRIORITY_DEFAULT_IDLE,
+        on_workspace_rename_idle,
+        idle_data,
+        [](gpointer p) { delete static_cast<WorkspaceRenameActionData*>(p); });
+}
+
+static void
+on_workspace_pill_secondary_pressed(GtkGestureClick* gesture, gint /*n_press*/, gdouble x, gdouble y, gpointer user_data)
+{
+    Sidebar* self = APP_SIDEBAR(user_data);
+    GtkWidget* pill = gtk_event_controller_get_widget(GTK_EVENT_CONTROLLER(gesture));
+    if (!self || !pill) return;
+
+    MainWindow* win = orion::gtk::get_root_main_window(pill);
+    if (!win) return;
+
+    const orion::WindowId wid(
+        static_cast<int64_t>(GPOINTER_TO_SIZE(g_object_get_data(G_OBJECT(pill), "orion-workspace-window-id"))));
+    const bool is_private =
+        GPOINTER_TO_INT(g_object_get_data(G_OBJECT(pill), "orion-workspace-is-private")) != 0;
+
+    GMenu* menu = g_menu_new();
+    defer([menu] { g_object_unref(menu); });
+
+    if (!is_private) {
+        GMenu* rename_section = g_menu_new();
+        defer([rename_section] { g_object_unref(rename_section); });
+
+        g_menu_append(rename_section, _("Rename Space"), "space.rename");
+        orion::gtk::menu_append_action_with_int64_target(
+            rename_section, _("Edit Space…"), "win.edit-window-group", wid.value);
+        g_menu_append_section(menu, nullptr, G_MENU_MODEL(rename_section));
+    }
+
+    {
+        GMenu* ops_section = g_menu_new();
+        defer([ops_section] { g_object_unref(ops_section); });
+
+        if (self->cpp_wrapper.workspace_ids.size() > 1) {
+            orion::gtk::menu_append_action_with_int64_target(
+                ops_section, _("Open in Separate Window"), "win.open-window-in-separate-window", wid.value);
+        }
+        orion::gtk::menu_append_action_with_int64_target(
+            ops_section, _("Duplicate Space"), "win.duplicate-window", wid.value);
+        orion::gtk::menu_append_action_with_int64_target(
+            ops_section, _("Copy Tab Links"), "win.copy-tab-links-of-window", wid.value);
+        g_menu_append_section(menu, nullptr, G_MENU_MODEL(ops_section));
+    }
+
+    if (self->cpp_wrapper.workspace_ids.size() > 1) {
+        GMenu* delete_section = g_menu_new();
+        defer([delete_section] { g_object_unref(delete_section); });
+
+        orion::gtk::menu_append_action_with_int64_target(
+            delete_section, _("Delete Space…"), "win.delete-window", wid.value);
+        g_menu_append_section(menu, nullptr, G_MENU_MODEL(delete_section));
+    }
+
+    GtkWidget* popover = gtk_popover_menu_new_from_model_full(
+        G_MENU_MODEL(menu), GTK_POPOVER_MENU_NESTED);
+    gtk_widget_set_parent(popover, pill);
+
+    if (!is_private) {
+        GSimpleActionGroup* group = g_simple_action_group_new();
+        GSimpleAction* rename_action = g_simple_action_new("rename", nullptr);
+        auto* act_data = new WorkspaceRenameActionData{orion::gtk::WeakRefWrapper(self), wid};
+        g_signal_connect_data(
+            rename_action,
+            "activate",
+            G_CALLBACK(on_workspace_rename_action_activate),
+            act_data,
+            [](gpointer p, GClosure*) { delete static_cast<WorkspaceRenameActionData*>(p); },
+            G_CONNECT_DEFAULT);
+        g_action_map_add_action(G_ACTION_MAP(group), G_ACTION(rename_action));
+        gtk_widget_insert_action_group(popover, "space", G_ACTION_GROUP(group));
+        g_object_unref(rename_action);
+        g_object_unref(group);
+    }
+
+    g_signal_connect(popover, "closed", G_CALLBACK(on_workspace_popover_closed), nullptr);
+    g_signal_connect_object(pill, "destroy", G_CALLBACK(on_workspace_pill_destroy), popover, G_CONNECT_DEFAULT);
+
+    GdkRectangle rect{static_cast<int>(x), static_cast<int>(y), 1, 1};
+    gtk_popover_set_pointing_to(GTK_POPOVER(popover), &rect);
+    gtk_popover_set_has_arrow(GTK_POPOVER(popover), FALSE);
+    orion::gtk::install_popover_window_clamp(GTK_POPOVER(popover), 0, 8);
+    orion::gtk::clamp_popover_to_window(GTK_POPOVER(popover), pill, 0, 8);
+    gtk_popover_popup(GTK_POPOVER(popover));
+    gtk_gesture_set_state(GTK_GESTURE(gesture), GTK_EVENT_SEQUENCE_CLAIMED);
+}
+
+static void
 on_workspace_pill_clicked(GtkButton* button, gpointer /*user_data*/)
 {
     MainWindow* win = orion::gtk::get_root_main_window(GTK_WIDGET(button));
@@ -999,6 +1344,8 @@ workspace_strip_populate(Sidebar* self, const std::vector<orion::WindowDto>& win
     MainWindow* win = orion::gtk::get_root_main_window(GTK_WIDGET(self));
     if (!win) return;
 
+    workspace_cancel_inline_rename(self);
+
     const orion::WindowId current_id = main_window_get_window_id(win);
 
     self->cpp_wrapper.workspace_ids.clear();
@@ -1008,10 +1355,13 @@ workspace_strip_populate(Sidebar* self, const std::vector<orion::WindowDto>& win
         gtk_box_remove(self->workspace_strip_box, ch);
     }
 
+    const bool is_private_win =
+        (main_window_get_private_mode(win) == orion::PrivateMode::yes);
+
     // Keep the sidebar header clean when only the default unnamed "Main" space exists.
     // Once the user creates a second space or gives this space a custom name, show the pills.
-    const bool show_space_pills =
-        windows.size() > 1 || (windows.size() == 1 && !windows[0].name.empty());
+    const bool show_space_pills = !is_private_win &&
+        (windows.size() > 1 || (windows.size() == 1 && !windows[0].name.empty()));
 
     for (size_t i = 0; i < windows.size(); ++i) {
         const orion::WindowDto& w = windows[i];
@@ -1043,6 +1393,20 @@ workspace_strip_populate(Sidebar* self, const std::vector<orion::WindowDto>& win
             G_OBJECT(pill),
             "orion-workspace-window-id",
             GSIZE_TO_POINTER(static_cast<gsize>(w.id.value)));
+        g_object_set_data(
+            G_OBJECT(pill),
+            "orion-workspace-is-private",
+            GINT_TO_POINTER(w.is_private ? 1 : 0));
+        g_object_set_data_full(
+            G_OBJECT(pill),
+            "orion-workspace-raw-name",
+            g_strdup(w.name.c_str()),
+            g_free);
+        g_object_set_data_full(
+            G_OBJECT(pill),
+            "orion-workspace-display-name",
+            g_strdup(label_text.c_str()),
+            g_free);
 
         GtkWidget* inner = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 5);
         gtk_widget_set_valign(inner, GTK_ALIGN_CENTER);
@@ -1061,19 +1425,37 @@ workspace_strip_populate(Sidebar* self, const std::vector<orion::WindowDto>& win
         gtk_label_set_max_width_chars(GTK_LABEL(lbl), 14);
         gtk_label_set_single_line_mode(GTK_LABEL(lbl), TRUE);
         gtk_box_append(GTK_BOX(inner), lbl);
+        g_object_set_data(G_OBJECT(pill), "orion-workspace-label", lbl);
 
         gtk_button_set_child(GTK_BUTTON(pill), inner);
         g_signal_connect(pill, "clicked", G_CALLBACK(on_workspace_pill_clicked), nullptr);
+
+        if (!w.is_private) {
+            GtkGesture* dbl_click = gtk_gesture_click_new();
+            gtk_gesture_single_set_button(GTK_GESTURE_SINGLE(dbl_click), GDK_BUTTON_PRIMARY);
+            gtk_event_controller_set_propagation_phase(GTK_EVENT_CONTROLLER(dbl_click), GTK_PHASE_CAPTURE);
+            g_signal_connect(dbl_click, "pressed", G_CALLBACK(on_workspace_pill_primary_pressed), self);
+            gtk_widget_add_controller(pill, GTK_EVENT_CONTROLLER(dbl_click));
+        }
+
+        GtkGesture* right_click = gtk_gesture_click_new();
+        gtk_gesture_single_set_button(GTK_GESTURE_SINGLE(right_click), GDK_BUTTON_SECONDARY);
+        gtk_event_controller_set_propagation_phase(GTK_EVENT_CONTROLLER(right_click), GTK_PHASE_CAPTURE);
+        g_signal_connect(right_click, "pressed", G_CALLBACK(on_workspace_pill_secondary_pressed), self);
+        gtk_widget_add_controller(pill, GTK_EVENT_CONTROLLER(right_click));
+
         gtk_box_append(self->workspace_strip_box, pill);
     }
 
-    GtkWidget* add_btn = gtk_button_new_from_icon_name("ph-plus-symbolic");
-    gtk_widget_add_css_class(add_btn, "orion-workspace-add-btn");
-    gtk_widget_set_valign(add_btn, GTK_ALIGN_CENTER);
-    gtk_widget_set_focusable(add_btn, TRUE);
-    gtk_widget_set_tooltip_text(add_btn, _("New Space"));
-    gtk_actionable_set_action_name(GTK_ACTIONABLE(add_btn), "win.new-saved-window");
-    gtk_box_append(self->workspace_strip_box, add_btn);
+    if (!is_private_win) {
+        GtkWidget* add_btn = gtk_button_new_from_icon_name("ph-plus-symbolic");
+        gtk_widget_add_css_class(add_btn, "orion-workspace-add-btn");
+        gtk_widget_set_valign(add_btn, GTK_ALIGN_CENTER);
+        gtk_widget_set_focusable(add_btn, TRUE);
+        gtk_widget_set_tooltip_text(add_btn, _("New Space"));
+        gtk_actionable_set_action_name(GTK_ACTIONABLE(add_btn), "win.new-saved-window");
+        gtk_box_append(self->workspace_strip_box, add_btn);
+    }
 
     workspace_schedule_scroll_active(self);
 }
@@ -1123,24 +1505,46 @@ sidebar_refresh_workspaces(Sidebar* self)
     MainWindow* win = orion::gtk::get_root_main_window(GTK_WIDGET(self));
     if (!win) return;
 
-    const orion::ProfileId profile_id = main_window_get_current_profile_id(win);
+    const std::vector<orion::WindowId> space_ids = main_window_get_space_ids(win);
     const uint64_t gen = ++self->cpp_wrapper.workspace_reload_generation;
     orion::gtk::WeakRefWrapper self_weak(self);
 
-    global_core_api->get_window_ids({.profile_id = profile_id},
-        [self_weak, gen](orion::GetWindowIdsReply reply) {
-            VERIFY_LOG(reply.err);
-            if (reply.err) return;
-            global_core_api->get_windows(reply.ids,
-                [self_weak, gen](orion::GetWindowsReply w_reply) {
-                    VERIFY_LOG(w_reply.err);
-                    if (w_reply.err) return;
-                    auto self_strong = self_weak.lock();
-                    if (!self_strong) return;
-                    Sidebar* sb = APP_SIDEBAR(self_strong.get());
-                    if (sb->cpp_wrapper.workspace_reload_generation != gen) return;
-                    workspace_strip_populate(sb, w_reply.windows);
-                });
+    sidebar_layout_refresh_space_dots(self);
+
+    if (space_ids.empty()) {
+        workspace_strip_populate(self, {});
+        return;
+    }
+
+    global_core_api->get_windows(space_ids,
+        [self_weak, gen, space_ids](orion::GetWindowsReply w_reply) {
+            VERIFY_LOG(w_reply.err);
+            if (w_reply.err) return;
+            auto self_strong = self_weak.lock();
+            if (!self_strong) return;
+            Sidebar* sb = APP_SIDEBAR(self_strong.get());
+            if (sb->cpp_wrapper.workspace_reload_generation != gen) return;
+
+            MainWindow* w = orion::gtk::get_root_main_window(GTK_WIDGET(sb));
+            if (!w) return;
+
+            std::vector<orion::WindowDto> ordered;
+            std::vector<orion::WindowId> valid_ids;
+            ordered.reserve(space_ids.size());
+            valid_ids.reserve(space_ids.size());
+            for (orion::WindowId sid : space_ids) {
+                auto it = std::find_if(
+                    w_reply.windows.begin(), w_reply.windows.end(),
+                    [sid](const orion::WindowDto& dto) { return dto.id == sid; });
+                if (it != w_reply.windows.end()) {
+                    ordered.push_back(*it);
+                    valid_ids.push_back(sid);
+                }
+            }
+            if (valid_ids.size() != space_ids.size()) {
+                main_window_prune_spaces(w, valid_ids);
+            }
+            workspace_strip_populate(sb, ordered);
         });
 }
 
@@ -1597,8 +2001,7 @@ sidebar_realize(Sidebar* self, gpointer user_data)
     self->cpp_wrapper.workspace_windows_observer = global_core_api->windows_change().add_observer(
         [self_weak](const orion::WindowsChange& change) {
             const bool list_relevant =
-                !change.created.empty()
-                || !change.deleted.empty()
+                !change.deleted.empty()
                 || change.updated_name
                 || change.updated_icon_name
                 || change.updated_seq_num
@@ -1608,7 +2011,23 @@ sidebar_realize(Sidebar* self, gpointer user_data)
 
             auto self_strong = self_weak.lock();
             if (!self_strong) return;
-            sidebar_refresh_workspaces(APP_SIDEBAR(self_strong.get()));
+            Sidebar* sb = APP_SIDEBAR(self_strong.get());
+            MainWindow* root_win = orion::gtk::get_root_main_window(GTK_WIDGET(sb));
+            if (!root_win) return;
+
+            const auto& owned_spaces = main_window_get_space_ids(root_win);
+            auto affects_owned = [&](const auto& list) {
+                for (const auto& item : list) {
+                    if (std::find(owned_spaces.begin(), owned_spaces.end(), item.id) != owned_spaces.end()) {
+                        return true;
+                    }
+                }
+                return false;
+            };
+            if (!affects_owned(change.deleted) && !affects_owned(change.updated)) {
+                return;
+            }
+            sidebar_refresh_workspaces(sb);
         });
 
     if (win) {

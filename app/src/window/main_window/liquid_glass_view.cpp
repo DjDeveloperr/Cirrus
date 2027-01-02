@@ -1244,7 +1244,8 @@ orion_liquid_glass_view_snapshot(GtkWidget* widget, GtkSnapshot* snapshot)
         root && GTK_IS_WIDGET(root) &&
         (gtk_widget_has_css_class(GTK_WIDGET(root), "orion-normal-tabs-layout") ||
          gtk_widget_has_css_class(GTK_WIDGET(root), "orion-compact-layout"));
-    const bool crisp_light_top_bar = is_top_tabs_layout && !bar_dark;
+    const bool crisp_light_top_bar =
+        is_top_tabs_layout && !bar_dark && !self->extend_content_to_top_edge;
 
     if (self->top_bar && gtk_widget_get_visible(self->top_bar) && bar_h > 0.5f) {
         if (crisp_light_top_bar) {

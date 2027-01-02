@@ -152,37 +152,10 @@ on_cancel_clicked(CirrusButton*, SaveWindowPopover* popover)
             orion::log_warning("on_cancel_clicked: could not get main window");
             return;
         }
-        orion::ProfileId profile_id = main_window_get_current_profile_id(win);
         orion::WindowId window_id = popover->window_id;
-        orion::gtk::WeakRefWrapper win_weak(win);
-
-        global_core_api->get_window_ids({.profile_id=profile_id}, [win_weak,window_id](orion::GetWindowIdsReply reply){
-            VERIFY_LOG(reply.err);
-
-            auto win_strong = win_weak.lock();
-            if (!win_strong) return;
-            MainWindow* main_window = MAIN_WINDOW(win_strong.get());
-
-            // Try to find another window to switch to
-            orion::WindowId new_window_id{};
-            for (const auto& id : std::views::reverse(reply.ids)) {
-                if (id != window_id) {
-                    new_window_id = id;
-                    break;
-                }
-            }
-
-            if (new_window_id.value) {
-                orion::log_debug(
-                    "on_cancel_clicked: switching from window id %lld to %lld",
-                    window_id.value, new_window_id.value
-                );
-                main_window_switch_to_window_id_in_place(main_window, new_window_id);
-            }
-
-            global_core_api->delete_windows({window_id}, [](orion::Error err){
-                VERIFY_LOG(err);
-            });
+        main_window_remove_space(win, window_id);
+        global_core_api->delete_windows({window_id}, [](orion::Error err){
+            VERIFY_LOG(err);
         });
     }
 

@@ -21,6 +21,8 @@ void sidebar_layout_sections_detach(Sidebar* sidebar);
 void sidebar_layout_sections_on_tab_view_changed(Sidebar* sidebar, OrionWebviewTabView* tab_view);
 // Re-creates the pinned tab rows (after switching between the icon grid and titled rows).
 void sidebar_layout_sections_rebuild_pinned_rows(Sidebar* sidebar);
+// Refreshes the per-window space dots in the sidebar footer.
+void sidebar_layout_refresh_space_dots(Sidebar* sidebar);
 
 // True if a favourite tile opened this page and shows it: Today leaves it out (sidebar layout only).
 gboolean sidebar_layout_sections_page_is_favorite(AdwTabPage* page);

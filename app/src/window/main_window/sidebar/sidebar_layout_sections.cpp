@@ -591,6 +591,7 @@ favorites_reload(Sidebar* sidebar)
 void
 on_space_dot_clicked(GtkButton* button, gpointer user_data)
 {
+    (void)user_data;
     MainWindow* win = orion::gtk::get_root_main_window(GTK_WIDGET(button));
     if (!win) return;
     orion::WindowId window_id(GPOINTER_TO_SIZE(g_object_get_data(G_OBJECT(button), "orion-window-id")));
@@ -599,8 +600,80 @@ on_space_dot_clicked(GtkButton* button, gpointer user_data)
     }
 }
 
+void
+on_space_dot_primary_pressed(GtkGestureClick* gesture, int n_press, double /*x*/, double /*y*/, gpointer /*user_data*/)
+{
+    if (n_press != 2) return;
+    GtkWidget* button = gtk_event_controller_get_widget(GTK_EVENT_CONTROLLER(gesture));
+    if (!button) return;
+    const bool is_private = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(button), "orion-window-is-private")) != 0;
+    if (is_private) return;
+
+    const gint64 wid = static_cast<gint64>(GPOINTER_TO_SIZE(g_object_get_data(G_OBJECT(button), "orion-window-id")));
+    gtk_gesture_set_state(GTK_GESTURE(gesture), GTK_EVENT_SEQUENCE_CLAIMED);
+    gtk_widget_activate_action(button, "win.edit-window-group", "x", wid);
+}
+
+void
+on_space_dot_secondary_pressed(GtkGestureClick* gesture, int /*n_press*/, double x, double y, gpointer /*user_data*/)
+{
+    GtkWidget* button = gtk_event_controller_get_widget(GTK_EVENT_CONTROLLER(gesture));
+    if (!button) return;
+
+    const orion::WindowId wid(static_cast<int64_t>(GPOINTER_TO_SIZE(g_object_get_data(G_OBJECT(button), "orion-window-id"))));
+    const bool is_private = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(button), "orion-window-is-private")) != 0;
+    const bool can_delete = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(button), "orion-window-can-delete")) != 0;
+
+    GMenu* menu = g_menu_new();
+    defer([menu] { g_object_unref(menu); });
+
+    if (!is_private) {
+        GMenu* rename_section = g_menu_new();
+        defer([rename_section] { g_object_unref(rename_section); });
+        orion::gtk::menu_append_action_with_int64_target(
+            rename_section, _("Rename Space…"), "win.edit-window-group", wid.value);
+        g_menu_append_section(menu, NULL, G_MENU_MODEL(rename_section));
+    }
+
+    {
+        GMenu* ops_section = g_menu_new();
+        defer([ops_section] { g_object_unref(ops_section); });
+        if (can_delete) {
+            orion::gtk::menu_append_action_with_int64_target(
+                ops_section, _("Open in Separate Window"), "win.open-window-in-separate-window", wid.value);
+        }
+        orion::gtk::menu_append_action_with_int64_target(
+            ops_section, _("Duplicate Space"), "win.duplicate-window", wid.value);
+        orion::gtk::menu_append_action_with_int64_target(
+            ops_section, _("Copy Tab Links"), "win.copy-tab-links-of-window", wid.value);
+        g_menu_append_section(menu, NULL, G_MENU_MODEL(ops_section));
+    }
+
+    if (can_delete) {
+        GMenu* delete_section = g_menu_new();
+        defer([delete_section] { g_object_unref(delete_section); });
+        orion::gtk::menu_append_action_with_int64_target(
+            delete_section, _("Delete Space…"), "win.delete-window", wid.value);
+        g_menu_append_section(menu, NULL, G_MENU_MODEL(delete_section));
+    }
+
+    GtkWidget* popover = gtk_popover_menu_new_from_model_full(
+        G_MENU_MODEL(menu), GTK_POPOVER_MENU_NESTED);
+    gtk_widget_set_parent(popover, button);
+    g_signal_connect(popover, "closed", G_CALLBACK(on_tile_popover_closed), NULL);
+    g_signal_connect_object(button, "destroy", G_CALLBACK(on_tile_destroy), popover, G_CONNECT_DEFAULT);
+
+    GdkRectangle rect{static_cast<int>(x), static_cast<int>(y), 1, 1};
+    gtk_popover_set_pointing_to(GTK_POPOVER(popover), &rect);
+    gtk_popover_set_has_arrow(GTK_POPOVER(popover), FALSE);
+    orion::gtk::install_popover_window_clamp(GTK_POPOVER(popover), 0, 8);
+    orion::gtk::clamp_popover_to_window(GTK_POPOVER(popover), button, 0, 8);
+    gtk_popover_popup(GTK_POPOVER(popover));
+    gtk_gesture_set_state(GTK_GESTURE(gesture), GTK_EVENT_SEQUENCE_CLAIMED);
+}
+
 GtkWidget*
-space_dot_new(const orion::WindowDto& window, bool active)
+space_dot_new(const orion::WindowDto& window, bool active, bool can_delete)
 {
     std::string name = window.name.empty() ? _("Tab Group") : window.name;
 
@@ -614,6 +687,8 @@ space_dot_new(const orion::WindowDto& window, bool active)
     gtk_accessible_update_property(GTK_ACCESSIBLE(button), GTK_ACCESSIBLE_PROPERTY_LABEL, accessible_name.c_str(), -1);
     // Window ids are small positive integers
     g_object_set_data(G_OBJECT(button), "orion-window-id", GSIZE_TO_POINTER(static_cast<gsize>(window.id.value)));
+    g_object_set_data(G_OBJECT(button), "orion-window-is-private", GINT_TO_POINTER(window.is_private ? 1 : 0));
+    g_object_set_data(G_OBJECT(button), "orion-window-can-delete", GINT_TO_POINTER(can_delete ? 1 : 0));
 
     GtkWidget* mark = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
     gtk_widget_set_halign(mark, GTK_ALIGN_CENTER);
@@ -623,6 +698,21 @@ space_dot_new(const orion::WindowDto& window, bool active)
     gtk_button_set_child(GTK_BUTTON(button), mark);
 
     g_signal_connect(button, "clicked", G_CALLBACK(on_space_dot_clicked), NULL);
+
+    if (!window.is_private) {
+        GtkGesture* dbl_click = gtk_gesture_click_new();
+        gtk_gesture_single_set_button(GTK_GESTURE_SINGLE(dbl_click), GDK_BUTTON_PRIMARY);
+        gtk_event_controller_set_propagation_phase(GTK_EVENT_CONTROLLER(dbl_click), GTK_PHASE_CAPTURE);
+        g_signal_connect(dbl_click, "pressed", G_CALLBACK(on_space_dot_primary_pressed), NULL);
+        gtk_widget_add_controller(button, GTK_EVENT_CONTROLLER(dbl_click));
+    }
+
+    GtkGesture* right_click = gtk_gesture_click_new();
+    gtk_gesture_single_set_button(GTK_GESTURE_SINGLE(right_click), GDK_BUTTON_SECONDARY);
+    gtk_event_controller_set_propagation_phase(GTK_EVENT_CONTROLLER(right_click), GTK_PHASE_CAPTURE);
+    g_signal_connect(right_click, "pressed", G_CALLBACK(on_space_dot_secondary_pressed), NULL);
+    gtk_widget_add_controller(button, GTK_EVENT_CONTROLLER(right_click));
+
     return button;
 }
 
@@ -637,22 +727,25 @@ space_dots_show(Sidebar* sidebar, const std::vector<orion::WindowDto>& windows)
     GtkWidget* box = GTK_WIDGET(widgets.space_dots_box);
     clear_box_or_grid(box);
 
+    const bool can_delete = windows.size() > 1;
     GtkWidget* active_dot = nullptr;
     for (const orion::WindowDto& window : windows) {
         bool active = window.id == current;
-        GtkWidget* dot = space_dot_new(window, active);
+        GtkWidget* dot = space_dot_new(window, active, can_delete);
         gtk_box_append(GTK_BOX(box), dot);
         if (active) active_dot = dot;
     }
 
-    GtkWidget* add = gtk_button_new_from_icon_name("ph-plus-symbolic");
-    gtk_widget_add_css_class(add, "orion-chrome-icon-button");
-    gtk_widget_add_css_class(add, "orion-space-dot");
-    gtk_widget_add_css_class(add, "orion-space-add");
-    gtk_widget_set_valign(add, GTK_ALIGN_CENTER);
-    gtk_widget_set_tooltip_text(add, _("New Tab Group"));
-    gtk_actionable_set_action_name(GTK_ACTIONABLE(add), "win.new-saved-window");
-    gtk_box_append(GTK_BOX(box), add);
+    if (main_window_get_private_mode(win) == orion::PrivateMode::no) {
+        GtkWidget* add = gtk_button_new_from_icon_name("ph-plus-symbolic");
+        gtk_widget_add_css_class(add, "orion-chrome-icon-button");
+        gtk_widget_add_css_class(add, "orion-space-dot");
+        gtk_widget_add_css_class(add, "orion-space-add");
+        gtk_widget_set_valign(add, GTK_ALIGN_CENTER);
+        gtk_widget_set_tooltip_text(add, _("New Space"));
+        gtk_actionable_set_action_name(GTK_ACTIONABLE(add), "win.new-saved-window");
+        gtk_box_append(GTK_BOX(box), add);
+    }
 
     // Many spaces scroll inside the footer; keep the current one in view
     if (active_dot) {
@@ -675,26 +768,35 @@ space_dots_reload(Sidebar* sidebar)
         return;
     }
 
-    orion::ProfileId profile_id = main_window_get_current_profile_id(win);
+    const std::vector<orion::WindowId> space_ids = main_window_get_space_ids(win);
     uint64_t generation = state->space_dots_generation = next_generation();
     orion::gtk::WeakRefWrapper sidebar_weak(sidebar);
 
-    orion::GetWindowIdsQuery query{};
-    query.profile_id = profile_id;
-    global_core_api->get_window_ids(query, [sidebar_weak, generation](orion::GetWindowIdsReply reply) {
+    if (space_ids.empty()) {
+        space_dots_show(sidebar, {});
+        return;
+    }
+
+    global_core_api->get_windows(space_ids, [sidebar_weak, generation, space_ids](orion::GetWindowsReply reply) {
         VERIFY_LOG(reply.err);
         if (reply.err) return;
-        global_core_api->get_windows(reply.ids, [sidebar_weak, generation](orion::GetWindowsReply reply) {
-            VERIFY_LOG(reply.err);
-            if (reply.err) return;
-            auto sidebar_strong = sidebar_weak.lock();
-            if (!sidebar_strong) return;
-            Sidebar* sidebar = APP_SIDEBAR(sidebar_strong.get());
-            SidebarLayoutState* state = get_state(sidebar);
-            if (!state || state->space_dots_generation != generation) return;
+        auto sidebar_strong = sidebar_weak.lock();
+        if (!sidebar_strong) return;
+        Sidebar* sidebar = APP_SIDEBAR(sidebar_strong.get());
+        SidebarLayoutState* state = get_state(sidebar);
+        if (!state || state->space_dots_generation != generation) return;
 
-            space_dots_show(sidebar, reply.windows);
-        });
+        std::vector<orion::WindowDto> ordered;
+        ordered.reserve(space_ids.size());
+        for (orion::WindowId sid : space_ids) {
+            auto it = std::find_if(
+                reply.windows.begin(), reply.windows.end(),
+                [sid](const orion::WindowDto& dto) { return dto.id == sid; });
+            if (it != reply.windows.end()) {
+                ordered.push_back(*it);
+            }
+        }
+        space_dots_show(sidebar, ordered);
     });
 }
 
@@ -988,6 +1090,13 @@ sidebar_layout_sections_rebuild_pinned_rows(Sidebar* sidebar)
         g_object_unref(model);
     }
     pinned_label_update(sidebar);
+}
+
+void
+sidebar_layout_refresh_space_dots(Sidebar* sidebar)
+{
+    if (!sidebar || !get_state(sidebar)) return;
+    space_dots_reload(sidebar);
 }
 
 void

@@ -1444,6 +1444,9 @@ orion_webview_tab_content_show_webview(OrionWebviewTabContent* content)
         }
         gtk_widget_set_visible(GTK_WIDGET(content->content_webview), true);
         if (MainWindow* win = orion::gtk::get_root_main_window(GTK_WIDGET(content))) {
+            if (main_window_get_current_tab_content(win) == content) {
+                main_window_restore_active_edge_backgrounds(win);
+            }
             main_window_sync_trackpad_gestures(win);
         }
     }
@@ -1497,6 +1500,9 @@ orion_webview_tab_content_show_widget(OrionWebviewTabContent* content, GtkWidget
 
     gtk_widget_set_visible(content->current_widget, true);
     if (MainWindow* win = orion::gtk::get_root_main_window(GTK_WIDGET(content))) {
+        if (main_window_get_current_tab_content(win) == content) {
+            main_window_restore_active_edge_backgrounds(win);
+        }
         main_window_sync_trackpad_gestures(win);
     }
 }

@@ -419,8 +419,9 @@ build_monochrome_css(const MonoPalette& p)
   background-image: none;
   color: {7};
   border: 1px solid {6};
-  border-radius: 12px;
-  box-shadow: 0 10px 28px {18};
+  border-radius: 14px;
+  box-shadow: none;
+  margin: 0;
 }}
 
 #main-window .orion-downloads-progress trough {{

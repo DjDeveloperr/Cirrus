@@ -173,8 +173,142 @@ namespace //force internal linkage to avoid potential ODR violations
 
         std::unique_ptr<MainWindowNewFromBackendCb> done_cb;
         std::unique_ptr<orion::gtk::TrackpadGestures> trackpad_gestures;
+
+        // Per-window isolated Spaces owned by this MainWindow (ordered).
+        std::vector<orion::WindowId> space_ids;
+        bool owner_space_promoted = false;
     };
 }
+
+namespace {
+
+static std::string
+window_spaces_ini_path()
+{
+    char* path = g_build_filename(g_get_user_data_dir(), "cirrus", "window_spaces.ini", nullptr);
+    std::string out = path ? path : "";
+    g_free(path);
+    return out;
+}
+
+static std::string
+window_spaces_key(orion::ProfileId profile_id, orion::WindowId owner_id)
+{
+    return std::to_string(profile_id.value) + ":" + std::to_string(owner_id.value);
+}
+
+static std::vector<orion::WindowId>
+window_spaces_load(orion::ProfileId profile_id, orion::WindowId owner_id)
+{
+    std::vector<orion::WindowId> ids;
+    if (owner_id.value != 0) {
+        ids.push_back(owner_id);
+    }
+    const std::string path = window_spaces_ini_path();
+    if (path.empty()) return ids;
+
+    GKeyFile* kf = g_key_file_new();
+    defer([kf] { g_key_file_unref(kf); });
+    if (!g_key_file_load_from_file(kf, path.c_str(), G_KEY_FILE_NONE, nullptr)) {
+        return ids;
+    }
+
+    const std::string key = window_spaces_key(profile_id, owner_id);
+    char* raw = g_key_file_get_string(kf, "spaces", key.c_str(), nullptr);
+    if (!raw) return ids;
+    defer([raw] { g_free(raw); });
+
+    std::vector<orion::WindowId> parsed;
+    const char* p = raw;
+    while (*p != '\0') {
+        char* end = nullptr;
+        gint64 v = g_ascii_strtoll(p, &end, 10);
+        if (end && end != p && v > 0) {
+            orion::WindowId wid(v);
+            if (std::find(parsed.begin(), parsed.end(), wid) == parsed.end()) {
+                parsed.push_back(wid);
+            }
+            p = end;
+        } else {
+            ++p;
+        }
+        while (*p == ',' || *p == ' ' || *p == '\t') ++p;
+    }
+
+    if (parsed.empty()) return ids;
+    if (owner_id.value != 0 &&
+        std::find(parsed.begin(), parsed.end(), owner_id) == parsed.end()) {
+        parsed.insert(parsed.begin(), owner_id);
+    }
+    return parsed;
+}
+
+static void
+window_spaces_save(
+    orion::ProfileId profile_id,
+    orion::WindowId owner_id,
+    const std::vector<orion::WindowId>& space_ids)
+{
+    if (owner_id.value == 0) return;
+    const std::string path = window_spaces_ini_path();
+    if (path.empty()) return;
+
+    GKeyFile* kf = g_key_file_new();
+    defer([kf] { g_key_file_unref(kf); });
+    g_key_file_load_from_file(kf, path.c_str(), G_KEY_FILE_NONE, nullptr);
+
+    const std::string key = window_spaces_key(profile_id, owner_id);
+    if (space_ids.size() <= 1) {
+        g_key_file_remove_key(kf, "spaces", key.c_str(), nullptr);
+    } else {
+        std::string val;
+        for (size_t i = 0; i < space_ids.size(); ++i) {
+            if (i > 0) val.push_back(',');
+            val += std::to_string(space_ids[i].value);
+        }
+        g_key_file_set_string(kf, "spaces", key.c_str(), val.c_str());
+    }
+
+    char* dir = g_path_get_dirname(path.c_str());
+    if (dir) {
+        g_mkdir_with_parents(dir, 0700);
+        g_free(dir);
+    }
+    gsize len = 0;
+    char* data = g_key_file_to_data(kf, &len, nullptr);
+    if (data) {
+        g_file_set_contents(path.c_str(), data, static_cast<gssize>(len), nullptr);
+        g_free(data);
+    }
+}
+
+static void
+window_spaces_erase(orion::ProfileId profile_id, orion::WindowId owner_id)
+{
+    if (owner_id.value == 0) return;
+    const std::string path = window_spaces_ini_path();
+    if (path.empty()) return;
+
+    GKeyFile* kf = g_key_file_new();
+    defer([kf] { g_key_file_unref(kf); });
+    if (!g_key_file_load_from_file(kf, path.c_str(), G_KEY_FILE_NONE, nullptr)) {
+        return;
+    }
+
+    const std::string key = window_spaces_key(profile_id, owner_id);
+    if (!g_key_file_remove_key(kf, "spaces", key.c_str(), nullptr)) {
+        return;
+    }
+
+    gsize len = 0;
+    char* data = g_key_file_to_data(kf, &len, nullptr);
+    if (data) {
+        g_file_set_contents(path.c_str(), data, static_cast<gssize>(len), nullptr);
+        g_free(data);
+    }
+}
+
+} // namespace
 
 struct _MainWindow
 {
@@ -448,6 +582,9 @@ main_window_set_property(GObject* object, guint property_id, const GValue* value
         case PROP_WINDOW_ID:
             {
                 self->wrapper.window_id = orion::WindowId(g_value_get_int64(value));
+                if (self->wrapper.space_ids.empty() && self->wrapper.window_id.value != 0) {
+                    self->wrapper.space_ids.push_back(self->wrapper.window_id);
+                }
                 GWeakRef* main_window_weak = g_new(GWeakRef, 1);
                 g_weak_ref_init(main_window_weak, self);
                 g_idle_add_full(G_PRIORITY_DEFAULT, [](gpointer data){
@@ -631,6 +768,15 @@ main_window_new_internal(
     // we are creating a separate UI window, so its window_id is the owner of the UI window
     global_core_api->set_owner_for_ui_window(ui_window_id, window_id);
 
+    if (private_mode == orion::PrivateMode::yes) {
+        win->wrapper.space_ids = { window_id };
+    } else {
+        win->wrapper.space_ids = window_spaces_load(profile_id, window_id);
+    }
+    if (win->sidebar) {
+        sidebar_refresh_workspaces(win->sidebar);
+    }
+
     orion::UpdateWindowQuery query{
         .id = window_id,
         .has_ui_window = true,
@@ -720,6 +866,98 @@ main_window_switch_to_window_id_in_place(MainWindow* win, orion::WindowId window
 
     // mark the window as not suspended if needed
     try_unsuspend_window(window_id);
+}
+
+const std::vector<orion::WindowId>&
+main_window_get_space_ids(MainWindow* self)
+{
+    static const std::vector<orion::WindowId> kEmpty;
+    if (!self) return kEmpty;
+    if (self->wrapper.space_ids.empty() && self->wrapper.window_id.value != 0) {
+        self->wrapper.space_ids.push_back(self->wrapper.window_id);
+    }
+    return self->wrapper.space_ids;
+}
+
+void
+main_window_add_space(MainWindow* self, orion::WindowId space_id)
+{
+    if (!self || space_id.value == 0) return;
+    if (std::find(self->wrapper.space_ids.begin(), self->wrapper.space_ids.end(), space_id) ==
+        self->wrapper.space_ids.end())
+    {
+        self->wrapper.space_ids.push_back(space_id);
+    }
+    if (self->private_mode == orion::PrivateMode::no) {
+        orion::WindowId owner_id = global_core_api->get_owner_window_id_for_ui_window(
+            static_cast<orion::UiWindowId>(self));
+        if (owner_id.value == 0) owner_id = self->wrapper.space_ids.front();
+        window_spaces_save(self->wrapper.profile_id, owner_id, self->wrapper.space_ids);
+    }
+    if (self->sidebar) {
+        sidebar_refresh_workspaces(self->sidebar);
+    }
+}
+
+void
+main_window_remove_space(MainWindow* self, orion::WindowId space_id)
+{
+    if (!self || space_id.value == 0) return;
+    auto& ids = self->wrapper.space_ids;
+    auto it = std::find(ids.begin(), ids.end(), space_id);
+    if (it == ids.end()) return;
+    ids.erase(it);
+
+    orion::UiWindowId ui_window_id = static_cast<orion::UiWindowId>(self);
+    orion::WindowId owner_id = global_core_api->get_owner_window_id_for_ui_window(ui_window_id);
+
+    if (space_id == owner_id && !ids.empty()) {
+        orion::WindowId new_owner = ids.front();
+        global_core_api->set_owner_for_ui_window(ui_window_id, new_owner);
+        self->wrapper.owner_space_promoted = true;
+
+        orion::UpdateWindowQuery promote_q{};
+        promote_q.id = new_owner;
+        promote_q.has_ui_window = true;
+        promote_q.update_has_ui_window = true;
+        global_core_api->update_window(promote_q, [](orion::Error err) { VERIFY_LOG(err); });
+
+        if (self->private_mode == orion::PrivateMode::no) {
+            window_spaces_erase(self->wrapper.profile_id, owner_id);
+            window_spaces_save(self->wrapper.profile_id, new_owner, ids);
+        }
+    } else if (self->private_mode == orion::PrivateMode::no && owner_id.value != 0) {
+        window_spaces_save(self->wrapper.profile_id, owner_id, ids);
+    }
+
+    if (self->wrapper.window_id == space_id && !ids.empty()) {
+        main_window_switch_to_window_id_in_place(self, ids.front());
+    }
+
+    if (self->sidebar) {
+        sidebar_refresh_workspaces(self->sidebar);
+    }
+}
+
+void
+main_window_prune_spaces(MainWindow* self, const std::vector<orion::WindowId>& valid_ids)
+{
+    if (!self) return;
+    auto& ids = self->wrapper.space_ids;
+    const size_t before = ids.size();
+    std::erase_if(ids, [&](orion::WindowId id) {
+        return std::find(valid_ids.begin(), valid_ids.end(), id) == valid_ids.end();
+    });
+    if (ids.empty() && self->wrapper.window_id.value != 0) {
+        ids.push_back(self->wrapper.window_id);
+    }
+    if (ids.size() != before && self->private_mode == orion::PrivateMode::no) {
+        orion::WindowId owner_id = global_core_api->get_owner_window_id_for_ui_window(
+            static_cast<orion::UiWindowId>(self));
+        if (owner_id.value != 0) {
+            window_spaces_save(self->wrapper.profile_id, owner_id, ids);
+        }
+    }
 }
 
 void
@@ -1207,9 +1445,11 @@ main_window_finalize(GObject* object)
     delete self->wrapper.programmable_button_shortcut_map;
 
 
-    // Capture the window id before destroying the wrapper
+    // Capture the window id and per-window spaces before destroying the wrapper
     orion::WindowId window_id = self->wrapper.window_id;
     orion::PrivateMode private_mode = self->private_mode;
+    std::vector<orion::WindowId> space_ids = self->wrapper.space_ids;
+    bool owner_space_promoted = self->wrapper.owner_space_promoted;
 
     orion::UiWindowId ui_window_id = static_cast<orion::UiWindowId>(self);
 
@@ -1241,8 +1481,25 @@ main_window_finalize(GObject* object)
     );
 
     if (should_close_window) {
-        orion::log_verbose("main_window_finalize: closing backend window %lld", owner_window_id.value);
-        global_core_api->close_window(owner_window_id, [](orion::Error err){VERIFY_LOG(err);});
+        std::vector<orion::WindowId> delete_space_ids;
+        for (orion::WindowId sid : space_ids) {
+            if (sid.value != 0 && (sid != owner_window_id || owner_space_promoted)) {
+                delete_space_ids.push_back(sid);
+            }
+        }
+        if (!delete_space_ids.empty()) {
+            orion::log_verbose(
+                "main_window_finalize: deleting %zu per-window spaces for owner %lld",
+                delete_space_ids.size(), owner_window_id.value);
+            global_core_api->delete_windows(delete_space_ids, [](orion::Error err){VERIFY_LOG(err);});
+        }
+        if (!owner_space_promoted) {
+            orion::log_verbose("main_window_finalize: closing backend window %lld", owner_window_id.value);
+            global_core_api->close_window(owner_window_id, [](orion::Error err){VERIFY_LOG(err);});
+        }
+        if (private_mode == orion::PrivateMode::no) {
+            window_spaces_erase(profile_id, owner_window_id);
+        }
     }
     orion::profile::on_window_finalized(profile_id, window_id, has_windows_for_profile);
     global_core_api->unregister_ui_window(ui_window_id);
@@ -1637,13 +1894,28 @@ on_liquid_glass_bar_height_changed(OrionLiquidGlassView* /*view*/, float bar_h, 
 }
 
 static void
+main_window_sync_top_bar_extend(MainWindow* self)
+{
+    if (!self || !MAIN_IS_WINDOW(self) || !self->main_toolbar_view) {
+        return;
+    }
+    OrionWebviewTabContent* content = main_window_get_current_tab_content(self);
+    // Start Page (native GTK custom widget, not WebKitWebView) extends full-bleed
+    // behind the floating Liquid Glass titlebar so its wallpaper mixes seamlessly
+    // into the top chrome. WebViews keep extend=FALSE (top_content_inset=0) so
+    // WebKitGTK builds with obscured-content-insets never leave a bottom dead zone.
+    const gboolean extend =
+        (content && orion_webview_tab_content_is_on_custom_widget(content)) ? TRUE : FALSE;
+    orion_liquid_glass_view_set_extend_content_to_top_edge(self->main_toolbar_view, extend);
+}
+
+static void
 set_top_bar_visible(MainWindow* self, gboolean is_visible)
 {
     orion::log_verbose("set_top_bar_visible: is_visible=%b", is_visible);
     gtk_revealer_set_reveal_child(self->main_ui_revealer, is_visible);
 
-    // Viewport starts cleanly below the seamless page-matched titlebar on all WebKitGTK builds.
-    orion_liquid_glass_view_set_extend_content_to_top_edge(self->main_toolbar_view, FALSE);
+    main_window_sync_top_bar_extend(self);
     sync_active_webview_top_inset(self, 0.0f);
 
     // Do not do this (it would disrespect the user's system-wide setting):
@@ -1688,12 +1960,13 @@ main_window_sync_fullscreen_offload(MainWindow* self)
     }
 }
 
-static void
+void
 main_window_restore_active_edge_backgrounds(MainWindow* self)
 {
     if (!self || !MAIN_IS_WINDOW(self) || !self->main_toolbar_view) {
         return;
     }
+    main_window_sync_top_bar_extend(self);
 #if defined(ENABLE_WEBKIT) && ENABLE_WEBKIT
     OrionWebviewTabContent* content = main_window_get_current_tab_content(self);
     if (content && !orion_webview_tab_content_is_on_custom_widget(content)) {
@@ -5203,6 +5476,7 @@ main_window_sync_trackpad_gestures(MainWindow* self)
     if (self && self->wrapper.trackpad_gestures) {
         self->wrapper.trackpad_gestures->sync_active_webview();
     }
+    main_window_sync_top_bar_extend(self);
     sync_active_webview_top_inset(self);
     main_window_sync_fullscreen_offload(self);
 }
