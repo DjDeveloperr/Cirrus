@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <cstdint>
 #include <ctime>
 #include <limits>
@@ -167,7 +168,24 @@ struct OmniboxState {
     gulong tab_page_loading_handler_id = 0;
     GWeakRef observed_webview{};
     gulong webview_uri_handler_id = 0;
+    gulong webview_progress_handler_id = 0;
+    gulong webview_loading_handler_id = 0;
+    gulong webview_load_changed_handler_id = 0;
     bool tab_observers_inited = false;
+
+    // GPU-rendered Safari-style loading bar drawn directly inside OrionAddressEntry::snapshot.
+    // Tick callback runs strictly while loading/fading and stops cleanly at idle (0% idle CPU).
+    bool load_active = false;
+    bool load_finishing = false;
+    bool load_optimistic = false;
+    bool load_committed = false;
+    float load_display = 0.0f;
+    float load_target = 0.0f;
+    float load_opacity = 0.0f;
+    gint64 load_start_us = 0;
+    gint64 load_last_tick_us = 0;
+    gint64 load_finish_start_us = 0;
+    guint load_tick_id = 0;
 };
 
 static std::unordered_map<int64_t, std::shared_ptr<ProfileOmniboxCache>>&
@@ -1337,6 +1355,9 @@ latch_pending_navigation(
     self->state->pending_navigation_full = full_text;
 }
 
+static void begin_optimistic_load(OrionAddressEntry* self);
+static void reset_load_progress_immediately(OrionAddressEntry* self);
+
 static void
 navigate_to_uri_and_unfocus(OrionAddressEntry* self, const std::string& raw_uri, bool open_in_new_tab = false)
 {
@@ -1353,6 +1374,7 @@ navigate_to_uri_and_unfocus(OrionAddressEntry* self, const std::string& raw_uri,
 
     orion::Uri uri = orion::Uri::parse_user_input(raw_uri.c_str());
     if (!uri.uri().empty()) {
+        const bool is_internal = (uri.known_scheme() == orion::Uri::Scheme::orion);
         if (open_in_new_tab && MAIN_IS_WINDOW(win)) {
             if (OrionWebviewTabView* tab_view = main_window_get_webview_tab_view(MAIN_WINDOW(win))) {
                 OrionWebviewTabViewNewTabOptions opts{};
@@ -1363,12 +1385,18 @@ navigate_to_uri_and_unfocus(OrionAddressEntry* self, const std::string& raw_uri,
                 std::string display = clean_display_url(uri.uri());
                 latch_pending_navigation(self, win, display, uri.uri());
                 set_entry_text_silently(self, display);
+                if (!is_internal) {
+                    begin_optimistic_load(self);
+                }
                 g_object_set(win, "uri", uri.uri().c_str(), NULL);
             }
         } else {
             std::string display = clean_display_url(uri.uri());
             latch_pending_navigation(self, win, display, uri.uri());
             set_entry_text_silently(self, display);
+            if (!is_internal) {
+                begin_optimistic_load(self);
+            }
             g_object_set(win, "uri", uri.uri().c_str(), NULL);
         }
     }
@@ -1415,6 +1443,7 @@ execute_search_and_unfocus(OrionAddressEntry* self, const std::string& search_qu
         // search engine lookup and initial page load are in flight.
         latch_pending_navigation(self, win, search_query, search_query);
         set_entry_text_silently(self, search_query);
+        begin_optimistic_load(self);
     }
 
     orion::ProfileId profile_id = orion_window_get_profile_id(win);
@@ -1467,6 +1496,7 @@ execute_search_and_unfocus(OrionAddressEntry* self, const std::string& search_qu
                         if (default_engine == orion::settings::SearchEngine::none) {
                             if (entry) {
                                 clear_pending_navigation(entry);
+                                reset_load_progress_immediately(entry);
                             }
                             AdwDialog* dialog = set_default_search_engine_dialog_new(w);
                             adw_dialog_present(dialog, GTK_WIDGET(w));
@@ -2960,10 +2990,38 @@ disconnect_weak_handler(GWeakRef* ref, gulong* handler_id)
 }
 
 static void
+disconnect_observed_webview(OmniboxState* state)
+{
+    if (!state) return;
+    gpointer obj = g_weak_ref_get(&state->observed_webview);
+    if (obj) {
+        gulong* ids[] = {
+            &state->webview_uri_handler_id,
+            &state->webview_progress_handler_id,
+            &state->webview_loading_handler_id,
+            &state->webview_load_changed_handler_id,
+        };
+        for (gulong* id : ids) {
+            if (*id != 0 && g_signal_handler_is_connected(obj, *id)) {
+                g_signal_handler_disconnect(obj, *id);
+            }
+            *id = 0;
+        }
+        g_object_unref(obj);
+    } else {
+        state->webview_uri_handler_id = 0;
+        state->webview_progress_handler_id = 0;
+        state->webview_loading_handler_id = 0;
+        state->webview_load_changed_handler_id = 0;
+    }
+    g_weak_ref_set(&state->observed_webview, nullptr);
+}
+
+static void
 disconnect_tab_observers(OmniboxState* state, bool clear_refs)
 {
     if (!state || !state->tab_observers_inited) return;
-    disconnect_weak_handler(&state->observed_webview, &state->webview_uri_handler_id);
+    disconnect_observed_webview(state);
     disconnect_weak_handler(&state->observed_tab_page, &state->tab_page_loading_handler_id);
     disconnect_weak_handler(&state->observed_adw_tab_view, &state->adw_selected_page_handler_id);
     if (clear_refs) {
@@ -2975,11 +3033,248 @@ disconnect_tab_observers(OmniboxState* state, bool clear_refs)
 }
 
 static void
+stop_load_progress_tick(OrionAddressEntry* self)
+{
+    if (!self || !self->state) return;
+    if (self->state->load_tick_id != 0) {
+        gtk_widget_remove_tick_callback(GTK_WIDGET(self), self->state->load_tick_id);
+        self->state->load_tick_id = 0;
+    }
+}
+
+static void
+reset_load_progress_immediately(OrionAddressEntry* self)
+{
+    if (!self || !self->state) return;
+    stop_load_progress_tick(self);
+    OmniboxState* st = self->state;
+    const bool had_visual = (st->load_opacity > 0.004f || st->load_display > 0.002f);
+    st->load_active = false;
+    st->load_finishing = false;
+    st->load_optimistic = false;
+    st->load_committed = false;
+    st->load_display = 0.0f;
+    st->load_target = 0.0f;
+    st->load_opacity = 0.0f;
+    st->load_start_us = 0;
+    st->load_last_tick_us = 0;
+    st->load_finish_start_us = 0;
+    if (had_visual) {
+        gtk_widget_queue_draw(GTK_WIDGET(self));
+    }
+}
+
+static gboolean
+on_load_progress_tick(GtkWidget* widget, GdkFrameClock* /*frame_clock*/, gpointer /*user_data*/)
+{
+    OrionAddressEntry* self = ORION_ADDRESS_ENTRY(widget);
+    if (!self->state) {
+        return G_SOURCE_REMOVE;
+    }
+    OmniboxState* st = self->state;
+    const gint64 now = g_get_monotonic_time();
+    const float dt = st->load_last_tick_us > 0
+        ? std::clamp(static_cast<float>(now - st->load_last_tick_us) / 1000000.0f, 0.0f, 0.05f)
+        : (1.0f / 60.0f);
+    st->load_last_tick_us = now;
+
+    // Safety fallback: if an optimistic load (e.g. same-page anchor, blocked scheme, or download)
+    // never transitioned into a real WebKit load within 4.5s, sweep cleanly to completion.
+    if (st->load_optimistic && !st->load_committed && (now - st->load_start_us) > 4500000LL) {
+        st->load_active = false;
+        st->load_optimistic = false;
+        st->load_finishing = true;
+        st->load_target = 1.0f;
+        st->load_finish_start_us = 0;
+    }
+
+    if (st->load_active && !st->load_finishing) {
+        if (!st->load_committed) {
+            const float elapsed_s = std::max(0.0f, static_cast<float>(now - st->load_start_us) / 1000000.0f);
+            const float trickle = 0.18f + 0.24f * (1.0f - std::exp(-elapsed_s / 1.8f));
+            st->load_target = std::max(st->load_target, trickle);
+        }
+        st->load_target = std::clamp(st->load_target, 0.0f, 0.94f);
+        const float factor = 1.0f - std::exp(-11.0f * dt);
+        st->load_display += (st->load_target - st->load_display) * factor;
+        st->load_opacity = 1.0f;
+        gtk_widget_queue_draw(widget);
+        return G_SOURCE_CONTINUE;
+    }
+
+    if (st->load_finishing) {
+        const float factor = 1.0f - std::exp(-20.0f * dt);
+        st->load_display += (1.0f - st->load_display) * factor;
+        if (st->load_display >= 0.985f) {
+            st->load_display = 1.0f;
+            if (st->load_finish_start_us == 0) {
+                st->load_finish_start_us = now;
+            }
+            const float fade_t = std::clamp(static_cast<float>(now - st->load_finish_start_us) / 220000.0f, 0.0f, 1.0f);
+            st->load_opacity = 1.0f - fade_t;
+            if (st->load_opacity <= 0.004f) {
+                st->load_active = false;
+                st->load_finishing = false;
+                st->load_optimistic = false;
+                st->load_committed = false;
+                st->load_display = 0.0f;
+                st->load_target = 0.0f;
+                st->load_opacity = 0.0f;
+                st->load_start_us = 0;
+                st->load_last_tick_us = 0;
+                st->load_finish_start_us = 0;
+                st->load_tick_id = 0;
+                gtk_widget_queue_draw(widget);
+                return G_SOURCE_REMOVE;
+            }
+        }
+        gtk_widget_queue_draw(widget);
+        return G_SOURCE_CONTINUE;
+    }
+
+    st->load_tick_id = 0;
+    return G_SOURCE_REMOVE;
+}
+
+static void
+ensure_load_progress_tick(OrionAddressEntry* self)
+{
+    if (!self || !self->state) return;
+    if (self->state->load_tick_id == 0) {
+        self->state->load_last_tick_us = g_get_monotonic_time();
+        self->state->load_tick_id = gtk_widget_add_tick_callback(
+            GTK_WIDGET(self), on_load_progress_tick, nullptr, nullptr);
+    }
+}
+
+static void
+begin_optimistic_load(OrionAddressEntry* self)
+{
+    if (!self || !self->state) return;
+    OmniboxState* st = self->state;
+    const gint64 now = g_get_monotonic_time();
+    st->load_active = true;
+    st->load_finishing = false;
+    st->load_optimistic = true;
+    st->load_committed = false;
+    st->load_finish_start_us = 0;
+    st->load_start_us = now;
+    st->load_display = 0.04f;
+    st->load_target = 0.18f;
+    st->load_opacity = 1.0f;
+    ensure_load_progress_tick(self);
+    gtk_widget_queue_draw(GTK_WIDGET(self));
+}
+
+static void
+finish_load_progress(OrionAddressEntry* self)
+{
+    if (!self || !self->state) return;
+    OmniboxState* st = self->state;
+    if (!st->load_active && st->load_opacity <= 0.004f) {
+        return;
+    }
+    st->load_active = false;
+    st->load_optimistic = false;
+    st->load_finishing = true;
+    st->load_target = 1.0f;
+    st->load_finish_start_us = 0;
+    ensure_load_progress_tick(self);
+}
+
+static void
+sync_load_progress_from_active_tab(OrionAddressEntry* self, MainWindow* win, bool is_tab_switch)
+{
+    if (!self || !self->state) return;
+    OmniboxState* st = self->state;
+    const gint64 now = g_get_monotonic_time();
+
+    bool tab_loading = false;
+    double progress = 0.0;
+    if (win) {
+        if (OrionWebviewTabContent* tab = main_window_get_current_tab_content(win)) {
+            tab_loading = orion_webview_tab_content_get_is_loading(tab) != FALSE;
+#if defined(ENABLE_WEBKIT) && ENABLE_WEBKIT
+            if (WebKitWebView* webview = orion_webview_tab_content_get_webview(tab)) {
+                if (webkit_web_view_is_loading(webview)) {
+                    tab_loading = true;
+                }
+                progress = webkit_web_view_get_estimated_load_progress(webview);
+            }
+#endif
+        }
+    }
+
+    if (is_tab_switch) {
+        if (tab_loading) {
+            st->load_active = true;
+            st->load_finishing = false;
+            st->load_optimistic = false;
+            st->load_committed = (progress >= 0.45);
+            st->load_finish_start_us = 0;
+            st->load_start_us = now;
+            st->load_target = std::clamp(static_cast<float>(progress), 0.18f, 0.94f);
+            st->load_display = st->load_target;
+            st->load_opacity = 1.0f;
+            ensure_load_progress_tick(self);
+            gtk_widget_queue_draw(GTK_WIDGET(self));
+        } else {
+            reset_load_progress_immediately(self);
+        }
+        return;
+    }
+
+    if (tab_loading) {
+        if (!st->load_active) {
+            st->load_active = true;
+            st->load_finishing = false;
+            st->load_optimistic = false;
+            st->load_committed = (progress >= 0.45);
+            st->load_finish_start_us = 0;
+            st->load_start_us = now;
+            st->load_display = std::clamp(static_cast<float>(progress), 0.04f, 0.94f);
+            st->load_target = std::clamp(static_cast<float>(progress), 0.18f, 0.94f);
+            st->load_opacity = 1.0f;
+        } else {
+            st->load_optimistic = false;
+            const float p = std::clamp(static_cast<float>(progress), 0.18f, 0.94f);
+            st->load_target = std::max(st->load_target, p);
+        }
+        ensure_load_progress_tick(self);
+    } else {
+        if (st->load_optimistic && (now - st->load_start_us) < 400000LL) {
+            return;
+        }
+        if (st->load_active) {
+            finish_load_progress(self);
+        }
+    }
+}
+
+static bool
+is_address_bar_dark(GtkWidget* widget)
+{
+    GtkWidget* cur = widget;
+    for (int depth = 0; cur && depth < 8; ++depth) {
+        if (gtk_widget_has_css_class(cur, "orion-bar-dark")) {
+            return true;
+        }
+        if (gtk_widget_has_css_class(cur, "orion-bar-light")) {
+            return false;
+        }
+        cur = gtk_widget_get_parent(cur);
+    }
+    AdwStyleManager* mgr = adw_style_manager_get_default();
+    return mgr && adw_style_manager_get_dark(mgr);
+}
+
+static void
 orion_address_entry_dispose(GObject* object)
 {
     OrionAddressEntry* self = ORION_ADDRESS_ENTRY(object);
 
     if (self->state) {
+        stop_load_progress_tick(self);
         g_clear_handle_id(&self->state->db_debounce_source_id, g_source_remove);
         g_clear_handle_id(&self->state->inline_idle_source_id, g_source_remove);
         cancel_live_suggest(self->state);
@@ -3051,6 +3346,82 @@ on_observed_webview_uri_notify(GObject* /*webview*/, GParamSpec* /*pspec*/, Orio
 {
     on_root_uri_notify(self);
 }
+
+static void
+on_observed_webview_progress_notify(WebKitWebView* webview, GParamSpec* /*pspec*/, OrionAddressEntry* self)
+{
+    if (!self || !self->state || !webview) return;
+    if (!webkit_web_view_is_loading(webview)) return;
+    OmniboxState* st = self->state;
+    const float p = std::clamp(static_cast<float>(webkit_web_view_get_estimated_load_progress(webview)), 0.18f, 0.94f);
+    if (!st->load_active) {
+        st->load_active = true;
+        st->load_finishing = false;
+        st->load_optimistic = false;
+        st->load_committed = (p >= 0.45f);
+        st->load_finish_start_us = 0;
+        st->load_start_us = g_get_monotonic_time();
+        st->load_display = std::max(0.04f, p * 0.5f);
+        st->load_target = p;
+        st->load_opacity = 1.0f;
+    } else {
+        st->load_optimistic = false;
+        st->load_target = std::max(st->load_target, p);
+    }
+    ensure_load_progress_tick(self);
+}
+
+static void
+on_observed_webview_is_loading_notify(WebKitWebView* /*webview*/, GParamSpec* /*pspec*/, OrionAddressEntry* self)
+{
+    GtkRoot* root = gtk_widget_get_root(GTK_WIDGET(self));
+    if (root && MAIN_IS_WINDOW(root)) {
+        sync_load_progress_from_active_tab(self, MAIN_WINDOW(root), false);
+    }
+}
+
+static void
+on_observed_webview_load_changed(WebKitWebView* webview, WebKitLoadEvent event, OrionAddressEntry* self)
+{
+    if (!self || !self->state || !webview) return;
+    OmniboxState* st = self->state;
+    switch (event) {
+        case WEBKIT_LOAD_STARTED:
+            st->load_optimistic = false;
+            st->load_committed = false;
+            if (!st->load_active) {
+                st->load_active = true;
+                st->load_finishing = false;
+                st->load_finish_start_us = 0;
+                st->load_start_us = g_get_monotonic_time();
+                st->load_display = 0.04f;
+                st->load_target = 0.18f;
+                st->load_opacity = 1.0f;
+            }
+            ensure_load_progress_tick(self);
+            break;
+        case WEBKIT_LOAD_COMMITTED:
+            st->load_optimistic = false;
+            st->load_committed = true;
+            if (!st->load_active) {
+                st->load_active = true;
+                st->load_finishing = false;
+                st->load_finish_start_us = 0;
+                st->load_start_us = g_get_monotonic_time();
+                st->load_display = 0.25f;
+                st->load_opacity = 1.0f;
+            }
+            st->load_target = std::max(st->load_target, 0.56f);
+            ensure_load_progress_tick(self);
+            break;
+        case WEBKIT_LOAD_FINISHED:
+            finish_load_progress(self);
+            break;
+        case WEBKIT_LOAD_REDIRECTED:
+        default:
+            break;
+    }
+}
 #endif
 
 static void
@@ -3072,11 +3443,17 @@ sync_observed_webview(OrionAddressEntry* self, MainWindow* win)
     if (prev) g_object_unref(prev);
     if (same) return;
 
-    disconnect_weak_handler(&self->state->observed_webview, &self->state->webview_uri_handler_id);
+    disconnect_observed_webview(self->state);
     if (webview) {
         g_weak_ref_set(&self->state->observed_webview, webview);
         self->state->webview_uri_handler_id = g_signal_connect(
             webview, "notify::uri", G_CALLBACK(on_observed_webview_uri_notify), self);
+        self->state->webview_progress_handler_id = g_signal_connect(
+            webview, "notify::estimated-load-progress", G_CALLBACK(on_observed_webview_progress_notify), self);
+        self->state->webview_loading_handler_id = g_signal_connect(
+            webview, "notify::is-loading", G_CALLBACK(on_observed_webview_is_loading_notify), self);
+        self->state->webview_load_changed_handler_id = g_signal_connect(
+            webview, "load-changed", G_CALLBACK(on_observed_webview_load_changed), self);
     }
 #else
     (void)win;
@@ -3088,7 +3465,9 @@ on_observed_tab_page_loading_notify(GObject* /*page*/, GParamSpec* /*pspec*/, Or
 {
     GtkRoot* root = gtk_widget_get_root(GTK_WIDGET(self));
     if (root && MAIN_IS_WINDOW(root)) {
-        sync_observed_webview(self, MAIN_WINDOW(root));
+        MainWindow* win = MAIN_WINDOW(root);
+        sync_observed_webview(self, win);
+        sync_load_progress_from_active_tab(self, win, false);
     }
     on_root_uri_notify(self);
 }
@@ -3142,6 +3521,11 @@ on_adw_tab_view_selected_page_notify(GObject* /*adw_view*/, GParamSpec* /*pspec*
             self->state->raw_typed_text.clear();
         }
         clear_pending_navigation(self);
+        if (root && MAIN_IS_WINDOW(root)) {
+            sync_load_progress_from_active_tab(self, MAIN_WINDOW(root), true);
+        } else {
+            reset_load_progress_immediately(self);
+        }
     }
     on_root_uri_notify(self);
 }
@@ -3179,6 +3563,7 @@ static void
 on_main_window_tab_view_notify(MainWindow* win, GParamSpec* /*pspec*/, OrionAddressEntry* self)
 {
     sync_observed_tab_view(self, win);
+    sync_load_progress_from_active_tab(self, win, true);
     on_root_uri_notify(self);
 }
 
@@ -3264,6 +3649,7 @@ orion_address_entry_root(GtkWidget* widget)
         g_signal_connect_object(win, "notify::is-active", G_CALLBACK(on_main_window_notify_active), self, G_CONNECT_DEFAULT);
         g_signal_connect_object(win, "notify::tab-view", G_CALLBACK(on_main_window_tab_view_notify), self, G_CONNECT_DEFAULT);
         sync_observed_tab_view(self, win);
+        sync_load_progress_from_active_tab(self, win, true);
     }
     if (root && ORION_IS_WINDOW(root)) {
         OrionWindow* win = ORION_WINDOW(root);
@@ -3279,9 +3665,52 @@ orion_address_entry_unroot(GtkWidget* widget)
 {
     OrionAddressEntry* self = ORION_ADDRESS_ENTRY(widget);
     if (self->state) {
+        stop_load_progress_tick(self);
         disconnect_tab_observers(self->state, false);
     }
     GTK_WIDGET_CLASS(orion_address_entry_parent_class)->unroot(widget);
+}
+
+static void
+orion_address_entry_snapshot(GtkWidget* widget, GtkSnapshot* snapshot)
+{
+    GTK_WIDGET_CLASS(orion_address_entry_parent_class)->snapshot(widget, snapshot);
+
+    OrionAddressEntry* self = ORION_ADDRESS_ENTRY(widget);
+    if (!self->state) return;
+    const float alpha = self->state->load_opacity;
+    const float progress = self->state->load_display;
+    if (alpha <= 0.004f || progress <= 0.002f) return;
+
+    const float w = static_cast<float>(gtk_widget_get_width(widget));
+    const float h = static_cast<float>(gtk_widget_get_height(widget));
+    if (w <= 1.0f || h <= 1.0f) return;
+
+    const float fill_w = std::clamp(w * progress, 2.0f, w);
+    const float radius = std::min(h * 0.5f, 16.0f);
+    const bool dark = is_address_bar_dark(widget);
+
+    GskRoundedRect clip{};
+    const graphene_rect_t pill_rect = GRAPHENE_RECT_INIT(0.0f, 0.0f, w, h);
+    gsk_rounded_rect_init_from_rect(&clip, &pill_rect, radius);
+    gtk_snapshot_push_rounded_clip(snapshot, &clip);
+
+    // Subtle flat translucent accent wash across the filled portion of the pill (zero gradients).
+    const GdkRGBA wash_color = dark
+        ? GdkRGBA{10.0f / 255.0f, 132.0f / 255.0f, 255.0f / 255.0f, 0.11f * alpha}
+        : GdkRGBA{0.0f / 255.0f, 122.0f / 255.0f, 255.0f / 255.0f, 0.085f * alpha};
+    const graphene_rect_t wash_rect = GRAPHENE_RECT_INIT(0.0f, 0.0f, fill_w, h);
+    gtk_snapshot_append_color(snapshot, &wash_color, &wash_rect);
+
+    // Crisp 2.5px Safari-style bottom progress hairline.
+    const float bar_h = 2.5f;
+    const GdkRGBA bar_color = dark
+        ? GdkRGBA{10.0f / 255.0f, 132.0f / 255.0f, 255.0f / 255.0f, 0.92f * alpha}
+        : GdkRGBA{0.0f / 255.0f, 122.0f / 255.0f, 255.0f / 255.0f, 0.88f * alpha};
+    const graphene_rect_t bar_rect = GRAPHENE_RECT_INIT(0.0f, h - bar_h, fill_w, bar_h);
+    gtk_snapshot_append_color(snapshot, &bar_color, &bar_rect);
+
+    gtk_snapshot_pop(snapshot);
 }
 
 static void
@@ -3423,4 +3852,5 @@ orion_address_entry_class_init(OrionAddressEntryClass* klass)
     widget_class->root = orion_address_entry_root;
     widget_class->unroot = orion_address_entry_unroot;
     widget_class->size_allocate = orion_address_entry_size_allocate;
+    widget_class->snapshot = orion_address_entry_snapshot;
 }

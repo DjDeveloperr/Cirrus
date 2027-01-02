@@ -51,6 +51,7 @@ struct _OrionWebviewTabContainer
     GdkTexture* overview_thumbnail;
     GCancellable* thumbnail_cancellable;
     guint thumbnail_prewarm_timer_id;
+    guint reclaim_idle_id;
     GWeakRef tab_page_ref;
     GWeakRef suspended_watched_content_ref;
     gulong suspended_notify_handler_id;
@@ -621,6 +622,7 @@ orion_webview_tab_container_init(OrionWebviewTabContainer* container)
     container->overview_thumbnail = NULL;
     container->thumbnail_cancellable = NULL;
     container->thumbnail_prewarm_timer_id = 0;
+    container->reclaim_idle_id = 0;
     container->overview_mode = FALSE;
 
     GtkWidget* graphics_offload = gtk_graphics_offload_new(NULL);
@@ -645,6 +647,7 @@ orion_webview_tab_container_dispose(GObject* object)
     disconnect_suspended_content_watcher(container);
     g_weak_ref_clear(&container->suspended_watched_content_ref);
     orion_webview_tab_container_cancel_scheduled_thumbnail_capture(container);
+    g_clear_handle_id(&container->reclaim_idle_id, g_source_remove);
     if (container->thumbnail_cancellable) {
         g_cancellable_cancel(container->thumbnail_cancellable);
         g_clear_object(&container->thumbnail_cancellable);
@@ -676,6 +679,9 @@ orion_webview_tab_container_finalize(GObject* object)
 }
 
 static void
+orion_webview_tab_container_attach_if_unowned_or_active(OrionWebviewTabContainer* container);
+
+static void
 orion_webview_tab_container_snapshot(GtkWidget* widget, GtkSnapshot* snapshot)
 {
     OrionWebviewTabContainer* container = ORION_WEBVIEW_TAB_CONTAINER(widget);
@@ -705,12 +711,15 @@ orion_webview_tab_container_snapshot(GtkWidget* widget, GtkSnapshot* snapshot)
     GtkWidget* content = gtk_graphics_offload_get_child(container->graphics_offload);
     if(content)
     {
+        g_clear_handle_id(&container->reclaim_idle_id, g_source_remove);
         gtk_widget_snapshot_child(widget, GTK_WIDGET(container->graphics_offload), snapshot);
         g_clear_object(&container->preview_texture);
     }
-    else 
+    else
     {
-        GdkTexture* tex = container->overview_thumbnail ? container->overview_thumbnail : container->preview_texture;
+        // Prefer full-resolution preview_texture over the 480px overview_thumbnail so a
+        // transiently detached visible tab never stretches a low-res blurry bitmap.
+        GdkTexture* tex = container->preview_texture ? container->preview_texture : container->overview_thumbnail;
         if(tex)
         {
             float width = (float)gtk_widget_get_width(widget);
@@ -719,6 +728,23 @@ orion_webview_tab_container_snapshot(GtkWidget* widget, GtkSnapshot* snapshot)
             graphene_rect_t bounds = {.origin = {.x = 0, .y = 0}, .size = {.width = width, .height = height}};
 
             gtk_snapshot_append_scaled_texture(snapshot, tex, GSK_SCALING_FILTER_LINEAR, &bounds);
+        }
+
+        // If this container is mapped and visible with no live child attached, schedule a
+        // one-shot idle reclaim in case the shared tab became unparented or its prior owner unmapped.
+        if (gtk_widget_get_mapped(widget) && container->reclaim_idle_id == 0 &&
+            container->cpp_data.tab_id.value != 0)
+        {
+            container->reclaim_idle_id = g_idle_add(
+                [](gpointer data) -> gboolean {
+                    OrionWebviewTabContainer* self = ORION_WEBVIEW_TAB_CONTAINER(data);
+                    self->reclaim_idle_id = 0;
+                    if (gtk_widget_get_mapped(GTK_WIDGET(self))) {
+                        orion_webview_tab_container_attach_if_unowned_or_active(self);
+                    }
+                    return G_SOURCE_REMOVE;
+                },
+                container);
         }
     }
 }

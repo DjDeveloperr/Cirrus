@@ -206,12 +206,12 @@ double compute_pull_refresh_angle(double visual_y)
 
 // Three-finger vertical swipe between tabs tuning
 constexpr double kThreeFingerDeadzonePx = 8.0;
-constexpr double kThreeFingerHorizontalRejectPx = 12.0;
-constexpr double kThreeFingerVerticalRatio = 1.15;
-constexpr double kThreeFingerTabThresholdPx = 72.0;
-constexpr double kThreeFingerCommitProgress = 0.42;
-constexpr double kThreeFingerFlickMinProgress = 0.16;
-constexpr double kThreeFingerFlickMinVelP = 3.2;
+constexpr double kThreeFingerHorizontalRejectPx = 24.0;
+constexpr double kThreeFingerVerticalRatio = 1.05;
+constexpr double kThreeFingerTabThresholdPx = 56.0;
+constexpr double kThreeFingerCommitProgress = 0.34;
+constexpr double kThreeFingerFlickMinProgress = 0.12;
+constexpr double kThreeFingerFlickMinVelP = 2.6;
 constexpr double kThreeFingerEdgeMaxProgress = 0.28;
 constexpr cirruskit::SpringConfig kThreeFingerSpringConfig{460.0f, 36.0f, 1.0f};
 
@@ -2536,10 +2536,20 @@ gboolean TrackpadGestures::handle_three_finger_begin()
 
 gboolean TrackpadGestures::handle_three_finger_update(double dx, double dy)
 {
-    if (m_three_finger_state == ThreeFingerSwipeState::Idle ||
-        m_three_finger_state == ThreeFingerSwipeState::RejectedHorizontal)
+    if (m_three_finger_state == ThreeFingerSwipeState::RejectedHorizontal)
     {
         return FALSE;
+    }
+
+    if (m_three_finger_state == ThreeFingerSwipeState::Idle)
+    {
+        // Recover cleanly if a compositor delivered UPDATE without BEGIN (e.g., focus change mid-swipe).
+        if (!can_handle_page_gesture()) {
+            return FALSE;
+        }
+        reset_three_finger_swipe_immediately();
+        m_three_finger_state = ThreeFingerSwipeState::Probing;
+        m_three_finger_last_us = g_get_monotonic_time();
     }
 
     m_three_finger_acc_x += dx;

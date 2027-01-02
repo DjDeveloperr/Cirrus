@@ -5677,9 +5677,13 @@ on_maximized_changed(GObject* object, GParamSpec* pspec, gpointer user_data)
 void
 main_window_switch_to_previous_tab(MainWindow* win)
 {
-    AdwTabView* view = orion_webview_tab_view_get_actual_view(main_window_get_webview_tab_view(win));
+    OrionWebviewTabView* otv = main_window_get_webview_tab_view(win);
+    AdwTabView* view = otv ? orion_webview_tab_view_get_actual_view(otv) : nullptr;
+    if (!view) return;
     int len = adw_tab_view_get_n_pages(view);
+    if (len <= 1) return;
     AdwTabPage* page = adw_tab_view_get_selected_page(view);
+    if (!page) return;
     if(adw_tab_view_get_page_position(view, page) == 0)
     {
         adw_tab_view_set_selected_page(view, adw_tab_view_get_nth_page(view, len-1));
@@ -5693,9 +5697,13 @@ main_window_switch_to_previous_tab(MainWindow* win)
 void
 main_window_switch_to_next_tab(MainWindow* win)
 {
-    AdwTabView* view = orion_webview_tab_view_get_actual_view(main_window_get_webview_tab_view(win));
+    OrionWebviewTabView* otv = main_window_get_webview_tab_view(win);
+    AdwTabView* view = otv ? orion_webview_tab_view_get_actual_view(otv) : nullptr;
+    if (!view) return;
     int len = adw_tab_view_get_n_pages(view);
+    if (len <= 1) return;
     AdwTabPage* page = adw_tab_view_get_selected_page(view);
+    if (!page) return;
     if(adw_tab_view_get_page_position(view, page) == len-1)
     {
         adw_tab_view_set_selected_page(view, adw_tab_view_get_nth_page(view, 0));

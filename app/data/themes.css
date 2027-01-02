@@ -6663,3 +6663,8 @@ dialog.cirrus-sheet-host entry:focus-visible,
   box-shadow: 0 1px 0 rgba(0, 0, 0, 0.42);
   color: rgba(245, 245, 247, 0.92);
 }
+
+.orion-start-page-loading {
+  opacity: 0.86;
+  transition: opacity 150ms ease-out;
+}

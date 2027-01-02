@@ -104,7 +104,7 @@ static const std::vector<ActionAccel> action_accels
 	// Main Menu: Window & Tabs
 	{ "win.minimize", {"<Super>m"}, GTK_PHASE_CAPTURE },
 	{ "win.fill", {} },
-	{ "win.show-previous-tab-accelerator", {"<Control><Shift>Tab", "<Control><Shift>ISO_Left_Tab"}, GTK_PHASE_CAPTURE },
+	{ "win.show-previous-tab-accelerator", {"<Control><Shift>Tab", "<Control><Shift>ISO_Left_Tab", "<Control>ISO_Left_Tab"}, GTK_PHASE_CAPTURE },
 	{ "win.show-next-tab-accelerator", {"<Control>Tab"}, GTK_PHASE_CAPTURE },
 	{ "win.show-previous-tab", {"<Control>Page_Up"}, GTK_PHASE_CAPTURE },
 	{ "win.show-next-tab", {"<Control>Page_Down"}, GTK_PHASE_CAPTURE },

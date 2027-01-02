@@ -376,6 +376,10 @@ struct _OrionWebviewTabContent
     std::vector<std::string> blocked_popup_urls;
 
     GtkWidget* current_widget;
+    GtkWidget* outgoing_custom_widget;
+    float outgoing_custom_opacity;
+    gint64 outgoing_custom_start_us;
+    guint outgoing_custom_tick_id;
 
     gint width;
     gint height;
@@ -1398,12 +1402,71 @@ orion_webview_tab_content_get_reader_mode_enabled(OrionWebviewTabContent* conten
 
 #if defined(ENABLE_WEBKIT) && ENABLE_WEBKIT
 static void
+clear_outgoing_custom_widget(OrionWebviewTabContent* content)
+{
+    if (!content) return;
+    if (content->outgoing_custom_tick_id != 0) {
+        gtk_widget_remove_tick_callback(GTK_WIDGET(content), content->outgoing_custom_tick_id);
+        content->outgoing_custom_tick_id = 0;
+    }
+    if (content->outgoing_custom_widget) {
+        gtk_widget_remove_css_class(content->outgoing_custom_widget, "orion-start-page-loading");
+        g_clear_pointer(&content->outgoing_custom_widget, orion::gtk::widget_unparent_wrapper);
+    }
+    content->outgoing_custom_opacity = 0.0f;
+    content->outgoing_custom_start_us = 0;
+}
+
+static gboolean
+on_outgoing_custom_fade_tick(GtkWidget* widget, GdkFrameClock* /*frame_clock*/, gpointer /*user_data*/)
+{
+    OrionWebviewTabContent* content = ORION_WEBVIEW_TAB_CONTENT(widget);
+    if (!content->outgoing_custom_widget) {
+        content->outgoing_custom_tick_id = 0;
+        content->outgoing_custom_opacity = 0.0f;
+        return G_SOURCE_REMOVE;
+    }
+    constexpr float kFadeDurationUs = 180000.0f;
+    const gint64 now = g_get_monotonic_time();
+    const float t = std::clamp(static_cast<float>(now - content->outgoing_custom_start_us) / kFadeDurationUs, 0.0f, 1.0f);
+    const float eased = 1.0f - (1.0f - t) * (1.0f - t);
+    content->outgoing_custom_opacity = 1.0f - eased;
+    if (t >= 1.0f) {
+        content->outgoing_custom_tick_id = 0;
+        gtk_widget_remove_css_class(content->outgoing_custom_widget, "orion-start-page-loading");
+        g_clear_pointer(&content->outgoing_custom_widget, orion::gtk::widget_unparent_wrapper);
+        content->outgoing_custom_opacity = 0.0f;
+        content->outgoing_custom_start_us = 0;
+        gtk_widget_queue_draw(widget);
+        return G_SOURCE_REMOVE;
+    }
+    gtk_widget_queue_draw(widget);
+    return G_SOURCE_CONTINUE;
+}
+
+static void
 orion_webview_tab_content_show_webview(OrionWebviewTabContent* content)
 {
     orion::log_verbose("orion_webview_tab_content_show_webview: tab_id=%lld", content->id.value);
     g_return_if_fail(ORION_IS_WEBVIEW_TAB_CONTENT(content));
     if (!content->content_webview) return;
-    g_clear_pointer(&content->current_widget, gtk_widget_unparent);
+
+    // Crossfade the outgoing Start Page / custom widget smoothly over the live WebView
+    // instead of hard-cutting on first commit (180ms GPU opacity fade, zero paint delay).
+    clear_outgoing_custom_widget(content);
+    if (content->is_on_custom_widget && content->current_widget && gtk_widget_get_mapped(GTK_WIDGET(content))) {
+        content->outgoing_custom_widget = content->current_widget;
+        content->current_widget = NULL;
+        gtk_widget_set_can_target(content->outgoing_custom_widget, FALSE);
+        gtk_widget_set_focusable(content->outgoing_custom_widget, FALSE);
+        content->outgoing_custom_opacity = 1.0f;
+        content->outgoing_custom_start_us = g_get_monotonic_time();
+        content->outgoing_custom_tick_id = gtk_widget_add_tick_callback(
+            GTK_WIDGET(content), on_outgoing_custom_fade_tick, nullptr, nullptr);
+    } else {
+        g_clear_pointer(&content->current_widget, gtk_widget_unparent);
+    }
+
     if(content->is_on_custom_widget)
     {
         content->is_on_custom_widget = false;
@@ -1456,6 +1519,7 @@ orion_webview_tab_content_show_webview(OrionWebviewTabContent* content)
 static void
 orion_webview_tab_content_show_widget(OrionWebviewTabContent* content, GtkWidget* widget)
 {
+    clear_outgoing_custom_widget(content);
     g_clear_pointer(&content->current_widget, gtk_widget_unparent);
     content->current_widget = widget;
     //will inherently cause a rerun of the layout engine
@@ -2629,6 +2693,9 @@ static void
 on_webview_is_loading_changed(WebKitWebView* self, GParamSpec* pspec, OrionWebviewTabContent* content)
 {
     content->is_loading = webkit_web_view_is_loading(self);
+    if (!content->is_loading && content->is_on_custom_widget && content->current_widget) {
+        gtk_widget_remove_css_class(content->current_widget, "orion-start-page-loading");
+    }
     g_object_notify_by_pspec(G_OBJECT(content), obj_properties[PROP_IS_LOADING]);
 }
 
@@ -6243,6 +6310,13 @@ orion_webview_tab_content_load_uri(OrionWebviewTabContent* content, orion::Uri u
             }
             content->already_initialized = TRUE;
             content->webview_request_in_flight = TRUE;
+            if (!content->is_loading) {
+                content->is_loading = TRUE;
+                g_object_notify_by_pspec(G_OBJECT(content), obj_properties[PROP_IS_LOADING]);
+            }
+            if (content->is_on_custom_widget && content->current_widget) {
+                gtk_widget_add_css_class(content->current_widget, "orion-start-page-loading");
+            }
             auto& factory = main_window_get_current_webview_factory(win);
             orion::gtk::WeakRefWrapper self_weak(content);
 
@@ -6251,7 +6325,16 @@ orion_webview_tab_content_load_uri(OrionWebviewTabContent* content, orion::Uri u
                 if (!self_strong) return;
                 OrionWebviewTabContent* self = ORION_WEBVIEW_TAB_CONTENT(self_strong.get());
                 self->webview_request_in_flight = FALSE;
-                if (!web_view) return;
+                if (!web_view) {
+                    if (self->is_loading) {
+                        self->is_loading = FALSE;
+                        g_object_notify_by_pspec(G_OBJECT(self), obj_properties[PROP_IS_LOADING]);
+                    }
+                    if (self->is_on_custom_widget && self->current_widget) {
+                        gtk_widget_remove_css_class(self->current_widget, "orion-start-page-loading");
+                    }
+                    return;
+                }
                 WebKitWebView* content_webview = WEBKIT_WEB_VIEW(web_view.get());
                 self->content_webview = content_webview;
 
@@ -6274,6 +6357,13 @@ orion_webview_tab_content_load_uri(OrionWebviewTabContent* content, orion::Uri u
             if (was_lazy_or_suspended)
             {
                 notify_suspended_state_changed(content);
+            }
+            if (!content->is_loading) {
+                content->is_loading = TRUE;
+                g_object_notify_by_pspec(G_OBJECT(content), obj_properties[PROP_IS_LOADING]);
+            }
+            if (content->is_on_custom_widget && content->current_widget) {
+                gtk_widget_add_css_class(content->current_widget, "orion-start-page-loading");
             }
             webkit_web_view_load_uri(WEBKIT_WEB_VIEW(content->content_webview), uri.uri().c_str());
             if(content->is_on_custom_widget)
@@ -6321,9 +6411,17 @@ void
 orion_webview_tab_content_stop_loading(OrionWebviewTabContent* content)
 {
 #if defined(ENABLE_WEBKIT) && ENABLE_WEBKIT
-    WebKitWebView* webview = ORION_WEBVIEW_TAB_CONTENT(content)->content_webview;
+    OrionWebviewTabContent* self = ORION_WEBVIEW_TAB_CONTENT(content);
+    WebKitWebView* webview = self->content_webview;
     if (webview) {
         webkit_web_view_stop_loading(webview);
+    }
+    if (self->is_on_custom_widget && self->current_widget) {
+        gtk_widget_remove_css_class(self->current_widget, "orion-start-page-loading");
+    }
+    if (self->is_loading && (!webview || !webkit_web_view_is_loading(webview))) {
+        self->is_loading = FALSE;
+        g_object_notify_by_pspec(G_OBJECT(self), obj_properties[PROP_IS_LOADING]);
     }
 #endif // defined(ENABLE_WEBKIT) && ENABLE_WEBKIT
 }
@@ -7276,6 +7374,9 @@ orion_webview_tab_content_dispose(GObject* gobject)
     {
         g_clear_object(&content->icon);
     }
+#if defined(ENABLE_WEBKIT) && ENABLE_WEBKIT
+    clear_outgoing_custom_widget(content);
+#endif
     g_clear_pointer(&content->current_widget, orion::gtk::widget_unparent_wrapper);
 #if defined(ENABLE_WEBKIT) && ENABLE_WEBKIT
     dismiss_autofill_popover(content, /*immediate_unparent=*/true);
@@ -7932,6 +8033,10 @@ orion_webview_tab_content_init(OrionWebviewTabContent* self)
     self->last_active_monotonic_us = boottime_us();
     self->persist_state_timer_id = 0;
     self->persist_state_dirty = FALSE;
+    self->outgoing_custom_widget = NULL;
+    self->outgoing_custom_opacity = 0.0f;
+    self->outgoing_custom_start_us = 0;
+    self->outgoing_custom_tick_id = 0;
 
     orion_webview_tab_content_register_observers(self);
 }
@@ -7971,6 +8076,10 @@ orion_webview_tab_content_size_allocate(GtkWidget* widget, int width, int height
     {
         gtk_widget_allocate(GTK_WIDGET(content->current_widget), width, height, baseline, NULL);
     }
+    if(content->outgoing_custom_widget)
+    {
+        gtk_widget_allocate(GTK_WIDGET(content->outgoing_custom_widget), width, height, baseline, NULL);
+    }
 #if defined(ENABLE_WEBKIT) && ENABLE_WEBKIT
     if(content->content_webview)
     {
@@ -8002,6 +8111,12 @@ orion_webview_tab_content_snapshot(GtkWidget* widget, GtkSnapshot* snapshot)
         else if(content->content_webview)
         {
             gtk_widget_snapshot_child(widget, GTK_WIDGET(content->content_webview), snapshot);
+        }
+        if(content->outgoing_custom_widget && content->outgoing_custom_opacity > 0.004f)
+        {
+            gtk_snapshot_push_opacity(snapshot, content->outgoing_custom_opacity);
+            gtk_widget_snapshot_child(widget, GTK_WIDGET(content->outgoing_custom_widget), snapshot);
+            gtk_snapshot_pop(snapshot);
         }
     }
     if(content->reader_mode_webview && gtk_widget_get_visible(GTK_WIDGET(content->reader_mode_webview)))

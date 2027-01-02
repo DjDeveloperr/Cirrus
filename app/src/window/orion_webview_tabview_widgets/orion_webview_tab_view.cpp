@@ -1092,6 +1092,24 @@ orion_webview_tab_view_get_is_readerable(OrionWebviewTabView* view)
 
 //region Fake callbacks used to update ui
 
+static void
+sync_reload_button_state(OrionWebviewTabView* view)
+{
+    if (!view || !view->reload_button || !view->tab_view) return;
+    bool is_loading = false;
+    if (AdwTabPage* page = adw_tab_view_get_selected_page(view->tab_view)) {
+        if (GtkWidget* child = adw_tab_page_get_child(page); child && ORION_IS_WEBVIEW_TAB_CONTAINER(child)) {
+            is_loading = orion_webview_tab_container_get_is_loading(ORION_WEBVIEW_TAB_CONTAINER(child));
+        }
+    }
+    const char* desired_icon = is_loading ? "ph-x-symbolic" : "sf-arrow-clockwise-symbolic";
+    const char* current_icon = gtk_button_get_icon_name(view->reload_button);
+    if (!current_icon || g_strcmp0(current_icon, desired_icon) != 0) {
+        gtk_button_set_icon_name(view->reload_button, desired_icon);
+    }
+    gtk_widget_set_tooltip_text(GTK_WIDGET(view->reload_button), is_loading ? "Stop Loading" : "Reload Page");
+}
+
 void
 orion_webview_tab_view_navigation_notify(OrionWebviewTabView* view)
 {
@@ -1102,6 +1120,7 @@ orion_webview_tab_view_navigation_notify(OrionWebviewTabView* view)
     //reload button state
     if(view->back_button!=NULL) gtk_widget_set_sensitive(GTK_WIDGET(view->back_button), orion_webview_tab_view_can_go_back(view));
     if(view->forward_button!=NULL) gtk_widget_set_sensitive(GTK_WIDGET(view->forward_button), orion_webview_tab_view_can_go_forward(view));
+    sync_reload_button_state(view);
 
     g_object_notify_by_pspec(G_OBJECT(view), obj_properties[PROP_CAN_GO_BACK]);
     g_object_notify_by_pspec(G_OBJECT(view), obj_properties[PROP_CAN_GO_FORWARD]);
@@ -1265,6 +1284,7 @@ on_page_selected(AdwTabView* self, GParamSpec* pspec, gpointer user_data)
     orion_webview_tab_view_navigation_notify(ORION_WEBVIEW_TAB_VIEW(user_data));
     g_signal_connect_object(child, "notify::can-go-back", G_CALLBACK(orion_webview_tab_view_navigation_notify), view, G_CONNECT_SWAPPED);
     g_signal_connect_object(child, "notify::can-go-forward", G_CALLBACK(orion_webview_tab_view_navigation_notify), view, G_CONNECT_SWAPPED);
+    g_signal_connect_object(child, "notify::is-loading", G_CALLBACK(orion_webview_tab_view_navigation_notify), view, G_CONNECT_SWAPPED);
     view->cpp_data.prev_selected_page_child_weak.reset(child);
 
     // When switching away from a previous tab, cancel initial-window address focus and clear
@@ -1449,9 +1469,23 @@ on_forward_button_clicked(GtkButton* button, gpointer user_data)
 }
 
 static void
-on_reload_button_clicked(GtkButton* button, gpointer user_data)
+on_reload_button_clicked(GtkButton* /*button*/, gpointer user_data)
 {
-    orion_webview_tab_view_reload(ORION_WEBVIEW_TAB_VIEW(user_data));
+    OrionWebviewTabView* view = ORION_WEBVIEW_TAB_VIEW(user_data);
+    if (view && view->tab_view) {
+        if (AdwTabPage* page = adw_tab_view_get_selected_page(view->tab_view)) {
+            if (GtkWidget* child = adw_tab_page_get_child(page); child && ORION_IS_WEBVIEW_TAB_CONTAINER(child)) {
+                OrionWebviewTabContainer* container = ORION_WEBVIEW_TAB_CONTAINER(child);
+                if (orion_webview_tab_container_get_is_loading(container)) {
+                    if (OrionWebviewTabContent* content = orion_webview_tab_container_get_content(container)) {
+                        orion_webview_tab_content_stop_loading(content);
+                    }
+                    return;
+                }
+            }
+        }
+    }
+    orion_webview_tab_view_reload(view);
 }
 
 static void
@@ -1945,6 +1979,7 @@ orion_webview_tab_view_set_reload_button(OrionWebviewTabView* view, GtkButton* b
     }
     view->reload_button = GTK_BUTTON(button);
     g_signal_connect_object(view->reload_button, "clicked", G_CALLBACK(on_reload_button_clicked), view, G_CONNECT_DEFAULT);
+    sync_reload_button_state(view);
 }
 
 static AdwTabPage*
