@@ -21,8 +21,6 @@
 #include <webkit/webkit.h>
 #endif
 
-#define BLUR_RADIUS 5.0
-
 namespace {
     struct CppWrapper
     {
@@ -131,7 +129,7 @@ orion_webview_tab_container_remove_child_content(OrionWebviewTabContainer* conta
     defer([go = container->graphics_offload]{ gtk_graphics_offload_set_child(go, NULL); });
     GtkNative *native = gtk_widget_get_native(GTK_WIDGET(container));
     if (!native) return;
-    
+
     GskRenderer *renderer = gtk_native_get_renderer(native);
     if (!renderer) return;
 
@@ -139,76 +137,20 @@ orion_webview_tab_container_remove_child_content(OrionWebviewTabContainer* conta
     const float height = static_cast<float>(gtk_widget_get_height(GTK_WIDGET(container)));
     if (width <= 1.0f || height <= 1.0f) return;
 
-    // Downscale placeholder snapshot to 0.25x before blurring (16x less VRAM & blur compute time).
-    constexpr float kPlaceholderScale = 0.25f;
-    const float scaled_w = std::max(1.0f, std::round(width * kPlaceholderScale));
-    const float scaled_h = std::max(1.0f, std::round(height * kPlaceholderScale));
-    const float scaled_blur = static_cast<float>(BLUR_RADIUS) * kPlaceholderScale;
-
+    // Capture a crisp, full-color snapshot (never blurred/desaturated) when a shared tab
+    // temporarily moves to another active window viewing the same pinned tab.
     GtkSnapshot* snapshot = gtk_snapshot_new();
-    gtk_snapshot_scale(snapshot, scaled_w / width, scaled_h / height);
     gtk_widget_snapshot_child(GTK_WIDGET(container), GTK_WIDGET(container->graphics_offload), snapshot);
     GskRenderNode* raw_node = gtk_snapshot_free_to_node(snapshot);
     if (!raw_node) return;
 
-    const graphene_rect_t small_viewport = GRAPHENE_RECT_INIT(0.0f, 0.0f, scaled_w, scaled_h);
-    GdkTexture* small_texture = gsk_renderer_render_texture(renderer, raw_node, &small_viewport);
+    const graphene_rect_t viewport = GRAPHENE_RECT_INIT(0.0f, 0.0f, width, height);
+    GdkTexture* texture = gsk_renderer_render_texture(renderer, raw_node, &viewport);
     gsk_render_node_unref(raw_node);
-    if (!small_texture) return;
-    defer([small_texture]{ g_object_unref(small_texture); });
+    if (!texture) return;
 
-    GskRenderNode* node = gsk_texture_node_new(small_texture, &small_viewport);
-    if (node)
-    {
-        {
-            graphene_matrix_t matrix;
-            graphene_vec4_t offset;
-            //calculates a matrix that is equal to c*identity matrix + (1-c)*grayscale matrix
-            float c = 0.3f;
-            //luminosity weights proportional to human perception
-            float lr = 0.21f; float lg = 0.72f; float lb = 0.07f;
-            float r = (1-c)*lr; float g = (1-c)*lg; float b = (1-c)*lb; 
-
-            //the original color in the render node is treated as a vector (R, G, B, A)
-            //is multiplied by a transposition of this matrix, producing a desaturated image
-            //(for more information, look up gtk_snapshot_push_color_matrix)
-            float matrix_data[] = {
-                r+c,   r,   r, 0.0,
-                g, g+c,   g, 0.0,
-                b,   b, b+c, 0.0,
-                0.0, 0.0, 0.0, 1.0
-            };
-            graphene_matrix_init_from_float (&matrix, matrix_data);
-            graphene_vec4_init (&offset, 0, 0, 0, 0);
-            
-            GskRenderNode* tmp = gsk_color_matrix_node_new(node, &matrix, &offset);
-            gsk_render_node_unref(node);
-            node = tmp;
-        }
-        {
-            float sx = (scaled_w + 2.0f * scaled_blur) / scaled_w;
-            float sy = (scaled_h + 2.0f * scaled_blur) / scaled_h;
-            graphene_point_t margin_offset = {.x = -scaled_blur, .y = -scaled_blur};
-
-            //stretches the image out past the viewport to then cut off edges that get blurred with the usually black empty space background
-            GskTransform* transform = gsk_transform_scale(gsk_transform_translate(NULL, &margin_offset), sx, sy);
-            defer([transform]{ gsk_transform_unref(transform); });
-
-            GskRenderNode* tmp = gsk_transform_node_new(node, transform);
-            gsk_render_node_unref(node);
-            node = tmp;
-        }
-        {
-            GskRenderNode* tmp = gsk_blur_node_new(node, scaled_blur);
-            gsk_render_node_unref(node);
-            node = tmp;
-        }
-
-        g_clear_object(&container->preview_texture);
-        container->preview_texture = gsk_renderer_render_texture(renderer, node, &small_viewport);
-
-        gsk_render_node_unref(node);
-    }
+    g_clear_object(&container->preview_texture);
+    container->preview_texture = texture;
 }
 
 static void
@@ -817,10 +759,18 @@ orion_webview_tab_container_attach_if_unowned_or_active(OrionWebviewTabContainer
     OrionWebviewTabContent* content = orion_app_get_shared_tab(app, container->cpp_data.tab_id);
     if (!content) return;
 
+    GtkWidget* current_owner = gtk_widget_get_ancestor(GTK_WIDGET(content), ORION_WEBVIEW_TAB_CONTAINER_TYPE);
+    const bool content_is_unparented = (gtk_widget_get_parent(GTK_WIDGET(content)) == NULL);
+    const bool self_is_mapped = gtk_widget_get_mapped(GTK_WIDGET(container));
+    const bool owner_is_mapped = (current_owner != NULL) && gtk_widget_get_mapped(current_owner);
+
     GtkRoot* root = gtk_widget_get_root(GTK_WIDGET(container));
     const bool window_is_active = root && GTK_IS_WINDOW(root) && gtk_window_is_active(GTK_WINDOW(root));
-    const bool content_is_unparented = gtk_widget_get_parent(GTK_WIDGET(content)) == NULL;
-    if (content_is_unparented || window_is_active)
+
+    // Always attach unparented content. Never steal a live mapped tab into an unmapped
+    // background tab; only reclaim when THIS container is mapped and either our window is
+    // active or the previous owner container is no longer mapped.
+    if (content_is_unparented || (self_is_mapped && (window_is_active || !owner_is_mapped)))
     {
         orion_webview_tab_container_set_child_content(container, content);
     }
@@ -837,7 +787,7 @@ orion_webview_tab_container_map(GtkWidget* widget)
 static void
 on_window_notify_is_active(GtkWindow* self, GParamSpec* pspec, OrionWebviewTabContainer* container)
 {
-    if(gtk_window_is_active(self))
+    if (gtk_window_is_active(self) && gtk_widget_get_mapped(GTK_WIDGET(container)))
     {
         orion_webview_tab_container_grab_content(container);
     }

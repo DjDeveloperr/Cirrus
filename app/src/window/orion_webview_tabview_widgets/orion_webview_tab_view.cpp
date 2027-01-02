@@ -2010,8 +2010,9 @@ orion_webview_tab_view_insert_page(
             const bool window_is_active = root && GTK_IS_WINDOW(root) && gtk_window_is_active(GTK_WINDOW(root));
             if(content)
             {
-                // Always attach if unparented; only steal an already-parented shared tab when this window is active.
-                if(window_is_active || gtk_widget_get_parent(GTK_WIDGET(content)) == NULL)
+                // Always attach if unparented; only steal an already-parented shared tab when
+                // this tab is actually the selected visible tab of an active window.
+                if((is_selected_page && window_is_active) || gtk_widget_get_parent(GTK_WIDGET(content)) == NULL)
                 {
                     orion_webview_tab_container_set_child_content(container, content);
                 }
@@ -2040,9 +2041,9 @@ orion_webview_tab_view_insert_page(
     }
     else
     {
-        GtkRoot* root = gtk_widget_get_root(GTK_WIDGET(view));
-        const bool window_is_active = root && GTK_IS_WINDOW(root) && gtk_window_is_active(GTK_WINDOW(root));
-        if(window_is_active || gtk_widget_get_parent(GTK_WIDGET(content)) == NULL)
+        // Only attach immediately if unparented; stealing an already-parented shared tab
+        // happens on map() when this container is actually the visible selected tab.
+        if(gtk_widget_get_parent(GTK_WIDGET(content)) == NULL)
         {
             orion_webview_tab_container_set_child_content(container, content);
         }
